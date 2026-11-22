@@ -1,0 +1,27 @@
+# Allowlist: only original project files are tracked. The game, the base game, the
+# English patch, the Wine prefix, decompiled or disassembled game code, and game
+# screenshots must never be committed (BROWSER_PORT_PLAN.md §9).
+/*
+!/.gitignore
+!/BROWSER_PORT_PLAN.md
+!/port-work/
+/port-work/*
+!/port-work/README.md
+!/port-work/run_reference.sh
+!/port-work/tools/
+!/port-work/scripts/
+!/port-work/replays/
+
+# Built binaries and caches (rebuild the probe from tools/mbprobe/mbprobe.c)
+*.dll
+*.exe
+__pycache__/
+*.pyc
+
+# Game screenshots, frame dumps and raw game-memory dumps
+*.bmp
+*.png
+*.bin
+
+# Probe logs record local folder paths; frames.log, scripts and .rpd files are kept
+probe.log

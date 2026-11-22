@@ -1,0 +1,13 @@
+# Experiment: what does the title screen ("PUSH BUTTON", reached by frame ~1200) respond to?
+# P1 default buttons are N M COMMA PERIOD J K L; directions are the arrow keys.
+1240 dump
+1250 press N 4
++40 dump
++40 press DOWN 4
++20 dump
++40 press DOWN 4
++20 dump
++40 press N 4
++60 dump
++60 dump
++30 exit

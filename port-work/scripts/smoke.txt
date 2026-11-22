@@ -1,0 +1,3 @@
+# Smoke test: start, dump frame 200, exit.
+200 dump
++1 exit

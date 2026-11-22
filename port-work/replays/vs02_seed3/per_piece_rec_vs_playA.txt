@@ -1,0 +1,85 @@
+  piece #  0 0x7bfeec:  4076 /  4171 states, diverges at state 2181 (A frame 4380, B frame 4080)
+  piece #  1 0x7bffec:  2646 /  2741 states, diverges at state 193 (A frame 2671, B frame 2371)
+  piece #  2 0x7c00ec:  3644 /  3739 states, diverges at state 0 (A frame 1980, B frame 1680)
+  piece #  3 0x7c01ec:     1 /     1 states, identical
+  piece #  4 0x7c02ec:     1 /     1 states, identical
+  piece #  5 0x7c03ec:     1 /     1 states, identical
+  piece #  6 0x7c04ec:     1 /     1 states, identical
+  piece #  7 0x7c05ec:     1 /     1 states, identical
+  piece #  8 0x7c06ec:     1 /     1 states, identical
+  piece #  9 0x7c07ec:     1 /     1 states, identical
+  piece # 10 0x7c08ec:     1 /     1 states, identical
+  piece # 11 0x7c09ec:     1 /     1 states, identical
+  piece # 12 0x7c0aec:     1 /     1 states, identical
+  piece # 13 0x7c0bec:     1 /     1 states, identical
+  piece # 14 0x7c0cec:     1 /     1 states, identical
+  piece # 15 0x7c0dec:     1 /     1 states, identical
+  piece # 16 0x7c0eec:     1 /     1 states, identical
+  piece # 17 0x7c0fec:     1 /     1 states, identical
+  piece # 18 0x7c10ec:     1 /     1 states, identical
+  piece # 19 0x7c11ec:     1 /     1 states, identical
+  piece # 20 0x7c12ec:     1 /     1 states, identical
+  piece # 21 0x7c13ec:     1 /     1 states, identical
+  piece # 22 0x7c14ec:     1 /     1 states, identical
+  piece # 23 0x7c15ec:     1 /     1 states, identical
+  piece # 24 0x7c16ec:     1 /     1 states, identical
+  piece # 25 0x7c17ec:     1 /     1 states, identical
+  piece # 26 0x7c18ec:     1 /     1 states, identical
+  piece # 27 0x7c19ec:     1 /     1 states, identical
+  piece # 28 0x7c1aec:     1 /     1 states, identical
+  piece # 29 0x7c1bec:     1 /     1 states, identical
+  piece # 30 0x7c1cec:     1 /     1 states, identical
+  piece # 31 0x7c1dec:     1 /     1 states, identical
+  piece # 32 0x7c1eec:     1 /     1 states, identical
+  piece # 33 0x7c1fec:     1 /     1 states, identical
+  piece # 34 0x7c20ec:     1 /     1 states, identical
+  piece # 35 0x7c21ec:     1 /     1 states, identical
+  piece # 36 0x7c22ec:     1 /     1 states, identical
+  piece # 37 0x7c23ec:   611 /   611 states, diverges at state 381 (A frame 4379, B frame 4079)
+  piece # 38 0x7c24ec:  4122 /  4217 states, diverges at state 2230 (A frame 4380, B frame 4080)
+  piece # 39 0x7c25ec:   730 /   730 states, diverges at state 455 (A frame 4379, B frame 4079)
+  piece # 40 0x7c26ec:  4122 /  4217 states, diverges at state 2230 (A frame 4380, B frame 4080)
+  piece # 41 0x7c27ec:  3921 /  4016 states, diverges at state 2132 (A frame 4380, B frame 4080)
+  piece # 42 0x7c28ec:  2916 /  2922 states, diverges at state 1426 (A frame 4380, B frame 4080)
+  piece # 43 0x7c29ec:   320 /   320 states, diverges at state 7 (A frame 2391, B frame 2091)
+  piece # 44 0x7c2aec:  3889 /  3984 states, diverges at state 0 (A frame 1980, B frame 1680)
+  piece # 45 0x7c2bec:     1 /     1 states, identical
+  piece # 46 0x7c2cec:     1 /     1 states, identical
+  piece # 47 0x7c2dec:     1 /     1 states, identical
+  piece # 48 0x7c2eec:     1 /     1 states, identical
+  piece # 49 0x7c2fec:     1 /     1 states, identical
+  piece # 50 0x7c30ec:     1 /     1 states, identical
+  piece # 51 0x7c31ec:     1 /     1 states, identical
+  piece # 52 0x7c32ec:     1 /     1 states, identical
+  piece # 53 0x7c33ec:     1 /     1 states, identical
+  piece # 54 0x7c34ec:     1 /     1 states, identical
+  piece # 55 0x7c35ec:     1 /     1 states, identical
+  piece # 56 0x7c36ec:     1 /     1 states, identical
+  piece # 57 0x7c37ec:     1 /     1 states, identical
+  piece # 58 0x7c38ec:     1 /     1 states, identical
+  piece # 59 0x7c39ec:     1 /     1 states, identical
+  piece # 60 0x7c3aec:     1 /     1 states, identical
+  piece # 61 0x7c3bec:     1 /     1 states, identical
+  piece # 62 0x7c3cec:     1 /     1 states, identical
+  piece # 63 0x7c3dec:     1 /     1 states, identical
+  piece # 64 0x7c3eec:     1 /     1 states, identical
+  piece # 65 0x7c3fec:     1 /     1 states, identical
+  piece # 66 0x7c40ec:     1 /     1 states, identical
+  piece # 67 0x7c41ec:     1 /     1 states, identical
+  piece # 68 0x7c42ec:     1 /     1 states, identical
+  piece # 69 0x7c43ec:     1 /     1 states, identical
+  piece # 70 0x7c44ec:     1 /     1 states, identical
+  piece # 71 0x7c45ec:     1 /     1 states, identical
+  piece # 72 0x7c46ec:     1 /     1 states, identical
+  piece # 73 0x7c47ec:     1 /     1 states, identical
+  piece # 74 0x7c48ec:     1 /     1 states, identical
+  piece # 75 0x7c49ec:     1 /     1 states, identical
+  piece # 76 0x7c4aec:     1 /     1 states, identical
+  piece # 77 0x7c4bec:     1 /     1 states, identical
+  piece # 78 0x7c4cec:     1 /     1 states, identical
+  piece # 79 0x7c4dec:     1 /     1 states, identical
+  piece # 80 0x7c4eec:     4 /     4 states, identical
+  piece # 81 0x7c4fec:     1 /     1 states, identical
+  piece # 82 0x7c50ec:     4 /     4 states, identical
+  piece # 83 0x7c51ec:     1 /     1 states, identical
+73 of 84 pieces identical

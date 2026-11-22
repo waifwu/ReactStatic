@@ -1,0 +1,28 @@
+# Play the replay in the second slot (VS01) of the replay browser.
+# Menu path (verified): title -N-> main menu -DOWN x2-> VS Mode -N-> VS submenu
+# -DOWN x2-> REPLAY -N-> "SELECT LOAD SLOT". Choosing REPLAY sets the replay-mode byte
+# (0x78b605) to 1, so MBPROBE_HASH=2 hashes from here on.
+1250 press N 4          # title -> main menu
++80 press DOWN 4        # Arcade Mode
++20 press DOWN 4        # VS Mode
++40 press N 4           # VS submenu
++60 press DOWN 4        # VS COM
++20 press DOWN 4        # REPLAY
++20 press N 4           # SELECT LOAD SLOT
++90 dump
++10 press DOWN 4        # second slot (VS01)
++20 press N 4
++90 dump
++60 dump
++400 dump
++600 dump
++600 dump
++600 dump
++600 dump
++600 dump
++600 dump
++600 dump
++600 dump
++600 dump
++600 dump
++600 exit

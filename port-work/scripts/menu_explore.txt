@@ -1,0 +1,27 @@
+# Experiment 2: title -> VS Mode -> REPLAY browser, back out, then VS COM into a match.
+# Verified so far (title_probe.txt): N at the title opens the main menu; DOWN x2 = VS Mode;
+# N opens VS HUMAN / VS COM / REPLAY.
+1250 press N 4          # title -> main menu
++80 press DOWN 4        # Arcade Mode
++20 press DOWN 4        # VS Mode
++40 press N 4           # VS submenu (cursor on VS HUMAN)
++60 press DOWN 4        # VS COM
++20 press DOWN 4        # REPLAY
++20 press N 4           # open the replay browser
++60 dump
++30 press M 4           # back (P1 second button)
++60 dump
++20 press UP 4          # VS COM
++20 press N 4           # character select
++90 dump
++30 press N 4           # pick the highlighted character
++60 dump
++30 press N 4
++60 dump
++30 press N 4
++90 dump
++30 press N 4
++120 dump
++300 dump
++300 dump
++30 exit
