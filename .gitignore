@@ -11,6 +11,11 @@
 !/port-work/tools/
 !/port-work/scripts/
 !/port-work/replays/
+!/recompiler/
+# Recompiler output (generated C, objects, binaries, run logs) and its Python venv:
+# everything generated from the exe stays in recompiler/out/ and is never committed.
+/recompiler/out/
+/recompiler/.venv/
 
 # Built binaries and caches (rebuild the probe from tools/mbprobe/mbprobe.c)
 *.dll
