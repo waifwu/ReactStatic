@@ -38,7 +38,8 @@ void hle_config_init(void)
     envstr(cfg.overlay_dir, sizeof cfg.overlay_dir, "MBR_OVERLAY", "out/run/overlay");
     envstr(cfg.guest_dir, sizeof cfg.guest_dir, "MBR_GUEST_DIR", "C:\\Games\\MeltyBloodReACT");
     envstr(cfg.log_path, sizeof cfg.log_path, "MBR_LOG", "out/run/hle.log");
-    envstr(cfg.stop_at, sizeof cfg.stop_at, "MBR_STOP_AT", "DirectDrawCreateEx");
+    const char *st = getenv("MBR_STOP_AT"); /* set but empty: never stop */
+    snprintf(cfg.stop_at, sizeof cfg.stop_at, "%s", st ? st : "DirectDrawCreateEx");
     const char *s = getenv("MBR_SOUND");
     cfg.sound = s && *s == '1';
     s = getenv("MBR_INITIAL_ESP");

@@ -464,7 +464,7 @@ Effort figures are rough, for one experienced engineer **[A]**.
     - `tools/compare_trace.py` for the Wine comparison.
     - The generator output is byte-identical across runs **[V]**.
   - **Discovery [V]** (numbers in `out/gen/report.txt`):
-    - 1,213 functions; instruction bytes cover **94.11 % of `.text`**, against Ghidra's 90.1 %.
+    - 1,213 functions; instruction bytes cover **94.11 % of `.text`**, against Ghidra's 90.1 %. Ghidra's function starts are an optional extra seed: without them discovery finds 1,194 functions and 93.93 %.
     - Of the uncovered 27.5 KB: 7.3 KB alignment padding, 8.8 KB in-code jump-table dwords and index bytes, 11.4 KB other.
     - The largest "other" runs are a ~6 KB block at `0x45db10`–`0x45f5xx` that decodes as garbage and is referenced only from data, so it is data **[A]**, and ~3 KB of CRT x87 helpers around `0x470627` that nothing references.
     - Seeds:
@@ -474,7 +474,7 @@ Effort figures are rough, for one experienced engineer **[A]**.
   - **Lifting [V]:**
     - All 1,213 functions are lifted. One instruction is refused: `out 0x12, eax` at `0x463500`, in `0x4634d0` (reached only through the `0x473e20` table).
     - Its bytes `E7 12 A6 00 00` follow three `push`es where a `call` (`E8`) would fit. It is probably a corrupted call in code that never runs **[A]**; it traps if reached.
-    - No SSE/MMX/cmov anywhere. The instruction mix is integer, x87 (including `fsin/fcos/fpatan/fyl2x/f2xm1/fscale/fnsave/frstor`), string ops, `cpuid`, `rdtsc`.
+    - No SSE/MMX/cmov in the lifted code; the 5.9 % of `.text` that is not decoded is not covered by this. The instruction mix is integer, x87 (including `fsin/fcos/fpatan/fyl2x/f2xm1/fscale/fnsave/frstor`), string ops, `cpuid`, `rdtsc`.
   - **Model decisions (plan §4.1 refined):**
     - Registers live in C locals within a function and are synced to a global context around calls.
     - Flags are C locals, computed only where a liveness pass finds them live. A `jcc`/`setcc` right after its setter becomes a direct comparison.
@@ -487,16 +487,17 @@ Effort figures are rough, for one experienced engineer **[A]**.
     - Built with `-ffp-contract=off`, because arm64 clang would otherwise fuse multiply-adds, which x87 never does.
     - Start-up control word `0x027F`, as the Wine reference showed.
     - No floating-point result has been compared with the reference yet.
-  - **Run [V]:** `make run` executes 120 distinct guest functions and 254 HLE calls from the PE entry point to the first `DirectDrawCreateEx`. There are no unknown-target traps, no unimplemented imports, and every return-address check passes. `Debug.txt` is byte-identical to the reference's up to that point, apart from the timestamp.
+  - **Run [V]:** `make run` executes 120 distinct guest functions and 254 HLE calls (235 API calls, 19 COM method calls) from the PE entry point to the first `DirectDrawCreateEx`. There are no unknown-target traps, no unimplemented imports, and every return-address check passes. `Debug.txt` is byte-identical to the reference's up to that point, apart from the timestamp.
   - **Plan corrections [V]:**
     - The first `DirectDrawCreateEx` is not an import call. It is called through `GetProcAddress("DirectDrawCreateEx")` at `0x41837b`, by the DirectX version probe the launcher dialog runs during `WM_INITDIALOG`. So the launcher (§2.7) is already up when DirectDraw is first touched.
     - That probe also calls `DirectDrawCreate` (v1), QIs `IDirectDraw2` and `IDirectDrawSurface3/4`, creates a primary surface, and creates DirectMusic through `CoCreateInstance`. The HLE must therefore answer these older interfaces too, not only the DirectDraw 7 set in §2.2.
     - The three import-table `DirectDrawCreateEx` sites (`FUN_00411810`, `FUN_00412ab0`, `FUN_00412cd0`) were not reached in this span.
     - With `_Path.dat` present, no registry call happens before this point (§2.7).
   - **Comparison with Wine [V]** (`+relay` trace of the reference start-up, calls whose return address is in the exe, up to the first `DirectDrawCreateEx`):
-    - Wine has 389 such calls and messages to `0x45d380`; the recompiled run has 254. **250 align by name, and all 232 aligned API calls come from the same call sites.**
+    - Wine has 389 such calls and messages to `0x45d380`. The recompiled run has 254: 235 API calls and 19 window/dialog-procedure calls.
+    - **249 align by name, with `HeapAlloc` also matched by size, and all 231 aligned API calls come from the same call sites.** Every value difference in the aligned calls falls into one of the classes below. The comparator prints any it cannot class, and there are none.
     - Present in Wine only:
-      - 113 `HeapAlloc`s copying the real environment into the CRT's `environ`; the HLE environment has 3 variables;
+      - 113 `HeapAlloc`s copying the real environment into the CRT's `environ`; the HLE environment has 3 variables. The environment block's own allocation differs in size (`0x1330` vs `0x50`); every other allocation size matches in order;
       - two `CompareStringW` and four `MultiByteToWideChar` in the CRT's time-zone set-up; the HLE reports UTC with empty zone names;
       - Wine's IME messages and its macOS-driver resize messages during the first `PeekMessageA`.
     - Present in the recompiled run only: `DirectInput8Create`, `MessageBoxA` and `DialogBoxParamA`, which go to the probe DLL under Wine and so have no exe `ret=` in the trace; and the dialog-procedure call itself.

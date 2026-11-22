@@ -63,11 +63,12 @@ def split_args(s):
 
 
 class Ev:
-    __slots__ = ('key', 'name', 'args', 'ret', 'retval', 'line', 'kind')
+    __slots__ = ('key', 'name', 'args', 'ret', 'retval', 'line', 'kind', 'in_cb')
 
     def __init__(self, kind, key, name, args, ret, line):
         self.kind, self.key, self.name, self.args, self.ret, self.line = kind, key, name, args, ret, line
         self.retval = None
+        self.in_cb = False
 
 
 def parse(path, source, until, thread='0024'):
@@ -85,6 +86,7 @@ def parse(path, source, until, thread='0024'):
                 key = 'wndproc:' + m.group(4)
                 e = Ev('wndproc', key, '%s proc %s %s' % (m.group(1), m.group(2), m.group(4)),
                        [m.group(3), m.group(5), m.group(6)], None, ln)
+                e.in_cb = any(x.kind == 'wndproc' for x in stack)
                 evs.append(e)
                 stack.append(e)
                 continue
@@ -106,6 +108,9 @@ def parse(path, source, until, thread='0024'):
                 key = (dll + '.' + fn).lower()
                 key = WINE_ALIASES.get(key, key)
                 e = Ev('call', key, dll + '.' + fn, split_args(args), ret, ln)
+                if key == 'kernel32.heapalloc' and len(e.args) == 3:
+                    e.key = key + ':size=' + e.args[2].strip()   # align allocations by size too
+                e.in_cb = any(x.kind == 'wndproc' for x in stack)
                 evs.append(e)
                 stack.append(e)
                 if fn == until:
@@ -116,7 +121,7 @@ def parse(path, source, until, thread='0024'):
                 key = WINE_ALIASES.get((m.group(1) + '.' + m.group(2)).lower(), (m.group(1) + '.' + m.group(2)).lower())
                 ret = int(m.group(4), 16)
                 for e in reversed(stack):
-                    if e.kind == 'call' and e.key == key and e.ret == ret and e.retval is None:
+                    if e.kind == 'call' and e.key.split(':')[0] == key and e.ret == ret and e.retval is None:
                         e.retval = m.group(3)
                         stack.remove(e)
                         break
@@ -193,9 +198,48 @@ def main():
                                                   ('  [called from %s]' % ', '.join(rets[:6])) if rets else ''))
     p('')
     p('== Differences in aligned calls ==')
-    diffs = defaultdict(list)
+    cats = defaultdict(Counter)
+    residual = []
     same_ret_site = 0
     total_aligned_calls = 0
+    wenv = next((e.retval for e in W if e.key == 'kernel32.getenvironmentstringsw'), None)
+    henv = next((e.retval for e in H if e.key == 'kernel32.getenvironmentstringsw'), None)
+    HANDLE_FUNCS = {'kernel32.readfile', 'kernel32.getfilesize', 'kernel32.closehandle', 'kernel32.setfilepointer',
+                    'kernel32.writefile', 'kernel32.releasemutex'}
+
+    def why(w, h, what, x, y):
+        """Known cause of a difference, or None."""
+        try:
+            xi, yi = int(x, 16), int(y, 16)
+        except ValueError:
+            xi = yi = None
+        base = w.key.split(':')[0]
+        if base == 'kernel32.widechartomultibyte' and w.args and len(w.args) > 2:
+            src_w, src_h = arg_value(w.args[2])[0], arg_value(h.args[2])[0]
+            if wenv and henv and src_w == wenv and src_h == henv:
+                return 'environment block (Wine: the real environment; HLE: 3 variables)'
+            if 0xA545A0 <= int(src_w, 16) < 0xA54700:
+                return 'time-zone names (HLE reports UTC with empty names)'
+        if base in ('kernel32.getenvironmentstringsw', 'kernel32.freeenvironmentstringsw', 'kernel32.getcommandlinea'):
+            return 'HLE-owned guest data at a different address'
+        if xi is not None and yi is not None:
+            if xi < 0x10000 and yi < 0x10000 and (base == 'kernel32.createfilea' and what == 'retval' or
+                                                   base in HANDLE_FUNCS and what == 'arg 0'):
+                return 'file handle numbering (Wine had other handles open)'
+            if 0x00380000 <= yi < 0x00400000 and base == 'kernel32.getprocaddress':
+                return 'GetProcAddress: HLE thunk vs Wine DLL address'
+            if (0x02000000 <= xi < 0x04000000 or xi == 0x024E0000) and (0x00E00000 <= yi < 0x20000000):
+                return 'heap address or heap handle'
+            if classify(x) == 'stack' and classify(y) == 'stack' and w.kind == 'wndproc':
+                return 'message struct built on the stack by CreateWindowExA (Wine uses more stack)'
+            if classify(x) == 'stack' and classify(y) == 'stack' and h.in_cb:
+                return 'stack pointer inside a window/dialog callback (Wine uses more stack)'
+            if classify(x) == 'stack' and classify(y) == 'stack' and base in (
+                    'ddraw.directdrawcreate', 'ddraw.directdrawcreateex', 'ole32.cocreateinstance',
+                    'kernel32.getsysteminfo', 'kernel32.globalmemorystatus', 'user32.setwindowtexta'):
+                return 'stack pointer inside the dialog procedure (Wine runs it deeper in DialogBoxParamA)'
+        return None
+
     for blk in sm.get_matching_blocks():
         for k in range(blk.size):
             w, h = W[blk.a + k], H[blk.b + k]
@@ -204,29 +248,33 @@ def main():
                 if w.ret == h.ret:
                     same_ret_site += 1
                 else:
-                    diffs[w.key].append('call site %08x vs %08x' % (w.ret, h.ret))
+                    residual.append('%s: call site %08x vs %08x' % (w.name, w.ret, h.ret))
             if len(w.args) != len(h.args):
-                diffs[w.key].append('argument count %d vs %d' % (len(w.args), len(h.args)))
+                residual.append('%s: argument count %d vs %d' % (w.name, len(w.args), len(h.args)))
                 continue
+            items = []
             for i, (x, y) in enumerate(zip(w.args, h.args)):
                 xv, xs = arg_value(x)
                 yv, ys = arg_value(y)
                 if xv.lower() != yv.lower():
-                    diffs[w.key].append('arg %d %s: %s vs %s' % (i, classify(xv), xv, yv) if classify(xv) != 'text'
-                                        else 'arg %d differs' % i)
+                    items.append(('arg %d' % i, xv, yv))
                 elif xs and ys and not same_string(xs, ys):
-                    diffs[w.key].append('arg %d %sstring differs' % (i, 'wide ' if xs.startswith('L"') else ''))
-            if w.retval is not None and h.retval is not None and w.retval != h.retval and w.key not in VOID:
-                diffs[w.key].append('retval %s vs %s' % (w.retval, h.retval))
+                    items.append(('arg %d string' % i, 'text', 'text'))
+            if w.retval is not None and h.retval is not None and w.retval != h.retval and w.key.split(':')[0] not in VOID:
+                items.append(('retval', w.retval, h.retval))
+            for what, x, y in items:
+                c = why(w, h, what, x, y)
+                if c:
+                    cats[c][w.key.split(':')[0]] += 1
+                else:
+                    residual.append('%s (Wine log line %d): %s %s vs %s' % (w.name, w.line, what, x, y))
     p('aligned API calls made from the same call site: %d of %d' % (same_ret_site, total_aligned_calls))
-    for key in sorted(diffs):
-        c = Counter(diffs[key])
-        n = sum(1 for e in W if e.key == key)
-        p('  %s (%d calls):' % (key, n))
-        for d, cnt in c.most_common(12):
-            p('      %s%s' % (d, ' (x%d)' % cnt if cnt > 1 else ''))
-        if len(c) > 12:
-            p('      ... %d more distinct differences' % (len(c) - 12))
+    p('explained differences:')
+    for c in sorted(cats):
+        p('  %s: %d (%s)' % (c, sum(cats[c].values()), ', '.join('%s x%d' % kv for kv in sorted(cats[c].items()))))
+    p('unexplained differences: %d' % len(residual))
+    for r in residual:
+        p('  ' + r)
     text = '\n'.join(out) + '\n'
     if a.out:
         open(a.out, 'w').write(text)
