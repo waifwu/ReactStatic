@@ -80,6 +80,7 @@ class FuncLifter:
         self.unsupported = []
         self.addrs = sorted(fn.insns)
         self.need_labels = set()
+        self.ret_flags = ctx.ret_flags.get(fn.entry, 0) if hasattr(ctx, 'ret_flags') else 0
 
     # ---------------------------------------------------------------- naming
     @staticmethod
@@ -114,16 +115,18 @@ class FuncLifter:
         """(read, killed) arithmetic flag sets for liveness."""
         m = ins.mnemonic
         if ins.flow_control in (FC.CALL, FC.INDIRECT_CALL):
-            return 0, ARITH                      # callee defines flags; not carried
+            return 0, ARITH                      # callee defines flags (passed back via cpu.flags if needed)
+        if ins.flow_control == FC.RETURN:
+            return self.ret_flags, 0             # flags some caller branches on after calling us
         rd = ins.rflags_read & ARITH
         mod = ins.rflags_modified & ARITH
         if m in (M.SHL, M.SAL, M.SHR, M.SAR, M.ROL, M.ROR, M.RCL, M.RCR) and ins.op_count > 1 and \
                 ins.op1_kind == OK.REGISTER:
-            return rd | mod, 0                   # count may be 0: flags pass through
+            return rd, 0                         # count may be 0: live flags pass through
         if m in (M.SHLD, M.SHRD) and ins.op_count > 2 and ins.op2_kind == OK.REGISTER:
-            return rd | mod, 0
+            return rd, 0
         if (ins.has_rep_prefix or ins.has_repne_prefix) and m in (M.SCASB, M.SCASW, M.SCASD, M.CMPSB, M.CMPSW, M.CMPSD):
-            return rd | mod, 0                   # ecx may be 0: flags pass through
+            return rd, 0                         # ecx may be 0: live flags pass through
         if m == M.PUSHFD or m == M.PUSHF:
             return ARITH, 0
         return rd, mod
@@ -151,11 +154,15 @@ class FuncLifter:
         self.live_in, self.live_out = live_in, live_out
         if live_in[fn.entry] & ARITH:
             self.warnings.append('flags %s live at function entry' % self.flagstr(live_in[fn.entry]))
-        # flags live right after a call -> read stale values
+        # flags live right after a call: direct callees hand them back through cpu.flags
+        self.flags_after_call = {}
         for a in self.addrs:
             ins = fn.insns[a]
             if ins.flow_control in (FC.CALL, FC.INDIRECT_CALL) and live_out[a] & ARITH:
-                self.warnings.append('flags %s live after call at %#x' % (self.flagstr(live_out[a]), a))
+                t = ins.near_branch_target if ins.flow_control == FC.CALL else None
+                self.flags_after_call[a] = (t, live_out[a] & ARITH)
+                if t is None or t not in self.ctx.func_entries:
+                    self.warnings.append('flags %s live after indirect/import call at %#x' % (self.flagstr(live_out[a]), a))
 
     @staticmethod
     def flagstr(bits):
@@ -487,6 +494,8 @@ class FuncLifter:
         ret = a + ins.len
         push = 'esp -= 4; wr32(esp, 0x%xu); SYNC_OUT();' % ret
         after = ' SYNC_IN(); CHECK_RET(0x%xu, 0x%xu);' % (ret, a)
+        if a in self.flags_after_call:
+            after += ' FLAGS_FROM_CPU();'
         if a in self.fn.noreturn_calls:
             after = ' noreturn_returned(0x%xu); return;' % a
         if ins.flow_control == FC.CALL:
@@ -794,14 +803,15 @@ class FuncLifter:
             self.emit_flags(a, 'mul', size)
             return
         size = self.opsize(ins, 0)
-        if size != 32:
-            raise Unsupported('imul 16-bit')
+        if size not in (16, 32):
+            raise Unsupported('imul %d-bit' % size)
         if ins.op_count == 2:
             x, y = self.rd(ins, 0), self.rd(ins, 1)
         else:
-            x, y = self.rd(ins, 1), '0x%xu' % (ins.immediate(2) & 0xFFFFFFFF)
-        self.emit('{ int64_t p = (int64_t)(int32_t)%s * (int64_t)(int32_t)%s; fr = (uint32_t)p; '
-                  'fb = (p != (int64_t)(int32_t)fr); %s }' % (x, y, self.wr(ins, 0, 'fr')))
+            x, y = self.rd(ins, 1), '0x%xu' % (ins.immediate(2) & ((1 << size) - 1))
+        st = STYPE[size]
+        self.emit('{ int64_t p = (int64_t)(%s)%s * (int64_t)(%s)%s; fr = (%s)p; '
+                  'fb = (p != (int64_t)(%s)fr); %s }' % (st, x, st, y, UTYPE[size], st, self.wr(ins, 0, 'fr')))
         self.emit_flags(a, 'mul', size)
 
     def i_mul(self, a, ins):
@@ -936,6 +946,8 @@ class FuncLifter:
 
     def i_ret(self, a, ins):
         n = ins.immediate(0) if ins.op_count else 0
+        if self.ret_flags:
+            self.emit('FLAGS_TO_CPU();')
         self.emit('cpu.ret_addr = rd32(esp); esp += %du; SYNC_OUT(); return;' % (4 + n))
 
     # --- string instructions

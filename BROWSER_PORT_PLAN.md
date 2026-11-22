@@ -12,7 +12,8 @@ Claims are tagged **[V]** (verified: address, file offset or command output give
 - *the Phase 0 progress notes in §5;*
 - *the Phase 6 acceptance wording;*
 - *the §8 x87 row update;*
-- *the `replay` folder line in Appendix A.*
+- *the `replay` folder line in Appendix A;*
+- *the Phase 2 progress note in §5 (recompiler, first milestone).*
 
 ---
 
@@ -456,6 +457,66 @@ Effort figures are rough, for one experienced engineer **[A]**.
   - 100 % of reachable code lifted;
   - zero unknown-target traps in a scripted run: boot → title → menus → versus → a round → replay browser;
   - the boot log matches the Wine trace up to the first DirectDraw call.
+- **Progress, 2026-11-22: first milestone, native start-up to `DirectDrawCreateEx`.** Source in `recompiler/`, with a README covering design, usage and numbers. Generated C and run output stay in the ignored `recompiler/out/`.
+  - **Tooling:**
+    - Python generator using iced-x86;
+    - C runtime and HLE layer, built with clang at -O1 for generated code;
+    - `tools/compare_trace.py` for the Wine comparison.
+    - The generator output is byte-identical across runs **[V]**.
+  - **Discovery [V]** (numbers in `out/gen/report.txt`):
+    - 1,213 functions; instruction bytes cover **94.11 % of `.text`**, against Ghidra's 90.1 %.
+    - Of the uncovered 27.5 KB: 7.3 KB alignment padding, 8.8 KB in-code jump-table dwords and index bytes, 11.4 KB other.
+    - The largest "other" runs are a ~6 KB block at `0x45db10`–`0x45f5xx` that decodes as garbage and is referenced only from data, so it is data **[A]**, and ~3 KB of CRT x87 helpers around `0x470627` that nothing references.
+    - Seeds:
+      - the 30 immediate code pointers of §2.5 reconcile: 29 are pushed or stored in code reached from the entry point and Ghidra's starts, and the 30th (`0x453970`, pushed at `0x453960`) is in a function found only through the `.data` pointer at `0x476004`;
+      - 42 functions come from code pointers in `.rdata`/`.data` (tables only, or 16-byte-aligned singletons with a clean decode). They include a table of 16 at `0x473e20` into `0x462680`–`0x463770`, a region Ghidra had not made into functions.
+    - 178 jump tables. 26 have no `cmp`/`and` bound and are sized by scanning the code-pointer run: 24 in MSVC's `memcpy`/`memmove` (offset and negative indices), plus `0x4143bf` and `0x457035`. Indirect jumps switch on the target address read at run time, so a wrong bound shows up as a trap, never as a wrong jump.
+  - **Lifting [V]:**
+    - All 1,213 functions are lifted. One instruction is refused: `out 0x12, eax` at `0x463500`, in `0x4634d0` (reached only through the `0x473e20` table).
+    - Its bytes `E7 12 A6 00 00` follow three `push`es where a `call` (`E8`) would fit. It is probably a corrupted call in code that never runs **[A]**; it traps if reached.
+    - No SSE/MMX/cmov anywhere. The instruction mix is integer, x87 (including `fsin/fcos/fpatan/fyl2x/f2xm1/fscale/fnsave/frstor`), string ops, `cpuid`, `rdtsc`.
+  - **Model decisions (plan §4.1 refined):**
+    - Registers live in C locals within a function and are synced to a global context around calls.
+    - Flags are C locals, computed only where a liveness pass finds them live. A `jcc`/`setcc` right after its setter becomes a direct comparison.
+    - `call` pushes the real return address, and every return is checked against it.
+    - Indirect targets dispatch through a sorted function table plus HLE thunk addresses.
+    - New finding **[V]**: flags must sometimes cross a call. The CRT function `0x46bc95` returns its result in ZF, and `0x4692dc` branches on it right after the call. The lifter detects this and hands the flags back through the context.
+  - **x87 [A]:**
+    - Doubles with precision-control rounding (24-bit rounds to `float`) and rounding control in `fist`/`frndint`.
+    - 64-bit precision mode is approximated by doubles: neither arm64 nor wasm has an 80-bit `long double`.
+    - Built with `-ffp-contract=off`, because arm64 clang would otherwise fuse multiply-adds, which x87 never does.
+    - Start-up control word `0x027F`, as the Wine reference showed.
+    - No floating-point result has been compared with the reference yet.
+  - **Run [V]:** `make run` executes 120 distinct guest functions and 254 HLE calls from the PE entry point to the first `DirectDrawCreateEx`. There are no unknown-target traps, no unimplemented imports, and every return-address check passes. `Debug.txt` is byte-identical to the reference's up to that point, apart from the timestamp.
+  - **Plan corrections [V]:**
+    - The first `DirectDrawCreateEx` is not an import call. It is called through `GetProcAddress("DirectDrawCreateEx")` at `0x41837b`, by the DirectX version probe the launcher dialog runs during `WM_INITDIALOG`. So the launcher (§2.7) is already up when DirectDraw is first touched.
+    - That probe also calls `DirectDrawCreate` (v1), QIs `IDirectDraw2` and `IDirectDrawSurface3/4`, creates a primary surface, and creates DirectMusic through `CoCreateInstance`. The HLE must therefore answer these older interfaces too, not only the DirectDraw 7 set in §2.2.
+    - The three import-table `DirectDrawCreateEx` sites (`FUN_00411810`, `FUN_00412ab0`, `FUN_00412cd0`) were not reached in this span.
+    - With `_Path.dat` present, no registry call happens before this point (§2.7).
+  - **Comparison with Wine [V]** (`+relay` trace of the reference start-up, calls whose return address is in the exe, up to the first `DirectDrawCreateEx`):
+    - Wine has 389 such calls and messages to `0x45d380`; the recompiled run has 254. **250 align by name, and all 232 aligned API calls come from the same call sites.**
+    - Present in Wine only:
+      - 113 `HeapAlloc`s copying the real environment into the CRT's `environ`; the HLE environment has 3 variables;
+      - two `CompareStringW` and four `MultiByteToWideChar` in the CRT's time-zone set-up; the HLE reports UTC with empty zone names;
+      - Wine's IME messages and its macOS-driver resize messages during the first `PeekMessageA`.
+    - Present in the recompiled run only: `DirectInput8Create`, `MessageBoxA` and `DialogBoxParamA`, which go to the probe DLL under Wine and so have no exe `ret=` in the trace; and the dialog-procedure call itself.
+    - Value differences in aligned calls:
+      - heap addresses and the heap handle;
+      - file handles (Wine had other handles open);
+      - `GetProcAddress` results (Wine's DLL addresses vs HLE thunks);
+      - the environment block;
+      - stack pointers passed from inside window and dialog callbacks: Wine's `CreateWindowExA` and modal dialog use 0.6–3.7 KB more stack than the HLE does.
+    - Stack buffers before any callback are at the same addresses, because the HLE starts ESP at `0x0012FF00`.
+  - **Memory layout differs from §4.2 [V]:**
+    - The guest stack sits at `0x30000`–`0x130000` so stack pointers compare with Wine.
+    - Guest-visible HLE data and thunks take `0x140000`–`0x400000`.
+    - So the region below `0x400000` is guest-visible, not free for host data. The wasm build will need Emscripten's static data and stack moved elsewhere **[A]**.
+  - **Not done yet:**
+    - anything after `DirectDrawCreateEx` (Phase 3 HLE);
+    - threads: `CreateThread` is logged and not run, and none is created in this span;
+    - instruction-level differential tests;
+    - the wasm build;
+    - the scripted-run and 100 %-reachable acceptance criteria above.
 
 ### Phase 3: Graphics HLE (2–4 weeks)
 - DDraw surfaces, texture formats, `Lock/Unlock`, the D3D7 subset from §2.2, present, GDI `TextOutA` on surfaces.

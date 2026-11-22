@@ -1,0 +1,814 @@
+/* KERNEL32 HLE. Return values follow what the Wine reference returned where the
+ * relay trace shows them (GetVersion, GetACP, standard handles, GetFileType, ...). */
+#define _DARWIN_C_SOURCE
+#include "hle.h"
+#include "hle_modules.h"
+#include "layout.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+uint32_t g_last_error;
+#define SETERR(e) (g_last_error = (e))
+
+/* ------------------------------------------------------------------ handles */
+enum { H_FREE, H_FILE, H_MUTEX, H_EVENT, H_THREAD, H_MAPPING };
+typedef struct { int kind; int fd; char path[1024]; } Handle;
+#define H_BASE 0xACu
+#define H_MAX 256
+static Handle handles[H_MAX];
+
+static uint32_t handle_new(int kind)
+{
+    for (int i = 0; i < H_MAX; i++)
+        if (handles[i].kind == H_FREE) {
+            handles[i].kind = kind;
+            handles[i].fd = -1;
+            handles[i].path[0] = 0;
+            return H_BASE + 4u * (uint32_t)i;
+        }
+    return 0;
+}
+
+static Handle *handle_get(uint32_t h)
+{
+    if (h < H_BASE || (h - H_BASE) % 4 || (h - H_BASE) / 4 >= H_MAX) return NULL;
+    Handle *p = &handles[(h - H_BASE) / 4];
+    return p->kind == H_FREE ? NULL : p;
+}
+
+/* ------------------------------------------------------------------ paths */
+/* Guest path -> host path. `rel` receives the path relative to the game folder when the
+ * file belongs to it (relative path, or under MBR_GUEST_DIR); such files are read from
+ * the overlay first and always written to the overlay, so the game folder is never modified. */
+static int map_path(const char *gp, char *host, size_t n, char *rel, size_t reln)
+{
+    const HleConfig *cf = hle_config();
+    char p[1024];
+    size_t k = 0;
+    for (size_t i = 0; gp[i] && k < sizeof p - 1; i++) p[k++] = gp[i] == '\\' ? '/' : gp[i];
+    p[k] = 0;
+    /* collapse "/./" and leading "./" */
+    char q[1024];
+    size_t j = 0;
+    for (size_t i = 0; p[i];) {
+        if ((i == 0 || p[i - 1] == '/') && p[i] == '.' && p[i + 1] == '/') { i += 2; continue; }
+        if (p[i] == '/' && j && q[j - 1] == '/') { i++; continue; }
+        q[j++] = p[i++];
+    }
+    q[j] = 0;
+    rel[0] = 0;
+    char gdir[300];
+    k = 0;
+    for (size_t i = 0; cf->guest_dir[i] && k < sizeof gdir - 1; i++) gdir[k++] = cf->guest_dir[i] == '\\' ? '/' : cf->guest_dir[i];
+    gdir[k] = 0;
+    size_t gl = strlen(gdir);
+    if (strncasecmp(q, gdir, gl) == 0 && (q[gl] == '/' || q[gl] == 0)) {
+        snprintf(rel, reln, "%s", q[gl] == '/' ? q + gl + 1 : "");
+    } else if (q[0] && q[1] == ':') {
+        if (q[0] != 'c' && q[0] != 'C') return -1;
+        snprintf(host, n, "%s%s%s", cf->drive_c, q[2] == '/' ? "" : "/", q + 2);
+        return 0;
+    } else {
+        snprintf(rel, reln, "%s", q);
+    }
+    char ov[1100];
+    snprintf(ov, sizeof ov, "%s/%s", cf->overlay_dir, rel);
+    struct stat st;
+    if (stat(ov, &st) == 0) snprintf(host, n, "%s", ov);
+    else snprintf(host, n, "%s/%s", cf->game_dir, rel);
+    return 1;
+}
+
+static void overlay_path(const char *rel, char *out, size_t n)
+{
+    snprintf(out, n, "%s/%s", hle_config()->overlay_dir, rel);
+    char *sl = strrchr(out, '/');
+    if (sl) {   /* make parent folders */
+        *sl = 0;
+        char tmp[1024];
+        snprintf(tmp, sizeof tmp, "%s", out);
+        for (char *p = tmp + 1; *p; p++)
+            if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+        mkdir(tmp, 0755);
+        *sl = '/';
+    }
+}
+
+static int copy_file(const char *from, const char *to)
+{
+    int a = open(from, O_RDONLY);
+    if (a < 0) return -1;
+    int b = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (b < 0) { close(a); return -1; }
+    char buf[65536];
+    ssize_t r;
+    while ((r = read(a, buf, sizeof buf)) > 0)
+        if (write(b, buf, (size_t)r) != r) break;
+    close(a);
+    close(b);
+    return 0;
+}
+
+static uint32_t errno_to_win(void)
+{
+    return errno == ENOENT ? 2 : errno == ENOTDIR ? 3 : errno == EACCES ? 5 : errno == EEXIST ? 80 : 31;
+}
+
+static uint32_t k_CreateFileA(HleCtx *c)
+{
+    const char *gp = gstr(ARG(0));
+    uint32_t access = ARG(1), disp = ARG(4);
+    char host[1100], rel[1024];
+    int m = map_path(gp, host, sizeof host, rel, sizeof rel);
+    if (m < 0) { SETERR(3); return 0xFFFFFFFFu; }
+    int writing = (access & 0x40000000u) || disp == 1 || disp == 2 || disp == 5;
+    int flags = writing ? ((access & 0x80000000u) ? O_RDWR : O_WRONLY) : O_RDONLY;
+    if (writing) {
+        if (m == 0) { SETERR(5); return 0xFFFFFFFFu; }   /* never write outside the game folder */
+        char ov[1100];
+        overlay_path(rel, ov, sizeof ov);
+        struct stat st;
+        if (stat(ov, &st) != 0 && (disp == 3 || disp == 4 || disp == 5) && stat(host, &st) == 0) copy_file(host, ov);
+        snprintf(host, sizeof host, "%s", ov);
+        switch (disp) {
+        case 1: flags |= O_CREAT | O_EXCL; break;
+        case 2: flags |= O_CREAT | O_TRUNC; break;
+        case 4: flags |= O_CREAT; break;
+        case 5: flags |= O_TRUNC; break;
+        default: break;
+        }
+    } else if (disp == 2 || disp == 4) {
+        flags |= O_CREAT;
+    }
+    int fd = open(host, flags, 0644);
+    if (fd < 0) { SETERR(errno_to_win()); return 0xFFFFFFFFu; }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) { close(fd); SETERR(5); return 0xFFFFFFFFu; }
+    uint32_t h = handle_new(H_FILE);
+    Handle *p = handle_get(h);
+    p->fd = fd;
+    snprintf(p->path, sizeof p->path, "%s", host);
+    hle_log("  -> %s\n", host);
+    SETERR(0);
+    return h;
+}
+
+static uint32_t k_ReadFile(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    uint32_t buf = ARG(1), n = ARG(2), pread_ = ARG(3);
+    if (!p || p->fd < 0) { SETERR(6); return 0; }
+    uint32_t done = 0;
+    while (done < n) {
+        ssize_t r = read(p->fd, G2H(buf + done), n - done);
+        if (r <= 0) break;
+        done += (uint32_t)r;
+    }
+    if (pread_) wr32(pread_, done);
+    return 1;
+}
+
+static uint32_t k_WriteFile(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    uint32_t buf = ARG(1), n = ARG(2), pw = ARG(3);
+    if (!p || p->fd < 0) {
+        /* standard handles: echo to the log */
+        if (ARG(0) == 0x0c || ARG(0) == 0x10) {
+            hle_log("  [std] %.*s\n", (int)n, (const char *)G2H(buf));
+            if (pw) wr32(pw, n);
+            return 1;
+        }
+        SETERR(6);
+        return 0;
+    }
+    ssize_t r = write(p->fd, G2H(buf), n);
+    if (pw) wr32(pw, r > 0 ? (uint32_t)r : 0);
+    return r >= 0;
+}
+
+static uint32_t k_GetFileSize(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    struct stat st;
+    if (!p || fstat(p->fd, &st) != 0) { SETERR(6); return 0xFFFFFFFFu; }
+    if (ARG(1)) wr32(ARG(1), (uint32_t)((uint64_t)st.st_size >> 32));
+    return (uint32_t)st.st_size;
+}
+
+static uint32_t k_SetFilePointer(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    if (!p) { SETERR(6); return 0xFFFFFFFFu; }
+    int64_t dist = (int32_t)ARG(1);
+    if (ARG(2)) dist = (int64_t)(((uint64_t)rd32(ARG(2)) << 32) | ARG(1));
+    int wh = ARG(3) == 0 ? SEEK_SET : ARG(3) == 1 ? SEEK_CUR : SEEK_END;
+    off_t r = lseek(p->fd, (off_t)dist, wh);
+    if (r < 0) { SETERR(131); return 0xFFFFFFFFu; }
+    if (ARG(2)) wr32(ARG(2), (uint32_t)((uint64_t)r >> 32));
+    return (uint32_t)r;
+}
+
+static uint32_t k_CloseHandle(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    if (!p) { SETERR(6); return 0; }
+    if (p->fd >= 0) close(p->fd);
+    p->kind = H_FREE;
+    return 1;
+}
+
+static uint32_t k_GetFileAttributesA(HleCtx *c)
+{
+    char host[1100], rel[1024];
+    struct stat st;
+    if (map_path(gstr(ARG(0)), host, sizeof host, rel, sizeof rel) < 0 || stat(host, &st) != 0) {
+        SETERR(2);
+        return 0xFFFFFFFFu;
+    }
+    return S_ISDIR(st.st_mode) ? 0x10u : 0x20u;
+}
+
+static uint32_t k_DeleteFileA(HleCtx *c)
+{
+    char host[1100], rel[1024];
+    int m = map_path(gstr(ARG(0)), host, sizeof host, rel, sizeof rel);
+    if (m <= 0) { SETERR(5); return 0; }
+    char ov[1100];
+    snprintf(ov, sizeof ov, "%s/%s", hle_config()->overlay_dir, rel);
+    if (unlink(ov) != 0) { SETERR(2); return 0; }
+    return 1;
+}
+
+static uint32_t k_FlushFileBuffers(HleCtx *c) { (void)c; return 1; }
+
+/* ------------------------------------------------------------------ heap */
+/* One allocator for every heap handle: 8-byte header [size][capacity] before each
+ * block, 8-byte aligned blocks, segregated free lists. */
+#define VA_LO 0x20000000u
+static uint32_t heap_brk = GUEST_HEAP_LO;
+static uint32_t va_brk = VA_LO;
+#define NCLASS 513
+static uint32_t freelist[NCLASS]; /* class i holds blocks of capacity 8*i; class 0 = large, first fit */
+
+static uint32_t heap_alloc(uint32_t size, int zero)
+{
+    uint32_t cap = (size + 7u) & ~7u;
+    if (cap == 0) cap = 8;
+    uint32_t cls = cap / 8 < NCLASS ? cap / 8 : 0;
+    uint32_t p = 0;
+    if (cls && freelist[cls]) {
+        p = freelist[cls];
+        freelist[cls] = rd32(p);
+    } else if (!cls) {
+        uint32_t prev = 0;
+        for (uint32_t q = freelist[0]; q; prev = q, q = rd32(q))
+            if (rd32(q - 4) >= cap) {
+                if (prev) wr32(prev, rd32(q)); else freelist[0] = rd32(q);
+                p = q;
+                cap = rd32(q - 4);
+                break;
+            }
+    }
+    if (!p) {
+        if (heap_brk + 8 + cap > VA_LO) return 0;
+        p = heap_brk + 8;
+        heap_brk += 8 + cap;
+        wr32(p - 4, cap);
+    }
+    wr32(p - 8, size);
+    if (zero) memset(G2H(p), 0, rd32(p - 4));
+    return p;
+}
+
+static void heap_free(uint32_t p)
+{
+    if (!p) return;
+    uint32_t cap = rd32(p - 4);
+    uint32_t cls = cap / 8 < NCLASS ? cap / 8 : 0;
+    wr32(p, freelist[cls]);
+    freelist[cls] = p;
+}
+
+static uint32_t k_HeapCreate(HleCtx *c) { (void)c; static uint32_t next = 0x00E00000u; next += 0x10000; return next; }
+static uint32_t k_HeapDestroy(HleCtx *c) { (void)c; return 1; }
+static uint32_t k_HeapAlloc(HleCtx *c) { return heap_alloc(ARG(2), ARG(1) & 8); }
+static uint32_t k_HeapFree(HleCtx *c) { heap_free(ARG(2)); return 1; }
+static uint32_t k_HeapSize(HleCtx *c) { return ARG(2) ? rd32(ARG(2) - 8) : 0xFFFFFFFFu; }
+
+static uint32_t k_HeapReAlloc(HleCtx *c)
+{
+    uint32_t flags = ARG(1), p = ARG(2), size = ARG(3);
+    if (!p) return heap_alloc(size, flags & 8);
+    uint32_t old = rd32(p - 8), cap = rd32(p - 4);
+    if (size <= cap) {
+        if ((flags & 8) && size > old) memset(G2H(p + old), 0, size - old);
+        wr32(p - 8, size);
+        return p;
+    }
+    if (flags & 0x10) return 0; /* HEAP_REALLOC_IN_PLACE_ONLY */
+    uint32_t q = heap_alloc(size, flags & 8);
+    if (!q) return 0;
+    guest_memmove(q, p, old);
+    heap_free(p);
+    return q;
+}
+
+static uint32_t k_GlobalAlloc(HleCtx *c) { return heap_alloc(ARG(1), ARG(0) & 0x40); }
+static uint32_t k_GlobalFree(HleCtx *c) { heap_free(ARG(0)); return 0; }
+
+static uint32_t k_VirtualAlloc(HleCtx *c)
+{
+    uint32_t addr = ARG(0), size = ARG(1);
+    if (addr) return addr; /* commit inside an earlier reservation */
+    uint32_t a = (va_brk + 0xFFFFu) & ~0xFFFFu;
+    uint32_t sz = (size + 0xFFFu) & ~0xFFFu;
+    if (a + sz > GUEST_HEAP_HI) { SETERR(8); return 0; }
+    va_brk = a + sz;
+    memset(G2H(a), 0, sz);
+    return a;
+}
+
+static uint32_t k_VirtualFree(HleCtx *c) { (void)c; return 1; }
+
+/* ------------------------------------------------------------------ process / version */
+static uint32_t k_GetVersion(HleCtx *c) { (void)c; return 0x23F00206u; } /* 6.2 build 9200, as Wine reported */
+
+static uint32_t k_GetVersionExA(HleCtx *c)
+{
+    uint32_t p = ARG(0);
+    uint32_t sz = rd32(p);
+    if (sz < 148) { SETERR(122); return 0; }
+    memset(G2H(p + 4), 0, sz - 4);
+    wr32(p + 4, 6);
+    wr32(p + 8, 2);
+    wr32(p + 12, 9200);
+    wr32(p + 16, 2); /* VER_PLATFORM_WIN32_NT */
+    return 1;
+}
+
+static uint32_t cmdline_ptr, env_w_ptr, env_a_ptr;
+
+static uint32_t k_GetCommandLineA(HleCtx *c)
+{
+    (void)c;
+    if (!cmdline_ptr) {
+        char s[400];
+        snprintf(s, sizeof s, "%s\\mbr.exe", hle_config()->guest_dir);
+        cmdline_ptr = hle_strdup(s);
+    }
+    return cmdline_ptr;
+}
+
+static const char *const ENV[] = { "PATH=C:\\windows\\system32;C:\\windows", "SystemRoot=C:\\windows",
+                                   "WINDIR=C:\\windows", NULL };
+
+static uint32_t k_GetEnvironmentStringsW(HleCtx *c)
+{
+    (void)c;
+    if (!env_w_ptr) {
+        uint32_t n = 1;
+        for (int i = 0; ENV[i]; i++) n += (uint32_t)strlen(ENV[i]) + 1;
+        env_w_ptr = hle_alloc(2 * n);
+        uint32_t a = env_w_ptr;
+        for (int i = 0; ENV[i]; i++) {
+            for (const char *s = ENV[i]; *s; s++, a += 2) wr16(a, (uint8_t)*s);
+            a += 2;
+        }
+    }
+    return env_w_ptr;
+}
+
+static uint32_t k_GetEnvironmentStrings(HleCtx *c)
+{
+    (void)c;
+    if (!env_a_ptr) {
+        uint32_t n = 1;
+        for (int i = 0; ENV[i]; i++) n += (uint32_t)strlen(ENV[i]) + 1;
+        env_a_ptr = hle_alloc(n);
+        uint32_t a = env_a_ptr;
+        for (int i = 0; ENV[i]; i++) { gput_str(a, ENV[i], 1000); a += (uint32_t)strlen(ENV[i]) + 1; }
+    }
+    return env_a_ptr;
+}
+
+static uint32_t k_FreeEnvironmentStrings(HleCtx *c) { (void)c; return 1; }
+
+static uint32_t k_GetEnvironmentVariableA(HleCtx *c)
+{
+    const char *name = gstr(ARG(0));
+    for (int i = 0; ENV[i]; i++) {
+        size_t l = strlen(name);
+        if (strncasecmp(ENV[i], name, l) == 0 && ENV[i][l] == '=') {
+            const char *v = ENV[i] + l + 1;
+            uint32_t vl = (uint32_t)strlen(v);
+            if (ARG(2) <= vl) return vl + 1;
+            gput_str(ARG(1), v, ARG(2));
+            return vl;
+        }
+    }
+    SETERR(203);
+    return 0;
+}
+
+static uint32_t k_GetStartupInfoA(HleCtx *c)
+{
+    uint32_t p = ARG(0);
+    memset(G2H(p), 0, 68);
+    wr32(p, 68);
+    return 0;
+}
+
+static uint32_t k_GetStdHandle(HleCtx *c)
+{
+    switch (ARG(0)) {
+    case 0xFFFFFFF6u: return 0x08;
+    case 0xFFFFFFF5u: return 0x0c;
+    case 0xFFFFFFF4u: return 0x10;
+    default: SETERR(6); return 0xFFFFFFFFu;
+    }
+}
+
+static uint32_t k_GetFileType(HleCtx *c)
+{
+    uint32_t h = ARG(0);
+    if (h == 0x08 || h == 0x0c || h == 0x10) return 1; /* the reference ran with output redirected to a file */
+    return handle_get(h) ? 1 : 0;
+}
+
+static uint32_t k_SetHandleCount(HleCtx *c) { return ARG(0); }
+static uint32_t k_GetLastError(HleCtx *c) { (void)c; return g_last_error; }
+static uint32_t k_GetCurrentProcess(HleCtx *c) { (void)c; return 0xFFFFFFFFu; }
+
+static uint32_t k_ExitProcess(HleCtx *c)
+{
+    char s[64];
+    snprintf(s, sizeof s, "ExitProcess(%u)", ARG(0));
+    hle_stop(s);
+}
+
+static uint32_t k_TerminateProcess(HleCtx *c)
+{
+    char s[64];
+    snprintf(s, sizeof s, "TerminateProcess(%u)", ARG(1));
+    hle_stop(s);
+}
+
+static uint32_t k_GetModuleFileNameA(HleCtx *c)
+{
+    char s[400];
+    snprintf(s, sizeof s, "%s\\mbr.exe", hle_config()->guest_dir);
+    uint32_t n = ARG(2);
+    gput_str(ARG(1), s, n);
+    uint32_t l = (uint32_t)strlen(s);
+    return l < n ? l : n;
+}
+
+static uint32_t k_GetModuleHandleA(HleCtx *c)
+{
+    if (!ARG(0)) return IMAGE_LO;
+    uint32_t h = hle_module_handle(gstr(ARG(0)));
+    if (!h) SETERR(126);
+    return h;
+}
+
+static uint32_t k_LoadLibraryA(HleCtx *c)
+{
+    uint32_t h = hle_module_handle(gstr(ARG(0)));
+    if (!h) SETERR(126);
+    return h;
+}
+
+static uint32_t k_FreeLibrary(HleCtx *c) { (void)c; return 1; }
+
+static uint32_t k_GetProcAddress(HleCtx *c)
+{
+    const char *dll = hle_module_name(ARG(0));
+    if (!dll || ARG(1) < 0x10000) { SETERR(127); return 0; }
+    uint32_t t = hle_proc_address(dll, gstr(ARG(1)));
+    if (!t) SETERR(127);
+    return t;
+}
+
+static uint32_t k_IsProcessorFeaturePresent(HleCtx *c) { (void)c; return 0; } /* as the reference */
+
+static uint32_t k_OutputDebugStringA(HleCtx *c) { (void)c; return 0; }
+
+static uint32_t k_CreateMutexA(HleCtx *c) { (void)c; SETERR(0); return handle_new(H_MUTEX); }
+static uint32_t k_ReleaseMutex(HleCtx *c) { (void)c; return 1; }
+static uint32_t k_CreateEventA(HleCtx *c) { (void)c; return handle_new(H_EVENT); }
+static uint32_t k_WaitForSingleObject(HleCtx *c) { (void)c; return 0; }
+static uint32_t k_SetThreadPriority(HleCtx *c) { (void)c; return 1; }
+
+static uint32_t k_CreateThread(HleCtx *c)
+{
+    uint32_t h = handle_new(H_THREAD);
+    hle_log("  thread entry %08x param %08x NOT started (threads are not run in this milestone)\n", ARG(2), ARG(3));
+    if (ARG(5)) wr32(ARG(5), 0x100 + h);
+    return h;
+}
+
+static uint32_t k_Sleep(HleCtx *c) { (void)c; return 0; }
+
+static uint32_t k_GetSystemInfo(HleCtx *c)
+{
+    uint32_t p = ARG(0);
+    memset(G2H(p), 0, 36);
+    wr16(p, 0);                 /* PROCESSOR_ARCHITECTURE_INTEL */
+    wr32(p + 4, 0x1000);        /* page size */
+    wr32(p + 8, 0x10000);
+    wr32(p + 12, 0x7FFEFFFF);
+    wr32(p + 16, 1);            /* active processor mask */
+    wr32(p + 20, 1);            /* number of processors */
+    wr32(p + 24, 586);
+    wr32(p + 28, 0x10000);      /* allocation granularity */
+    wr16(p + 32, 6);
+    wr16(p + 34, 0x0C00);
+    return 0;
+}
+
+static uint32_t k_GlobalMemoryStatus(HleCtx *c)
+{
+    uint32_t p = ARG(0);
+    wr32(p, 32);
+    wr32(p + 4, 0);
+    wr32(p + 8, 0x7FFF0000u);   /* total physical (a 32-bit process sees at most 2 GB) */
+    wr32(p + 12, 0x7FF00000u);
+    wr32(p + 16, 0x7FFF0000u);
+    wr32(p + 20, 0x7FF00000u);
+    wr32(p + 24, 0x7FFE0000u);
+    wr32(p + 28, 0x7F000000u);
+    return 0;
+}
+
+static uint32_t k_GetDriveTypeA(HleCtx *c)
+{
+    const char *p = gstr(ARG(0));
+    return (p[0] == 'C' || p[0] == 'c') ? 3u : 1u;
+}
+
+static uint32_t k_GetSystemDefaultLangID(HleCtx *c) { (void)c; return 0x409; }
+
+/* ------------------------------------------------------------------ time */
+static struct timespec t0;
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (!t0.tv_sec && !t0.tv_nsec) t0 = ts;
+    return (uint64_t)(ts.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(ts.tv_nsec - t0.tv_nsec);
+}
+
+static uint32_t k_GetTickCount(HleCtx *c) { (void)c; return 1000000u + (uint32_t)(now_ns() / 1000000u); }
+
+static uint32_t k_QueryPerformanceFrequency(HleCtx *c) { wr64(ARG(0), 10000000ull); return 1; }
+static uint32_t k_QueryPerformanceCounter(HleCtx *c) { wr64(ARG(0), now_ns() / 100u + 10000000ull); return 1; }
+
+static void put_systemtime(uint32_t p, struct tm *tm, long ms)
+{
+    wr16(p, (uint32_t)tm->tm_year + 1900);
+    wr16(p + 2, (uint32_t)tm->tm_mon + 1);
+    wr16(p + 4, (uint32_t)tm->tm_wday);
+    wr16(p + 6, (uint32_t)tm->tm_mday);
+    wr16(p + 8, (uint32_t)tm->tm_hour);
+    wr16(p + 10, (uint32_t)tm->tm_min);
+    wr16(p + 12, (uint32_t)tm->tm_sec);
+    wr16(p + 14, (uint32_t)ms);
+}
+
+static uint32_t k_GetLocalTime(HleCtx *c)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm;
+    localtime_r(&ts.tv_sec, &tm);
+    put_systemtime(ARG(0), &tm, ts.tv_nsec / 1000000);
+    return 0;
+}
+
+static uint32_t k_GetSystemTime(HleCtx *c)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm;
+    gmtime_r(&ts.tv_sec, &tm);
+    put_systemtime(ARG(0), &tm, ts.tv_nsec / 1000000);
+    return 0;
+}
+
+static uint32_t k_GetTimeZoneInformation(HleCtx *c)
+{
+    memset(G2H(ARG(0)), 0, 172);
+    return 0; /* TIME_ZONE_ID_UNKNOWN, as the reference returned; bias 0 */
+}
+
+/* ------------------------------------------------------------------ code page 1252 */
+static const uint16_t cp1252_hi[32] = {
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178};
+
+static uint16_t a2w(uint8_t b) { return (b >= 0x80 && b < 0xA0) ? cp1252_hi[b - 0x80] : b; }
+
+static int w2a(uint16_t w)
+{
+    if (w < 0x80 || (w >= 0xA0 && w < 0x100)) return w;
+    for (int i = 0; i < 32; i++)
+        if (cp1252_hi[i] == w) return 0x80 + i;
+    return -1;
+}
+
+static uint32_t k_GetACP(HleCtx *c) { (void)c; return 1252; }
+static uint32_t k_GetOEMCP(HleCtx *c) { (void)c; return 437; }
+
+static uint32_t k_GetCPInfo(HleCtx *c)
+{
+    uint32_t p = ARG(1);
+    memset(G2H(p), 0, 20);
+    wr32(p, 1);
+    wr8(p + 4, '?');
+    return 1;
+}
+
+static uint32_t k_MultiByteToWideChar(HleCtx *c)
+{
+    uint32_t src = ARG(2), dst = ARG(4), dstlen = ARG(5);
+    int32_t len = (int32_t)ARG(3);
+    uint32_t n = len < 0 ? (uint32_t)strlen(gstr(src)) + 1 : (uint32_t)len;
+    if (!dstlen) return n;
+    if (n > dstlen) { SETERR(122); return 0; }
+    for (uint32_t i = 0; i < n; i++) wr16(dst + 2 * i, a2w(rd8(src + i)));
+    return n;
+}
+
+static uint32_t k_WideCharToMultiByte(HleCtx *c)
+{
+    uint32_t src = ARG(2), dst = ARG(4), dstlen = ARG(5), useddef = ARG(7);
+    int32_t len = (int32_t)ARG(3);
+    uint32_t n = 0;
+    if (len < 0) { while (rd16(src + 2 * n)) n++; n++; }
+    else n = (uint32_t)len;
+    if (useddef) wr32(useddef, 0);
+    if (!dstlen) return n;
+    if (n > dstlen) { SETERR(122); return 0; }
+    for (uint32_t i = 0; i < n; i++) {
+        int b = w2a(rd16(src + 2 * i));
+        if (b < 0) { b = '?'; if (useddef) wr32(useddef, 1); }
+        wr8(dst + i, (uint32_t)b);
+    }
+    return n;
+}
+
+static int w_upper(int w) { return (w >= 0x61 && w <= 0x7A) || (w >= 0xE0 && w <= 0xFE && w != 0xF7); }
+static int w_isupper(int w) { return (w >= 0x41 && w <= 0x5A) || (w >= 0xC0 && w <= 0xDE && w != 0xD7) || w == 0x160 || w == 0x152 || w == 0x17D || w == 0x178; }
+static int w_islower(int w) { return w_upper(w) || w == 0xDF || w == 0xFF || w == 0x161 || w == 0x153 || w == 0x17E || w == 0x192 || w == 0xAA || w == 0xBA || w == 0xB5; }
+
+static uint16_t ctype1(uint16_t w)
+{
+    uint16_t t = 0x200; /* C1_DEFINED */
+    if (w < 0x20 || (w >= 0x7F && w < 0xA0)) t |= 0x20;
+    if ((w >= 9 && w <= 13) || w == 0x20 || w == 0xA0 || w == 0x85) t |= 0x08;
+    if (w == 9 || w == 0x20 || w == 0xA0) t |= 0x40;
+    if (w >= '0' && w <= '9') t |= 0x04 | 0x80;
+    if ((w >= 'A' && w <= 'F') || (w >= 'a' && w <= 'f')) t |= 0x80;
+    if (w_isupper(w)) t |= 0x01 | 0x100;
+    else if (w_islower(w)) t |= 0x02 | 0x100;
+    if (!(t & (0x20 | 0x08 | 0x04 | 0x100)) && w > 0x20) t |= 0x10;
+    return t;
+}
+
+static uint32_t k_GetStringTypeW(HleCtx *c)
+{
+    uint32_t type = ARG(0), src = ARG(1), out = ARG(3);
+    int32_t len = (int32_t)ARG(2);
+    if (type != 1) { SETERR(87); return 0; }
+    uint32_t n = 0;
+    if (len < 0) { while (rd16(src + 2 * n)) n++; n++; }
+    else n = (uint32_t)len;
+    for (uint32_t i = 0; i < n; i++) wr16(out + 2 * i, ctype1(rd16(src + 2 * i)));
+    return 1;
+}
+
+static uint32_t k_GetStringTypeA(HleCtx *c)
+{
+    uint32_t type = ARG(1), src = ARG(2), out = ARG(4);
+    int32_t len = (int32_t)ARG(3);
+    if (type != 1) { SETERR(87); return 0; }
+    uint32_t n = len < 0 ? (uint32_t)strlen(gstr(src)) + 1 : (uint32_t)len;
+    for (uint32_t i = 0; i < n; i++) wr16(out + 2 * i, ctype1(a2w(rd8(src + i))));
+    return 1;
+}
+
+static uint16_t w_toupper(uint16_t w)
+{
+    if (w_upper(w)) return (uint16_t)(w - 0x20);
+    switch (w) { case 0xFF: return 0x178; case 0x161: return 0x160; case 0x153: return 0x152; case 0x17E: return 0x17D; }
+    return w;
+}
+
+static uint16_t w_tolower(uint16_t w)
+{
+    if ((w >= 0x41 && w <= 0x5A) || (w >= 0xC0 && w <= 0xDE && w != 0xD7)) return (uint16_t)(w + 0x20);
+    switch (w) { case 0x178: return 0xFF; case 0x160: return 0x161; case 0x152: return 0x153; case 0x17D: return 0x17E; }
+    return w;
+}
+
+static uint16_t lcmap(uint16_t w, uint32_t flags)
+{
+    if (flags & 0x200) return w_toupper(w);
+    if (flags & 0x100) return w_tolower(w);
+    return w;
+}
+
+static uint32_t k_LCMapStringW(HleCtx *c)
+{
+    uint32_t flags = ARG(1), src = ARG(2), dst = ARG(4), dstlen = ARG(5);
+    int32_t len = (int32_t)ARG(3);
+    uint32_t n = 0;
+    if (len < 0) { while (rd16(src + 2 * n)) n++; n++; }
+    else n = (uint32_t)len;
+    if (!dstlen) return n;
+    if (n > dstlen) { SETERR(122); return 0; }
+    for (uint32_t i = 0; i < n; i++) wr16(dst + 2 * i, lcmap(rd16(src + 2 * i), flags));
+    return n;
+}
+
+static uint32_t k_LCMapStringA(HleCtx *c)
+{
+    uint32_t flags = ARG(1), src = ARG(2), dst = ARG(4), dstlen = ARG(5);
+    int32_t len = (int32_t)ARG(3);
+    uint32_t n = len < 0 ? (uint32_t)strlen(gstr(src)) + 1 : (uint32_t)len;
+    if (!dstlen) return n;
+    if (n > dstlen) { SETERR(122); return 0; }
+    for (uint32_t i = 0; i < n; i++) {
+        int b = w2a(lcmap(a2w(rd8(src + i)), flags));
+        wr8(dst + i, b < 0 ? '?' : (uint32_t)b);
+    }
+    return n;
+}
+
+static uint32_t cmp_result(int d) { return d < 0 ? 1u : d > 0 ? 3u : 2u; }
+
+static uint32_t k_CompareStringW(HleCtx *c)
+{
+    uint32_t flags = ARG(1), s1 = ARG(2), s2 = ARG(4);
+    int32_t n1 = (int32_t)ARG(3), n2 = (int32_t)ARG(5);
+    if (n1 < 0) { n1 = 0; while (rd16(s1 + 2 * (uint32_t)n1)) n1++; }
+    if (n2 < 0) { n2 = 0; while (rd16(s2 + 2 * (uint32_t)n2)) n2++; }
+    for (int32_t i = 0; i < n1 && i < n2; i++) {
+        uint16_t a = rd16(s1 + 2 * (uint32_t)i), b = rd16(s2 + 2 * (uint32_t)i);
+        if (flags & 1) { a = w_toupper(a); b = w_toupper(b); }
+        if (a != b) return cmp_result((int)a - (int)b);
+    }
+    return cmp_result(n1 - n2);
+}
+
+static uint32_t k_CompareStringA(HleCtx *c)
+{
+    uint32_t flags = ARG(1), s1 = ARG(2), s2 = ARG(4);
+    int32_t n1 = (int32_t)ARG(3), n2 = (int32_t)ARG(5);
+    if (n1 < 0) n1 = (int32_t)strlen(gstr(s1));
+    if (n2 < 0) n2 = (int32_t)strlen(gstr(s2));
+    for (int32_t i = 0; i < n1 && i < n2; i++) {
+        uint16_t a = a2w(rd8(s1 + (uint32_t)i)), b = a2w(rd8(s2 + (uint32_t)i));
+        if (flags & 1) { a = w_toupper(a); b = w_toupper(b); }
+        if (a != b) return cmp_result((int)a - (int)b);
+    }
+    return cmp_result(n1 - n2);
+}
+
+/* ------------------------------------------------------------------ table */
+#define K(name, fmt) { "KERNEL32.DLL", #name, -1, fmt, k_##name }
+const HleDef hle_kernel32[] = {
+    K(CreateFileA, "sxxxxxx"), K(ReadFile, ""), K(WriteFile, ""), K(GetFileSize, ""), K(SetFilePointer, ""),
+    K(CloseHandle, ""), K(GetFileAttributesA, "s"), K(DeleteFileA, "s"), K(FlushFileBuffers, ""),
+    K(HeapCreate, ""), K(HeapDestroy, ""), K(HeapAlloc, ""), K(HeapFree, ""), K(HeapSize, ""), K(HeapReAlloc, ""),
+    K(GlobalAlloc, ""), K(GlobalFree, ""), K(VirtualAlloc, ""), K(VirtualFree, ""),
+    K(GetVersion, ""), K(GetVersionExA, ""), K(GetCommandLineA, ""),
+    K(GetStartupInfoA, ""), K(GetStdHandle, ""), K(GetFileType, ""), K(SetHandleCount, ""), K(GetLastError, ""),
+    K(GetCurrentProcess, ""), K(ExitProcess, ""), K(TerminateProcess, ""), K(GetModuleFileNameA, ""),
+    K(GetModuleHandleA, "s"), K(LoadLibraryA, "s"), K(FreeLibrary, ""), K(GetProcAddress, "xs"),
+    K(OutputDebugStringA, "s"), K(CreateMutexA, "xxs"), K(ReleaseMutex, ""), K(CreateEventA, "xxxs"),
+    K(WaitForSingleObject, ""), K(SetThreadPriority, ""), K(CreateThread, ""), K(Sleep, ""),
+    K(GetSystemInfo, ""), K(GlobalMemoryStatus, ""), K(GetDriveTypeA, "s"), K(GetSystemDefaultLangID, ""),
+    K(GetTickCount, ""), K(QueryPerformanceFrequency, ""), K(QueryPerformanceCounter, ""),
+    K(GetLocalTime, ""), K(GetSystemTime, ""), K(GetTimeZoneInformation, ""),
+    K(GetACP, ""), K(GetOEMCP, ""), K(GetCPInfo, ""), K(MultiByteToWideChar, "xxsxxx"),
+    K(WideCharToMultiByte, "xxwxxxxx"), K(GetStringTypeW, "xwxx"), K(GetStringTypeA, "xxsxx"),
+    K(LCMapStringW, "xxwxxx"), K(LCMapStringA, "xxsxxx"), K(CompareStringW, "xxwxwx"), K(CompareStringA, "xxsxsx"),
+    K(GetEnvironmentVariableA, "sxx"),
+    { "KERNEL32.DLL", "GetEnvironmentStringsW", -1, "", k_GetEnvironmentStringsW },
+    { "KERNEL32.DLL", "GetEnvironmentStrings", -1, "", k_GetEnvironmentStrings },
+    { "KERNEL32.DLL", "FreeEnvironmentStringsW", -1, "", k_FreeEnvironmentStrings },
+    { "KERNEL32.DLL", "FreeEnvironmentStringsA", -1, "", k_FreeEnvironmentStrings },
+    /* not imported; reached through GetProcAddress */
+    { "KERNEL32.DLL", "IsProcessorFeaturePresent", 4, "", k_IsProcessorFeaturePresent },
+};
+const size_t hle_kernel32_count = sizeof hle_kernel32 / sizeof hle_kernel32[0];

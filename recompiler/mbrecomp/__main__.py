@@ -187,14 +187,37 @@ def main(argv=None):
         log('  seeds from %-22s %d' % (k + ':', v))
     log('instruction bytes covered: %d of %d .text bytes (%.2f%%)' % (n_cov, text.vsize, 100.0 * n_cov / text.vsize))
     log('no-return functions: %s' % ', '.join('%#x' % a for a in sorted(disc.noreturn)))
-    gaps = classify_gaps(pe, covered, funcs)
+    gaps, other_runs = classify_gaps(pe, covered, funcs)
     log('uncovered .text bytes by kind:')
-    for k, v in sorted(gaps.items(), key=lambda kv: -kv[1][0]):
+    for k, v in sorted(gaps.items(), key=lambda kv: -kv[1][0] if not isinstance(kv[1], list) or True else 0):
         log('  %-34s %7d bytes in %d runs' % (k, v[0], v[1]))
+    log('largest "other" runs (start, bytes, first instructions as decoded there):')
+    for a, n in sorted(other_runs, key=lambda r: -r[1])[:12]:
+        dec = X.Decoder(32, pe.bytes_at(a, min(n, 24)), ip=a)
+        first = ' ; '.join(ctx_fmt(i) for i, _ in zip(dec, range(3)))
+        log('  %#x %5d  %s' % (a, n, first))
     log('jump tables: %d (%s)' % (sum(len(f.jtables) for f in funcs.values()),
                                   ', '.join('%s: %d' % kv for kv in sorted(collections.Counter(
                                       jt[2].split(',')[0].split(' %')[0].split(' 0x')[0]
                                       for f in funcs.values() for jt in f.jtables.values()).items()))))
+
+    # ---- flags returned by callees: callers that branch on flags right after a call
+    ctx.ret_flags = {}
+    for _ in range(10):
+        before = dict(ctx.ret_flags)
+        for e in entries:
+            fl = FuncLifter(ctx, funcs[e])
+            fl.liveness()
+            for a, (t, bits) in fl.flags_after_call.items():
+                if t in func_entries:
+                    ctx.ret_flags[t] = ctx.ret_flags.get(t, 0) | bits
+        for e in list(ctx.ret_flags):
+            for t in funcs[e].tails:
+                if t in func_entries:
+                    ctx.ret_flags[t] = ctx.ret_flags.get(t, 0) | ctx.ret_flags[e]
+        if ctx.ret_flags == before:
+            break
+    log('functions returning flags to their callers: %s' % (', '.join('%#x' % e for e in sorted(ctx.ret_flags)) or 'none'))
 
     # ---- lift
     argbytes = load_argbytes()
@@ -250,6 +273,11 @@ def main(argv=None):
     return 0
 
 
+def ctx_fmt(ins):
+    f = X.Formatter(X.FormatterSyntax.INTEL)
+    return f.format(ins)
+
+
 def classify_gaps(pe, covered, funcs):
     """Split uncovered .text bytes into padding, in-code tables, and other."""
     text = pe.text
@@ -272,6 +300,7 @@ def classify_gaps(pe, covered, funcs):
                     if text.va <= b < text.va + text.vsize:
                         tables[b - text.va] = 2
     out = collections.defaultdict(lambda: [0, 0])
+    other_runs = []
     i = 0
     n = text.vsize
     while i < n:
@@ -311,9 +340,11 @@ def classify_gaps(pe, covered, funcs):
                     l += 1
             out[kind][0] += l
             out[kind][1] += 1
+            if kind.startswith('other'):
+                other_runs.append((text.va + off, l))
             k += l
         i = j
-    return out
+    return out, other_runs
 
 
 def write_if_changed(path, content):
