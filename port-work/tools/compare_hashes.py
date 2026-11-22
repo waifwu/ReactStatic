@@ -121,6 +121,65 @@ def collapse(rows, cols):
     return seq, frames
 
 
+def compare_segments(pa, pb, cols, confirm=30):
+    """Frame-for-frame comparison that tolerates inserted or dropped frames.
+
+    Walks A's frames keeping the current offset (A frame - B frame). While A[f] equals
+    B[f - offset] on the chosen pieces, the segment grows. On a mismatch it searches for
+    an offset at which the next `confirm` frames all match and starts a new segment
+    there; frames where none is found are reported as unmatched. Deterministic runs give
+    a few long segments (one per round, separated by loading or transition pauses) and
+    unmatched frames only at those pauses."""
+    (a, pieces), (b, _) = load(pa), load(pb)
+    ra = {f: tuple(h[c] for c in cols) for f, h in a}
+    rb = {f: tuple(h[c] for c in cols) for f, h in b}
+    fa = sorted(ra)
+    if not fa or not rb:
+        print("no hashed rows")
+        return 2
+    lo_off, hi_off = fa[0] - max(rb), fa[-1] - min(rb)
+
+    def matches(i, off, n):
+        return all(fa[k] - off in rb and ra[fa[k]] == rb[fa[k] - off] for k in range(i, min(i + n, len(fa))))
+
+    segments, unmatched = [], []
+    off, i = None, 0
+    while i < len(fa):
+        f = fa[i]
+        if off is not None and f - off in rb and ra[f] == rb[f - off]:
+            segments[-1][1] = f
+            i += 1
+            continue
+        found = None
+        for cand in sorted(range(lo_off, hi_off + 1), key=lambda o: abs(o - (off if off is not None else 0))):
+            if matches(i, cand, confirm):
+                found = cand
+                break
+        if found is None:
+            unmatched.append(f)
+            i += 1
+            continue
+        off = found
+        segments.append([f, f, off])
+        i += 1
+    names = ", ".join(f"0x{pieces[c]:06x}" for c in cols)
+    matched = len(fa) - len(unmatched)
+    print(f"state = pieces {names}; A frames {fa[0]}..{fa[-1]} ({len(fa)} rows)")
+    print(f"matched frame for frame: {matched} of {len(fa)} ({100.0 * matched / len(fa):.2f} %) in {len(segments)} segment(s)")
+    for s, e, o in segments:
+        print(f"  A frames {s}..{e} ({e - s + 1}) = B frames {s - o}..{e - o} (offset {o})")
+    if unmatched:
+        runs = []
+        for f in unmatched:
+            if runs and f - runs[-1][1] <= 1:
+                runs[-1][1] = f
+            else:
+                runs.append([f, f])
+        print(f"unmatched A frames: {len(unmatched)} in {len(runs)} run(s): "
+              + ", ".join(f"{s}..{e}" for s, e in runs[:8]) + (" ..." if len(runs) > 8 else ""))
+    return 0
+
+
 def compare_states(pa, pb, cols):
     """Timing-independent check: loading pauses and transitions only repeat the same state,
     so deterministic runs give identical sequences of distinct states."""
@@ -152,9 +211,13 @@ if __name__ == "__main__":
     ap.add_argument("--scenes", help="only use frames whose scene byte (0x7cae0c) is in this list, e.g. 1")
     ap.add_argument("--per-piece", action="store_true",
                     help="run the distinct-state comparison on every piece separately (one line each)")
+    ap.add_argument("--segments", help="frame-for-frame comparison over these piece indexes, tolerating "
+                    "inserted/dropped frames (reports matching segments and their offsets)")
     args = ap.parse_args()
     if args.scenes:
         SCENES = {int(x) for x in args.scenes.split(",")}
+    if args.segments:
+        sys.exit(compare_segments(args.a, args.b, [int(x) for x in args.segments.split(",")]))
     if args.per_piece:
         (ra, pieces), (rb, _) = load(args.a), load(args.b)
         same = 0

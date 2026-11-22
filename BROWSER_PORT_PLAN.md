@@ -401,18 +401,32 @@ Effort figures are rough, for one experienced engineer **[A]**.
       - The recording differs from both from the first battle frame, and its battle is 130 frames shorter.
     - **Control:** comparing replay #1's playback with replay #2's recording diverges at the 2nd distinct state, so the check can fail.
     - **Replay #3** (slot VS02, same picks as #2, input seed 3; hashed in 256-byte pieces; P1+P2 memory dumped at battle frames 0, 1 and 120 in both runs):
-      - **Byte level:** only **12–40 of 21,376 bytes** differ, all in one field per player (`+0x2ba`–`+0x2df`). The values pair like `0x7d000420` vs `0x7d000a5b`, which looks like **heap pointers** **[A]**: the recording reaches the match through character select and the playback through the replay browser, so allocations land at different addresses.
+      - **Byte level:** only **12–40 of 21,376 bytes** differ, all in one field per player (`+0x2b6`–`+0x2df`).
       - **Piece level** (battle frames): **74 of 84 pieces have identical state sequences.**
-        - The two pointer pieces (#2, #44) never match.
+        - The two pieces holding that field (#2, #44) never match.
         - Seven pieces diverge together at the round-1 end (recording frame 4,380 = playback 4,080, the same 300-frame offset as the battle start). After that, **100 % of the recording's states still occur in the playback, almost all in order** (e.g. 1,892 of 1,892): playback inserts about 95 extra frames around the round transition, then lines up again.
-        - Pieces #1 (P1 `+0x100`) and #43 (P2 `+0x140`) match 99 % and 96 % of their states. These small differences are still unexplained.
-      - **Conclusion so far:** playback reproduces the recorded match's player state except for pointer fields, extra frames at the round transition, and the open #1/#43 differences.
+        - Pieces #1 (P1 `+0x100`) and #43 (P2 `+0x140`) match 99 % and 96 % of their states (explained by replay #4 below).
+    - **Replay #4** (slot VS03, input seed 4; P1+P2 dumped every 10 battle frames to frame 2,400 in both the recording and its playback, 242 dump pairs; tools: `gen_match_script.py --dump-every/--emit-playback`, `analyze_dumps.py`):
+      - **The differing field is not pointers** (my first reading of replay #3 was wrong). It is a list of 16-bit `(ID, value)` pairs. The value halves are identical in both runs; every differing ID is shifted by **one constant per player and group**: P1 `0x63b` and `0x1cc`, P2 `0x1cc`. That looks like small runtime-allocated IDs (resource or cache slots) handed out in a different order. The recording loads the match through character select, the playback through the replay browser **[A: meaning]**.
+      - **Pieces #1/#43 explained:** P1 `+0x1b2` sometimes holds **the opponent's ID** (`0x0992→0x0b5e`, P2's ID with P2's `0x1cc` shift), and P2 `+0x1b2` is the mirror case. Piece #1 first differs at battle frame 432 and piece #43 at 361, which is exactly when such a reference appears.
+      - **Everything else is identical.** Over round 1 (224 aligned dump pairs, about 2,230 battle frames), only **23 16-bit fields ever differ, all with a single constant shift**: P1/P2 `+0x2b6`–`+0x2de` and P1 `+0x1b2`. The rest of the 21,376 bytes match at every sampled frame. Piece #0 matches **frame for frame** at a fixed 270-frame offset up to battle frame 2,227, the round-1 end.
+      - From dump #224 on, many fields differ with varying deltas. That is the round-transition shift: same-index dumps no longer show the same moment.
+      - **Conclusion:** within round 1, playback reproduces the recorded match's P1/P2 state byte for byte, apart from allocated IDs. Across the round transition the playback inserts frames, then (per replay #3) repeats every recorded state in order.
+      - **ID mask:** `MBPROBE_HASH_MASK=0x7c009e:2,0x7c01a2:0x2a,0x7c2a5e:2,0x7c2b62:0x2a` (P1/P2 `+0x1b2` and `+0x2b6`–`+0x2df`), zeroed in a copy before hashing.
+    - **Frame-for-frame verification, whole matches [V].** New comparator: `compare_hashes.py --segments`. It finds stretches where two runs match frame for frame at some offset, re-syncing after inserted or dropped frames, and lists the unmatched frames.
+      - **Replay #5** (slot VS04; whole P1/P2 structures hashed per frame with the ID mask): **4,533 of 4,534 battle frames (99.98 %) match the recording frame for frame**, in 4 segments. One unmatched frame, at the round change. Playback inserts frames at fixed points: 2 after round 1's first 44 frames, 97 at the round change, 1 after round 2's first 44 frames.
+      - **Replay #3** (80 of 84 256-byte pieces, leaving out the 4 that hold IDs): **4,471 of 4,472 frames (99.98 %)** in 2 segments, offset 300 then 205 (95 frames inserted at the round change). One unmatched frame, at the round change.
+      - **Control:** replay #2 against replay #5 matches 0 frames.
+    - **Earlier verdicts corrected by this:**
+      - The distinct-state comparison (`--states`) reported "no recovery after the round change" on replay #5 only because one recorded transition state is missing from the playback, and its strict in-step walk stalls on that.
+      - Collapsing repeats also can't see hold durations. `--segments` checks every frame, so that blind spot is gone.
+    - **Conclusion [V, under GPTK Wine, 2 matches of the same matchup]:** a replay's playback reproduces the recorded match **frame for frame** in the player structures, apart from allocated-ID fields and a few frames the playback inserts at round intros and round changes.
     - **Consequences for the oracle (Phase 6):**
-      - mask pointer fields instead of hashing whole structures;
-      - compare by in-order containment, or key on the game's replay tick counter, so inserted transition frames don't count as divergence;
-      - explain #1/#43 before trusting the state set.
+      - hash the player structures with the ID mask, or translate the IDs, instead of hashing them raw;
+      - compare with `--segments`: inserted frames at intros and round changes are expected, unmatched frames elsewhere are failures;
+      - other structures may hold the same kind of IDs; check each new state range the same way (paired dumps, constant-shift test).
   - **Still to do in Phase 0:**
-    - explain the piece #1 / #43 differences; build a field mask for pointers;
+    - optional: explain why playback inserts 1–2 frames after round intros and ~95–98 at round changes (probably loading or waiting that only happens in playback **[A]**);
     - more replays toward the ≥ 10 target: other characters and stages, VS HUMAN with both players scripted, and 3-round matches;
     - widening the state set beyond the player structures (find which other pages hold gameplay state) and the RNG;
     - a probe option that sets 24-bit precision after `CreateDevice`, to mimic Windows;
@@ -463,7 +477,7 @@ Effort figures are rough, for one experienced engineer **[A]**.
 ### Phase 6: Fidelity verification (2–4 weeks, overlaps Phase 5)
 - Play every oracle `.rpd` in the port and diff the per-frame state hashes against the reference.
 - **Accept:**
-  - **100 % of replays bit-identical**: the port's sequence of distinct game states (player structures plus whatever else Phase 0 proves to be gameplay state) matches the reference's exactly. Frame-by-frame equality is not required, because loading pauses vary even between two reference runs (Phase 0);
+  - **100 % of replays bit-identical**: the port's game state matches the reference's **frame for frame within each segment**, as `compare_hashes.py --segments` reports it. State means the player structures with allocated-ID fields masked, plus whatever else Phase 0 proves to be gameplay state. Unmatched frames are allowed only at the pauses where even two reference runs differ (round intros, round changes, loading);
   - every character selectable;
   - arcade and story modes completable.
   Any mismatch is a bug, most likely in x87 or flags.

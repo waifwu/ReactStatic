@@ -28,6 +28,8 @@
  *                      is recording or playing back (byte != 0); default 0
  *   MBPROBE_HASH_RANGES  hash these pieces instead of all of .data: comma-separated
  *                      start:len[:granularity], e.g. 0x7bfeec:0x29c0,0x7b6000:0x40000:0x1000
+ *   MBPROBE_HASH_MASK  comma-separated start:len byte ranges zeroed before hashing the
+ *                      MBPROBE_HASH_RANGES pieces (e.g. runtime-allocated ID fields)
  *   MBPROBE_EXIT_AT    quit after this frame (default 0 = never)
  *   MBPROBE_INPUT      Windows path of a keyboard script (default: none)
  *
@@ -352,6 +354,9 @@ static DWORD t0;
 /* Hash ranges: each entry hashes [start, start+len) in pieces of `gran` bytes. */
 static struct { uint32_t start, len, gran; } hash_ranges[32];
 static int hash_ranges_n;
+/* Byte ranges zeroed (in a copy) before hashing, e.g. runtime-allocated ID fields. */
+static struct { uint32_t start, len; } hash_masks[32];
+static int hash_masks_n;
 
 static int env_int(const char *name, int def)
 {
@@ -403,6 +408,16 @@ static void load_settings(void)
             hash_ranges[hash_ranges_n].len = ln;
             hash_ranges[hash_ranges_n].gran = gr;
             hash_ranges_n++;
+        }
+    }
+    n = GetEnvironmentVariableA("MBPROBE_HASH_MASK", buf, sizeof buf);
+    if (n && n < sizeof buf) {
+        for (char *tok = strtok(buf, ","); tok && hash_masks_n < 32; tok = strtok(NULL, ",")) {
+            char *c1 = strchr(tok, ':');
+            if (!c1) continue;
+            hash_masks[hash_masks_n].start = (uint32_t)strtoul(tok, NULL, 0);
+            hash_masks[hash_masks_n].len = (uint32_t)strtoul(c1 + 1, NULL, 0);
+            if (hash_masks[hash_masks_n].len) hash_masks_n++;
         }
     }
     n = GetEnvironmentVariableA("MBPROBE_DUMP_AT", buf, sizeof buf);
@@ -495,6 +510,25 @@ static void end_run(const char *why, int dump)
     ExitProcess(0);
 }
 
+static uint64_t hash_words(const uint8_t *p, size_t n);
+
+/* Hash [addr, addr+len) with MBPROBE_HASH_MASK ranges zeroed (on a copy). */
+static uint64_t hash_masked(uint32_t addr, uint32_t len)
+{
+    static uint8_t copy[HASH_CHUNK];
+    int overlaps = 0;
+    for (int m = 0; m < hash_masks_n; m++)
+        if (hash_masks[m].start < addr + len && addr < hash_masks[m].start + hash_masks[m].len) overlaps = 1;
+    if (!overlaps || len > sizeof copy) return hash_words((const uint8_t *)(uintptr_t)addr, len);
+    memcpy(copy, (const void *)(uintptr_t)addr, len);
+    for (int m = 0; m < hash_masks_n; m++) {
+        uint32_t lo = hash_masks[m].start > addr ? hash_masks[m].start : addr;
+        uint32_t hi = hash_masks[m].start + hash_masks[m].len < addr + len ? hash_masks[m].start + hash_masks[m].len : addr + len;
+        if (lo < hi) memset(copy + (lo - addr), 0, hi - lo);
+    }
+    return hash_words(copy, len);
+}
+
 /* ---- per-frame hook ---- */
 static unsigned frame_no;
 static uint16_t last_cw = 0xffff;
@@ -539,7 +573,7 @@ void __cdecl pre_frame(int mode)
                     uint32_t end = hash_ranges[r].start + hash_ranges[r].len;
                     for (uint32_t a = hash_ranges[r].start; a < end; a += hash_ranges[r].gran) {
                         uint32_t len = end - a < hash_ranges[r].gran ? end - a : hash_ranges[r].gran;
-                        fprintf(log_frames, " %016llx", (unsigned long long)hash_words((const uint8_t *)(uintptr_t)a, len));
+                        fprintf(log_frames, " %016llx", (unsigned long long)hash_masked(a, len));
                     }
                 }
             } else {
