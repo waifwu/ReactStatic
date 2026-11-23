@@ -98,70 +98,7 @@ def main(argv=None):
         print(s)
         rep.append(s)
 
-    seeds = {pe.entry: 'PE entry point'}
-    if args.seeds and os.path.exists(args.seeds):
-        for a, w in read_seed_file(args.seeds).items():
-            seeds.setdefault(a, w)
-    if args.ghidra:
-        for a, w in load_ghidra_starts(args.ghidra).items():
-            seeds.setdefault(a, w)
-
-    disc = Discovery(pe, log=log)
-    disc.run(seeds)
-
-    # code pointers stored in data (CRT initializer tables, SEH scope tables, function pointer tables)
-    data_seeds = []
-    if not args.no_data_seeds:
-        starts = {}
-        covered = {}
-        for f in disc.funcs.values():
-            for a, ins in f.insns.items():
-                starts[a] = True
-                for b in range(a + 1, a + ins.len):
-                    covered[b] = True
-        ptrs = disc.scan_data_pointers()
-        pset = {w for w, v in ptrs}
-        rejected = 0
-        for where, v in ptrs:
-            if v in disc.funcs:
-                continue        # already a function entry
-            in_table = (where - 4 in pset) or (where + 4 in pset)
-            if v in covered or not (in_table or v % 16 == 0):
-                rejected += 1   # middle of an instruction, or an isolated unaligned value (strings, floats)
-                continue
-            ins = disc.decode(v)
-            if ins is None or ins.is_invalid:
-                rejected += 1
-                continue
-            if v not in starts:
-                # unknown territory: require a clean decode up to a ret/jmp within 64 instructions
-                ok, a = False, v
-                for _ in range(64):
-                    i2 = disc.decode(a)
-                    if i2 is None or i2.is_invalid or a in covered:
-                        break
-                    if i2.flow_control in (X.FlowControl.RETURN, X.FlowControl.UNCONDITIONAL_BRANCH,
-                                           X.FlowControl.INDIRECT_BRANCH):
-                        ok = True
-                        break
-                    a += i2.len
-                if not ok:
-                    rejected += 1
-                    continue
-            elif not in_table:
-                rejected += 1   # isolated pointer into the middle of a known function
-                continue
-            data_seeds.append((where, v))
-        log('data dwords pointing into .text: %d; accepted as seeds: %d; rejected: %d' %
-            (len(ptrs), len(data_seeds), rejected))
-        if data_seeds:
-            more = dict(seeds)
-            for k, v in disc.seed_reasons.items():
-                more.setdefault(k, v)
-            for where, v in data_seeds:
-                more.setdefault(v, 'data pointer at %#x' % where)
-            disc = Discovery(pe, log=log)
-            disc.run(more)
+    disc = discover_program(pe, args.seeds, args.ghidra, not args.no_data_seeds, log)
 
     funcs = disc.funcs
     entries = sorted(funcs)
@@ -202,21 +139,7 @@ def main(argv=None):
                                       for f in funcs.values() for jt in f.jtables.values()).items()))))
 
     # ---- flags returned by callees: callers that branch on flags right after a call
-    ctx.ret_flags = {}
-    for _ in range(10):
-        before = dict(ctx.ret_flags)
-        for e in entries:
-            fl = FuncLifter(ctx, funcs[e])
-            fl.liveness()
-            for a, (t, bits) in fl.flags_after_call.items():
-                if t in func_entries:
-                    ctx.ret_flags[t] = ctx.ret_flags.get(t, 0) | bits
-        for e in list(ctx.ret_flags):
-            for t in funcs[e].tails:
-                if t in func_entries:
-                    ctx.ret_flags[t] = ctx.ret_flags.get(t, 0) | ctx.ret_flags[e]
-        if ctx.ret_flags == before:
-            break
+    ctx.ret_flags = compute_ret_flags(ctx, funcs, entries)
     log('functions returning flags to their callers: %s' % (', '.join('%#x' % e for e in sorted(ctx.ret_flags)) or 'none'))
 
     # ---- lift
@@ -271,6 +194,98 @@ def main(argv=None):
         log('  ' + w)
     open(os.path.join(args.out, 'report.txt'), 'w').write('\n'.join(rep) + '\n')
     return 0
+
+
+def discover_program(pe, seed_file, ghidra, use_data_pointers, log):
+    """Discovery exactly as the generator runs it: seeds, Ghidra starts, data pointers."""
+    seeds = {pe.entry: 'PE entry point'}
+    if seed_file and os.path.exists(seed_file):
+        for a, w in read_seed_file(seed_file).items():
+            seeds.setdefault(a, w)
+    if ghidra:
+        for a, w in load_ghidra_starts(ghidra).items():
+            seeds.setdefault(a, w)
+
+    disc = Discovery(pe, log=log)
+    disc.run(seeds)
+
+    # code pointers stored in data (CRT initializer tables, SEH scope tables, function pointer tables)
+    data_seeds = []
+    if use_data_pointers:
+        starts = {}
+        covered = {}
+        for f in disc.funcs.values():
+            for a, ins in f.insns.items():
+                starts[a] = True
+                for b in range(a + 1, a + ins.len):
+                    covered[b] = True
+        ptrs = disc.scan_data_pointers()
+        pset = {w for w, v in ptrs}
+        rejected = 0
+        for where, v in ptrs:
+            if v in disc.funcs:
+                continue        # already a function entry
+            in_table = (where - 4 in pset) or (where + 4 in pset)
+            if v in covered or not (in_table or v % 16 == 0):
+                rejected += 1   # middle of an instruction, or an isolated unaligned value (strings, floats)
+                continue
+            ins = disc.decode(v)
+            if ins is None or ins.is_invalid:
+                rejected += 1
+                continue
+            if v not in starts:
+                # unknown territory: require a clean decode up to a ret/jmp within 64 instructions
+                ok, a = False, v
+                for _ in range(64):
+                    i2 = disc.decode(a)
+                    if i2 is None or i2.is_invalid or a in covered:
+                        break
+                    if i2.flow_control in (X.FlowControl.RETURN, X.FlowControl.UNCONDITIONAL_BRANCH,
+                                           X.FlowControl.INDIRECT_BRANCH):
+                        ok = True
+                        break
+                    a += i2.len
+                if not ok:
+                    rejected += 1
+                    continue
+            elif not in_table:
+                rejected += 1   # isolated pointer into the middle of a known function
+                continue
+            data_seeds.append((where, v))
+        log('data dwords pointing into .text: %d; accepted as seeds: %d; rejected: %d' %
+            (len(ptrs), len(data_seeds), rejected))
+        if data_seeds:
+            more = dict(seeds)
+            for k, v in disc.seed_reasons.items():
+                more.setdefault(k, v)
+            for where, v in data_seeds:
+                more.setdefault(v, 'data pointer at %#x' % where)
+            disc = Discovery(pe, log=log)
+            disc.run(more)
+
+    return disc
+
+
+def compute_ret_flags(ctx, funcs, entries):
+    """Flags each function must hand back through cpu.flags at its ret: a caller branches on
+    them right after calling it (fixpoint over callers and tail calls)."""
+    ret_flags = {}
+    ctx.ret_flags = ret_flags            # FuncLifter reads it while the fixpoint runs
+    for _ in range(10):
+        before = dict(ret_flags)
+        for e in entries:
+            fl = FuncLifter(ctx, funcs[e])
+            fl.liveness()
+            for a, (t, bits) in fl.flags_after_call.items():
+                if t in ctx.func_entries:
+                    ret_flags[t] = ret_flags.get(t, 0) | bits
+        for e in list(ret_flags):
+            for t in funcs[e].tails:
+                if t in ctx.func_entries:
+                    ret_flags[t] = ret_flags.get(t, 0) | ret_flags[e]
+        if ret_flags == before:
+            break
+    return ret_flags
 
 
 def ctx_fmt(ins):
