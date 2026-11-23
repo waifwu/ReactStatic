@@ -1,0 +1,302 @@
+# Browser port, Phase 1: file import and file access
+
+This folder is Phase 1 of [`BROWSER_PORT_PLAN.md`](../BROWSER_PORT_PLAN.md):
+
+- a static page that copies **your own** extracted game files into the browser's Origin Private File System (OPFS) and checks them;
+- the file-access module the future wasm host reads through (plan §4.3, "Files").
+
+It is bring-your-own-files (plan §9). Nothing here contains game data. The page never uploads anything: files go from your disk into this browser's private storage for the page's origin.
+
+Status, measurements and what was not verified: [`PROGRESS.md`](PROGRESS.md).
+
+## Contents
+
+| Path | What |
+|---|---|
+| `index.html`, `app.js`, `style.css` | The import page |
+| `lib/manifest.js` | The 16 required files: sizes, SHA-256, hash policy, and the pure checks |
+| `lib/pfile.js` | `.p` archive table decoder and self-check (plan §2.6, Appendix B) |
+| `lib/sha256.js` | Incremental SHA-256 (see "Hashing") |
+| `lib/import-worker.js` | The Worker that copies, hashes and checks files with sync access handles |
+| `lib/import-client.js` | Main-thread import API: pickers, plan, run, verify, storage, clear |
+| `lib/vfs.js` | File-access module for the wasm host |
+| `lib/paths.js`, `lib/blockcache.js`, `lib/zip.js`, `lib/opfs.js` | Path resolution, block cache, zip, OPFS helpers |
+| `lib/features.js`, `lib/feature-worker.js`, `lib/opfs-write-worker.js` | Feature detection; write helper for browsers without `createWritable` |
+| `tools/extract.sh` | Appendix A as a runnable script: your disc images and patch to the files |
+| `tools/check-real.mjs` | Check extracted files on disk against the manifest (Node) |
+| `tools/plist.mjs` | `.p` table lister (Node, diagnostics; do not commit its output) |
+| `tools/serve.mjs` | Dependency-free static server |
+| `tests/node/` | Node unit tests |
+| `tests/browser/`, `tests/run-browser.mjs` | Browser tests on real OPFS, and their runner |
+| `tests/fixtures/` | Generators for synthetic `.p` archives and a synthetic file set; an in-memory OPFS stand-in |
+
+No build step and no npm dependencies. Everything is plain ES modules. A bundler would add nothing a static file server can't do, and workers load as module workers (`new Worker(url, { type: 'module' })`, supported by all three browsers).
+
+## 1. Prepare your files
+
+You need your own:
+
+- ReACT disc image (`MELTY_BLOOD_REACT.ISO.7z`);
+- the English v2.0 patch (`MELTY BLOOD ReACT English v2.0 [mirror moon].exe`);
+- the base MELTY BLOOD disc image (`MELTY_BLOOD.ISO.7z`).
+
+Prerequisites on macOS: `bsdtar` (built in), and `7zz` (`brew install sevenzip`). The script needs about 3.5 GB free while it runs.
+
+```bash
+bash web/tools/extract.sh "/path/to/your/collection" "/path/to/empty/output"
+```
+
+It writes two folders, `output/react` (mbr.exe, the `.p` archives, `replay/`) and `output/mb` (`data00.p`–`data03.p`, `MBOP.mpg`). Then it checks every size and the `mbr.exe` hash. For the full check (every hash and every archive table), run:
+
+```bash
+node web/tools/check-real.mjs "/path/to/empty/output"
+```
+
+If your folders are laid out differently, set `REACT_7Z`, `PATCH_EXE` and `MB_7Z`; the script's header explains how. An already-installed game folder works as well: the page finds the files by name.
+
+## 2. Serve the page
+
+Any static file server works. OPFS needs a secure context, so use `http://localhost` (or `127.0.0.1`), or https:
+
+```bash
+node web/tools/serve.mjs            # http://localhost:8642/
+```
+
+Alternatively, from `web/`, run `python3 -m http.server 8642`. No special headers are needed: no COOP/COEP, because nothing uses `SharedArrayBuffer`.
+
+Open `http://localhost:8642/`, pick the output folder (or `react` and `mb` in turn), then press **Import**.
+
+## 3. OPFS layout
+
+All data lives under one OPFS directory, `mbr/`:
+
+```
+mbr/
+  import-state.json      completion records: the only proof a file is imported
+  game/ReACT/            mbr.exe 00.p 01.p 02.p 03.p 04.p 05.p 06.p 07.p 00ft.p 10.p
+  game/MeltyBlood/       data00.p data01.p data02.p data03.p MBOP.mpg
+  user/ReACT/            files the game writes: cfg.cfg, app.cfg, _ex.cfg, replay/*.rpd ...
+  user/MeltyBlood/       (only if the game ever writes there)
+```
+
+- The virtual drive maps `C:\ReACT\` to `game/ReACT` plus `user/ReACT`, and `C:\MeltyBlood\` to `game/MeltyBlood` plus `user/MeltyBlood`.
+- The current directory is `C:\ReACT`, so `.\cfg.cfg` resolves to `C:\ReACT\cfg.cfg`.
+- The base-game path belongs to the HLE (emulated registry or `_Path.dat`, plan §2.7). The mounts are therefore a parameter.
+
+**Completion records.** A file counts as imported only when `import-state.json` has a record for it, with:
+
+- the stored size;
+- SHA-256;
+- the verdict;
+- the archive-table check result.
+
+The import worker:
+
+1. deletes a file's record before opening that file for writing;
+2. writes the record only after the copy has been flushed, closed and verified.
+
+So a file left half-written (tab closed, crash, cancel, killed worker) never counts, and the file-access module hides it. A cancelled or failed copy is also deleted to free its space. An unreadable or corrupt state file counts as empty, so everything is re-imported.
+
+**Resuming.** Picking the same folders again skips every file that has a good record and the right stored size. Only missing or failed files are copied.
+
+## 4. The manifest and verification
+
+`lib/manifest.js` lists 16 files: `mbr.exe`, 14 `.p` archives and `MBOP.mpg`, 2,053,257,367 bytes in all. Plan §1.2's total of 2,052,671,639 counts the 15 data files without `mbr.exe`.
+
+Each manifest entry gives:
+
+- the exact size (plan §1.2);
+- the SHA-256 (computed from the extracted files);
+- for archives, the expected entry count and header flag.
+
+The checks are:
+
+| Check | `mbr.exe` | `.p` archives | `MBOP.mpg` |
+|---|---|---|---|
+| Exact size | error | error | error |
+| SHA-256 | **error** (hash policy `required`) | warning (`advisory`) | warning (`advisory`) |
+| Archive table self-check | – | error | – |
+| Entry count as in the manifest | – | warning | – |
+
+**Why the hash policy differs.**
+
+- **`mbr.exe` (error).** The recompiled code is generated from exactly this executable, so any other exe is unusable.
+- **Archives and movie (warning).** Their hashes come from one copy. The game finds its data through each archive's own table, so the binding checks are:
+  - the exact size;
+  - the table self-check (the plan's Phase 1 acceptance test).
+
+  A different hash with both of those passing is shown as a warning. The file is kept and usable, but it is not byte-identical to the reference copy.
+
+**Archive self-check** (`lib/pfile.js`). The checker:
+
+1. decodes the table (plan §2.6);
+2. rejects a header whose count cannot fit in the file (corrupt headers decode to billions);
+3. requires every entry to lie after the table and inside the file;
+4. requires the entries to be packed back to back in table order;
+5. requires the last entry to end exactly at end of file.
+
+Step 4 is stricter than the plan: all 14 real archives are packed that way, which was checked on 2026-11-22. So a gap or an overlap means damage.
+
+**Reporting.** Every problem is reported as *check, expected, found*, for example `sha256: expected 2dbf…, found 1a2b…` or `size: expected 371,600,936 B, found 5 B`. Two other cases are reported in the notes under the table:
+
+- **Picked files that match a required name but have the wrong size.** For example, the 548,864-byte disc `mbr.exe` is reported as the disc version that the patch replaces.
+- **Duplicates.** When several picked files share a name, the one with the manifest size is used and the others are listed.
+
+Stored files that are not in the manifest are listed as extras, with a button to remove them.
+
+**Hashing.** `crypto.subtle.digest` takes a single buffer and cannot hash incrementally, and the archives reach 372 MB. So `lib/sha256.js` is a small streaming SHA-256 in JavaScript. It is fed the same chunks the worker is copying, so hashing needs no extra I/O.
+
+- **Speed.** It runs at about 150–180 MiB/s in V8, which adds about 12 s of CPU to a 2 GB import. The real copy is I/O-bound at a similar rate; see `PROGRESS.md`.
+- **Correctness.** It was checked against `node:crypto` for many lengths and chunk splits, and against `shasum` on the 372 MB `01.p`, which is past the 2^32-bit length boundary.
+- **Re-hash stored files.** This button re-reads every stored file from OPFS and hashes it again, to catch damage after import.
+
+## 5. File-access module (`lib/vfs.js`)
+
+```js
+import { mountGameFs, VfsError, NeedsAsync, WIN32_ERRORS } from './lib/vfs.js';
+
+const fs = await mountGameFs({
+  mode: 'async',            // 'async' (main thread, JSPI/Asyncify) or 'sync' (dedicated Worker)
+  root: 'mbr',              // OPFS folder; or rootHandle: FileSystemDirectoryHandle
+  mounts: [{ path: 'C:\\ReACT', dir: 'ReACT' }, { path: 'C:\\MeltyBlood', dir: 'MeltyBlood' }],
+  cwd: 'C:\\ReACT',
+  blockSize: 1 << 20,       // cache block size (power of two)
+  cacheBytes: 64 << 20,     // default 64 MiB in async mode, 0 (no cache) in sync mode
+  requireComplete: true,    // throw ENOENT listing missing files if the import is incomplete
+  autoFlushMs: 250,         // write-behind delay for the user area; null = only on flush()
+});
+```
+
+### Two threading modes
+
+The host threading model is decided in Phase 5 (plan §4.4), so the module supports both models with the same object.
+
+| | `mode: 'async'` | `mode: 'sync'` |
+|---|---|---|
+| Where | Any thread; meant for the main thread with JSPI or Asyncify | A dedicated Worker only |
+| Imported files read through | `File` snapshots (`Blob.slice().arrayBuffer()`) | `FileSystemSyncAccessHandle`, opened once at mount |
+| `read()` | async, always works | works (it is synchronous inside) |
+| `readSync()` | works on a cache hit; throws `NeedsAsync` on a miss | always works |
+| Everything else | synchronous | synchronous |
+
+**The user area lives in memory in both modes.** Configs and replays are small (cfg.cfg is about 400 KB; a replay is a few KB). That keeps open, write, list, delete and rename synchronous everywhere. Each change is written behind to OPFS `user/`, by a timer (`autoFlushMs`) and by `await fs.flush()`.
+
+A host that never returns to the event loop must call `flush()` at its yield points (the frame boundary). An example is a busy sync Worker.
+
+**Locks.** In sync mode the imported files are opened read-only, using the `mode: 'read-only'` option where the browser supports it. Where it is supported, these are shared locks: a second tab, the import page's checks and the re-hash can read while the game runs. Elsewhere the handles are exclusive, and a second sync mount fails with `EBUSY`. The per-browser behaviour is recorded in `PROGRESS.md`.
+
+### Calls
+
+All paths are Windows paths: either slash, any case, relative to `cwd`, `.` and `..` resolved, and trailing dots and spaces stripped. Errors are `VfsError`, with `.code` (`ENOENT`, `ENOTDIR`, `EACCES`, `EEXIST`, `EISDIR`, `EBADF`, `EINVAL`, `EBUSY`) and `.win32`, the matching `GetLastError` value (2, 3, 5, 80, 5, 6, 87, 32).
+
+| Call | Meaning |
+|---|---|
+| `stat(path)` | `{ name, size, isDir, area: 'user'\|'game' }` or `null` |
+| `exists(path)`, `size(path)` | Existence; size in bytes (throws `ENOENT`) |
+| `list(dirOrPattern, pattern?)` | FindFirstFile-style listing, e.g. `list('.\\replay\\*.RPD')`. Returns `[{ name, size, isDir, area }]`, sorted case-insensitively. The user area wins when a name exists in both areas. `.` and `..` are not included |
+| `open(path, { write, create, exclusive, truncate })` | Returns an fd. The flags map CreateFileA dispositions: `OPEN_EXISTING` = {}, `CREATE_ALWAYS` = {create, truncate}, `OPEN_ALWAYS` = {create}, `CREATE_NEW` = {create, exclusive}, `TRUNCATE_EXISTING` = {truncate} |
+| `read(fd, dst, position)` / `readSync(...)` | Fills `dst` from `position` and returns the byte count: short at EOF, 0 at or past it. The host keeps the file pointer |
+| `readAt(path, offset, length)` / `readAtSync(...)` | Convenience; returns a `Uint8Array` |
+| `prefetch(path, offset, length)` | Async mode: load blocks so later `readSync` calls hit (for example, a whole BGM entry before `MapViewOfFile`) |
+| `write(fd, src, position)` / `writeSync(...)` | User area only; a gap past EOF is zero-filled |
+| `truncate(fd, size)`, `writeFile(path, bytes)` | SetEndOfFile; whole-file convenience |
+| `unlink(path)`, `rename(from, to, { replace })`, `mkdir(path)` | DeleteFileA, MoveFileA, CreateDirectoryA (user area) |
+| `fstat(fd)`, `close(fd)` | |
+| `flush()` | Writes the user area's changes to OPFS (serialised) |
+| `exportUserZip()` | The user area as a zip `Uint8Array`, with paths like `ReACT/replay/vs00_0.rpd` |
+| `importUserZip(bytes, { replace })` | Restores a zip. Every entry must sit under `ReACT/` or `MeltyBlood/`; `..`, absolute paths, backslashes, and entries that would shadow an imported file reject the whole zip before anything is written. Stored and deflate entries are accepted (zips from Finder or Explorer work) |
+| `unmount()` | Flushes, then releases the handles |
+| `info` | `{ handleMode, sharedReaders, userWriteMethod, warnings }` |
+| `cache.stats` | `{ hits, misses, bypass, evictions }` |
+
+### Rules
+
+- **Imported files are never modified.** They can be opened with write access, because some code asks for it out of habit, but every write, truncate, delete or rename on them fails with `EACCES`. The user area cannot shadow them: `open(create)` on an imported name opens the imported file, and a zip entry with that name is rejected.
+- **`replay\` always exists.** It is created in the user area at mount. The game cannot create it, and recording fails silently without it (plan §2.6).
+- **Lookups are case-insensitive.** New user files keep the case the game used (`vs00_0.rpd`), and `*.RPD` finds them.
+- **The cache covers imported files only.** They are immutable while mounted, so the cache never needs invalidating. Reads that cover more than half the cache bypass it, so a large read cannot evict everything else. One example is a BGM window (plan §2.3).
+
+### Block size and cache
+
+Measured in Chrome 157 and Firefox 160 (tables in `PROGRESS.md`):
+
+- **Async mode: 1 MiB blocks, 64 MiB cache.** Every cache miss is a `Blob.slice().arrayBuffer()` promise round trip of about 100–200 µs, whatever the size. So:
+  - small blocks make sequential reading slow (64 KiB blocks: about 300–550 MiB/s);
+  - large blocks make a cold random 4 KiB read slow (4 MiB blocks: about 1.7–2.3 ms).
+
+  1 MiB gives 700–840 MiB/s sequential with about 0.6–0.8 ms per cold random read. A hot 4 KiB read costs about 1.5 µs against about 80–190 µs uncached. Large reads fetch runs of adjacent missing blocks with one slice, so a whole archive entry costs one round trip whatever the block size.
+- **Sync mode: no cache by default.** A sync-access-handle read of 4 KiB takes about 1.5 µs (Chrome) to 10 µs (Firefox) even cold, and 64 KiB reads run at 5–11 GiB/s. A cache adds nothing but copying. Pass `cacheBytes` to turn it on anyway.
+
+## 6. Browser differences
+
+Measured, not assumed: open **Diagnostics → Browser features** on the page, or see `PROGRESS.md` for the test runs.
+
+| Feature | Chrome / Edge | Firefox | Safari | Fallback |
+|---|---|---|---|---|
+| Folder picking | `showDirectoryPicker()` | `<input webkitdirectory>` | `<input webkitdirectory>` | The page shows whichever exists; drag and drop works in all three (`webkitGetAsEntry`, with `readEntries()` looped, since Chrome returns at most 100 entries per call) |
+| Copy into OPFS | Worker + `createSyncAccessHandle` | same | same | None needed |
+| Main-thread whole-file write (user area flush) | `createWritable()` | `createWritable()` | see PROGRESS.md | `lib/opfs-write-worker.js` (sync handle in a helper Worker) |
+| Shared read-only sync handles | yes (`mode: 'read-only'`) | see PROGRESS.md | see PROGRESS.md | Exclusive handles; a second reader gets a clear "locked" message |
+| `storage.persist()` | Granted by engagement heuristics | Asks the user | Heuristics | Data still stored; it may be evicted under storage pressure |
+| deflate zip import | `DecompressionStream('deflate-raw')` | same | same | – |
+
+## 7. Tests
+
+**Node unit tests** (Node 20 or newer):
+
+```bash
+node --test web/tests/node/
+```
+
+They cover:
+
+- SHA-256 against `node:crypto`;
+- the `.p` decoder on valid and ten kinds of corrupt synthetic archives;
+- the manifest checks;
+- Windows path resolution and wildcards;
+- block-cache arithmetic;
+- zip round trips (including `unzip -t`, and a `zip -fd` archive with data descriptors);
+- the whole file-access module in both modes, against an in-memory OPFS stand-in.
+
+**Browser tests** run on real OPFS with synthetic fixtures. They cover:
+
+- the import, resume, cancel, a killed worker, corrupt and mismatching files;
+- the page driven through its test hook;
+- both VFS modes and lock behaviour;
+- the re-hash;
+- zip export and import;
+- clearing;
+- measurements.
+
+```bash
+node web/tests/run-browser.mjs chrome firefox      # headless, throwaway profiles
+node web/tests/run-browser.mjs safari              # opens a tab in your Safari
+node web/tests/run-browser.mjs chrome --bench=0    # skip the measurements
+```
+
+You can also serve `web/` and open `http://localhost:8642/tests/browser/index.html` in any browser. Each run uses its own OPFS folders (`mbtest-*`) and deletes them at the end, so a real import under `mbr/` is never touched.
+
+**The real files** can be checked in place:
+
+```bash
+node web/tools/check-real.mjs ".../drive_c/Games/MeltyBloodReACT" ".../drive_c/Games/MeltyBlood"
+```
+
+**Test hook.** Native folder pickers cannot be automated. So the page exposes `window.mbImport`, which takes `File` objects and drives the same code path as the buttons:
+
+- `configure({ manifest, root })`;
+- `addCandidates(files)`;
+- `runImport()`;
+- `refresh()`;
+- `rows`.
+
+## 8. Import a real copy (manual steps)
+
+1. Run `tools/extract.sh` as in section 1, or use an installed game folder.
+2. Run `node web/tools/serve.mjs` and open `http://localhost:8642/` in Chrome, Firefox or Safari.
+3. Click **Choose folder…** and pick the output folder. If the browser can't pick a parent folder, pick `react` first, then `mb`. You can also drop both folders on the drop zone.
+4. Check the table: 16 rows "Will copy", and no notes about wrong sizes.
+5. Press **Import**. The copy takes a few seconds to a minute depending on the disk, and shows per-file and overall progress. You can cancel; finished files are kept.
+6. The page should end with "All files are imported and checked", with 16 rows "Imported". **Storage** should show about 2.05 GB used.
+7. Optionally press **Re-hash stored files**, and **Keep my data** to request persistent storage.
+8. To remove the data again, use **Clear imported game files…** or **Clear everything…**.

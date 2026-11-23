@@ -58,7 +58,8 @@ const USER_LIMIT_WARN = 64 << 20;
  *   mode: 'async' | 'sync'          (default 'async'; 'sync' needs a dedicated Worker)
  *   root: OPFS directory name       (default 'mbr'), or rootHandle: a FileSystemDirectoryHandle
  *   mounts, cwd                     (lib/paths.js DEFAULT_MOUNTS / DEFAULT_CWD)
- *   blockSize, cacheBytes           (default 1 MiB / 64 MiB; cacheBytes 0 disables the cache)
+ *   blockSize, cacheBytes           (default 1 MiB / 64 MiB in async mode, no cache in sync mode;
+ *                                    cacheBytes 0 disables the cache)
  *   manifest                        (entries that must be present; default the real manifest)
  *   requireComplete                 (default true: throw if a manifest file is not imported)
  *   autoFlushMs                     (default 250; write-behind delay for the user area, null = manual)
@@ -71,8 +72,12 @@ export async function mountGameFs(options = {}) {
 
 export class GameFs {
   constructor({ mode = 'async', mounts = DEFAULT_MOUNTS, cwd = DEFAULT_CWD, blockSize = DEFAULT_BLOCK_SIZE,
-    cacheBytes = DEFAULT_CACHE_BYTES, autoFlushMs = 250 } = {}) {
+    cacheBytes, autoFlushMs = 250 } = {}) {
     if (mode !== 'async' && mode !== 'sync') throw new TypeError(`mode must be 'async' or 'sync'`);
+    // Measured (PROGRESS.md): a sync access handle read costs 1.5-13 us, about
+    // the same as a cache hit, so sync mode defaults to no cache. In async mode
+    // every miss is a 100-200 us promise round trip, so the cache matters.
+    if (cacheBytes === undefined) cacheBytes = mode === 'sync' ? 0 : DEFAULT_CACHE_BYTES;
     this.mode = mode;
     this.mounts = mounts;
     this.cwd = cwd;

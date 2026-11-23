@@ -29,13 +29,15 @@ const BIN = {
 };
 
 let pending = null;
-const server = await startServer({ port: 0, onReport: (r) => pending && pending(r) });
+const server = await startServer({ port: 0, onReport: (r) => { if (r.progress) { if (flags.verbose) console.log(`   .. ${r.progress}`); lastProgress = r.progress; return; } if (pending) pending(r); } });
+let lastProgress = '';
 const base = `http://localhost:${server.address().port}/tests/browser/index.html${flags.bench === '0' ? '?bench=0' : ''}`;
 const reports = {};
 
 for (const b of browsers) {
   const profile = mkdtempSync(join(tmpdir(), `mbtest-${b}-`));
   let proc = null;
+  lastProgress = '';
   const got = new Promise((resolve) => { pending = resolve; });
   const timer = new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), TIMEOUT));
   console.log(`\n== ${b}: ${base}`);
@@ -52,7 +54,7 @@ for (const b of browsers) {
   if (proc) proc.kill('SIGTERM');
   await new Promise((res) => setTimeout(res, 500));
   try { rmSync(profile, { recursive: true, force: true }); } catch {}
-  if (r.timeout) { console.log(`${b}: no report within ${TIMEOUT / 1000} s`); reports[b] = { timeout: true }; continue; }
+  if (r.timeout) { console.log(`${b}: no report within ${TIMEOUT / 1000} s; last step: ${lastProgress}`); reports[b] = { timeout: true }; continue; }
   reports[b] = r;
   console.log(`${r.userAgent}`);
   for (const t of r.results) {

@@ -31,8 +31,13 @@ class Fail extends Error {}
 function assert(cond, msg) { if (!cond) throw new Fail(msg); }
 function eq(a, b, msg) { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Fail(`${msg}: expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`); }
 
+function progress(msg) {
+  fetch('/__report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ progress: msg }) }).catch(() => {});
+}
+
 async function t(name, fn) {
   if (ONLY && name !== ONLY) return;
+  progress(`start ${name}`);
   const t0 = performance.now();
   try {
     const info = await fn();
@@ -112,6 +117,16 @@ async function main() {
     const v = await quickVerify({ root: rootA, manifest: M });
     assert(v.complete, 'still complete');
     return { userWriteMethod: method };
+  });
+
+  await t('writeWholeFile writes exactly a subarray view (Safari regression)', async () => {
+    const dir = await getDir(await getRoot(rootA), ['user'], { create: true });
+    const big = new Uint8Array(4096); big.set([7, 8, 9], 100);
+    const method = await writeWholeFile(dir, 'view.bin', big.subarray(100, 103));
+    const f = await (await dir.getFileHandle('view.bin')).getFile();
+    eq(Array.from(new Uint8Array(await f.arrayBuffer())), [7, 8, 9], `stored bytes (${method})`);
+    await dir.removeEntry('view.bin');
+    return { method };
   });
 
   await t('vfs sync mode in a Worker', async () => {
@@ -337,7 +352,10 @@ async function main() {
   await t('storage estimate and persist() do not throw', async () => {
     const s = await storageInfo();
     let persist = null;
-    try { persist = await navigator.storage.persist(); } catch (e) { persist = `${e.name}`; }
+    try {
+      // Firefox answers persist() only after a permission prompt; headless never answers it.
+      persist = await Promise.race([navigator.storage.persist(), new Promise((r) => setTimeout(() => r('no answer within 3 s (permission prompt)'), 3000))]);
+    } catch (e) { persist = `${e.name}`; }
     return { usage: fmtBytes(s.usage), quota: fmtBytes(s.quota), persistedBefore: s.persisted, persistResult: persist };
   });
 

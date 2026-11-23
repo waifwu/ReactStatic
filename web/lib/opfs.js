@@ -72,6 +72,10 @@ export async function readState(root) {
  * helper Worker (lib/opfs-write-worker.js) does the sync-handle write.
  */
 export async function writeWholeFile(dir, name, bytes) {
+  // Safari 27 bug (probed 2026-11-22, tests/browser/probe-writable.html):
+  // FileSystemWritableFileStream.write(view) writes the view's whole
+  // ArrayBuffer, ignoring byteOffset and byteLength. Always pass an exact buffer.
+  if (bytes.byteOffset !== 0 || bytes.byteLength !== bytes.buffer.byteLength) bytes = bytes.slice();
   const h = await dir.getFileHandle(name, { create: true });
   if (inWorker && typeof h.createSyncAccessHandle === 'function') {
     const ah = await h.createSyncAccessHandle();
