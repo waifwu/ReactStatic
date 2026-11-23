@@ -131,5 +131,6 @@ History:
   - Other characters, or a 3-round match, may touch state outside the set. A mask may also be missing for an ID field these matches never set.
   - The replays recorded with this set (#7 onward) test it. See `../../PROGRESS-oracle.md`.
 - **Heap.** Only the exe image's `.data` is hashed. Values that look like heap pointers (the stage data at `*0x49ff44`, the texture tables) point at state the probe cannot see. Anything gameplay keeps on the heap is outside the oracle.
+- **Window focus.** Piece `0x7be6a0`–`0x7beaa0` takes one of two constant values in a playback, depending on whether the Wine window lost keyboard focus before the battle started (see `PROGRESS-oracle.md` §2). Every other piece matched across three playbacks of #8. Keep the reference window focused, or leave that piece out, until the byte is found.
 - **Battle frame 0.** Every match's first battle frame differs in the RNG piece (pre-`srand`). `--segments` reports it as one unmatched frame.
 - **Precision.** The set is precision-sensitive by design. A 24-bit playback of a 53-bit recording differs within a few hundred battle frames: P1 health and the damage stats, from `FUN_0044fa50`. See `PROGRESS-oracle.md` §3.
