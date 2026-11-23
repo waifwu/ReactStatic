@@ -63,10 +63,16 @@ void hle_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void hle_flush_log(void);
 void hle_stop(const char *why) RT_NORETURN;
 void hle_note_unimplemented(const HleDef *d);
+void hle_set_quiet(int on);
+int hle_log_verbose(void);    /* full call logging is on (start-up frames, MBR_LOG_WINDOW) */   /* after the first frames: log each HLE entry point only for its first calls */
+void hle_frame_init(void);    /* hle_frame.c: MBR_OUT, MBR_INPUT, dumps, exit frame */
+void hle_frame_report(FILE *f);
 
 /* ---- guest memory helpers ---- */
 void guest_commit(uint32_t lo, uint32_t hi);
 uint32_t hle_alloc(uint32_t size);            /* zeroed, 16-aligned, HLE data region, never freed */
+uint32_t hle_heap_alloc(uint32_t size, int zero); /* guest heap (same allocator as HeapAlloc), 8-aligned */
+void hle_heap_free(uint32_t p);
 uint32_t hle_strdup(const char *s);
 const char *gstr(uint32_t a);                 /* host view of a guest C string ("" for NULL) */
 void gput_str(uint32_t dst, const char *s, uint32_t max); /* copy with truncation, NUL-terminated */
@@ -91,6 +97,7 @@ typedef struct ComClass {
     uint32_t vtbl;                /* built on first use */
 } ComClass;
 uint32_t com_new(ComClass *cls, uint32_t extra);  /* object: +0 vtbl, +4 refcount, +8 class id, +12 extra */
+void com_free(uint32_t obj);                     /* recycle an object whose refcount reached 0 */
 ComClass *com_class_of(uint32_t obj);
 uint32_t com_extra(uint32_t obj);                /* guest address of the extra bytes */
 uint32_t com_QueryInterface(HleCtx *c);
@@ -106,5 +113,7 @@ extern const HleDef hle_user32[];
 extern const size_t hle_user32_count;
 extern const HleDef hle_misc[];
 extern const size_t hle_misc_count;
+extern const HleDef hle_ddraw[];
+extern const size_t hle_ddraw_count;
 
 unsigned long rt_trap_count(void);

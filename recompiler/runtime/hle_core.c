@@ -39,7 +39,7 @@ void hle_config_init(void)
     envstr(cfg.guest_dir, sizeof cfg.guest_dir, "MBR_GUEST_DIR", "C:\\Games\\MeltyBloodReACT");
     envstr(cfg.log_path, sizeof cfg.log_path, "MBR_LOG", "out/run/hle.log");
     const char *st = getenv("MBR_STOP_AT"); /* set but empty: never stop */
-    snprintf(cfg.stop_at, sizeof cfg.stop_at, "%s", st ? st : "DirectDrawCreateEx");
+    snprintf(cfg.stop_at, sizeof cfg.stop_at, "%s", st ? st : "");
     const char *s = getenv("MBR_SOUND");
     cfg.sound = s && *s == '1';
     s = getenv("MBR_INITIAL_ESP");
@@ -74,6 +74,26 @@ void hle_flush_log(void)
 }
 
 static unsigned long n_calls;
+static int quiet;
+static unsigned quiet_repeat = 20;
+int hle_log_verbose(void) { return !quiet; }
+void hle_set_quiet(int on)
+{
+    const char *v = getenv("MBR_LOG_REPEAT");
+    if (v) quiet_repeat = (unsigned)strtoul(v, NULL, 10);
+    quiet = on;
+}
+
+/* per-entry-point call counts for quiet logging (open addressing on the HleDef pointer) */
+#define CALLCOUNT_SLOTS 4096
+static struct { const HleDef *d; unsigned long n; } callcount[CALLCOUNT_SLOTS];
+static unsigned long count_call(const HleDef *d)
+{
+    size_t h = ((uintptr_t)d >> 4) & (CALLCOUNT_SLOTS - 1);
+    while (callcount[h].d && callcount[h].d != d) h = (h + 1) & (CALLCOUNT_SLOTS - 1);
+    callcount[h].d = d;
+    return ++callcount[h].n;
+}
 #define MAX_UNIMPL 256
 static const HleDef *unimpl[MAX_UNIMPL];
 static unsigned long unimpl_count[MAX_UNIMPL];
@@ -98,9 +118,10 @@ void hle_stop(const char *why)
     unsigned rt_functions_entered(void);
     if (rt_functions_entered())
         fprintf(stderr, "  distinct guest functions entered: %u of %zu\n", rt_functions_entered(), g_guest_func_count);
+    hle_frame_report(stderr);
     fprintf(stderr, "  call log: %s\n", cfg.log_path);
     hle_flush_log();
-    int ok = strncmp(why, "reached ", 8) == 0;
+    int ok = strncmp(why, "reached ", 8) == 0 || strncmp(why, "exit: ", 6) == 0 || strcmp(why, "ExitProcess(0)") == 0;
     exit(ok ? 0 : 2);
 }
 
@@ -192,7 +213,8 @@ void hle_invoke(const HleDef *d)
 {
     HleCtx c = { cpu.r[R_ESP], rd32(cpu.r[R_ESP]), d };
     n_calls++;
-    log_call(d, &c);
+    int logged = !quiet || count_call(d) <= quiet_repeat || !d->impl;
+    if (logged) log_call(d, &c);
     if (cfg.stop_at[0] && strcmp(d->name, cfg.stop_at) == 0) {
         char why[200];
         snprintf(why, sizeof why, "reached %s.%s (called from %08x)", d->dll, d->name, c.ret);
@@ -216,8 +238,9 @@ void hle_invoke(const HleDef *d)
     snprintf(dllname, sizeof dllname, "%s", d->dll);
     char *dot = strstr(dllname, ".DLL");
     if (dot) *dot = 0;
-    hle_log("Ret  %s%s%s() retval=%08x ret=%08x\n", strcmp(dllname, "COM") ? dllname : "COM ",
-            strcmp(dllname, "COM") ? "." : "", d->name, r, c.ret);
+    if (logged)
+        hle_log("Ret  %s%s%s() retval=%08x ret=%08x\n", strcmp(dllname, "COM") ? dllname : "COM ",
+                strcmp(dllname, "COM") ? "." : "", d->name, r, c.ret);
 }
 
 void hle_call_thunk(uint32_t addr)
@@ -235,6 +258,7 @@ static const struct { const HleDef *defs; const size_t *count; } modules[] = {
     { hle_kernel32, &hle_kernel32_count },
     { hle_user32, &hle_user32_count },
     { hle_misc, &hle_misc_count },
+    { hle_ddraw, &hle_ddraw_count },
 };
 
 const HleDef *hle_find(const char *dll, const char *name)
@@ -366,23 +390,45 @@ static int class_id(ComClass *cls)
     return n_classes++;
 }
 
+/* freed objects by size (12 + extra, rounded to 16), so long runs do not exhaust the HLE data region */
+#define COM_FREE_CLASSES 72
+static uint32_t com_freelist[COM_FREE_CLASSES];
+
 uint32_t com_new(ComClass *cls, uint32_t extra)
 {
     if (!cls->vtbl) {
         cls->vtbl = hle_alloc(4u * (uint32_t)cls->count);
         for (int i = 0; i < cls->count; i++) wr32(cls->vtbl + 4u * (uint32_t)i, hle_thunk_for(&cls->methods[i]));
     }
-    uint32_t obj = hle_alloc(12 + extra);
+    uint32_t size = (12 + extra + 15u) & ~15u, fc = size / 16;
+    uint32_t obj;
+    if (fc < COM_FREE_CLASSES && com_freelist[fc]) {
+        obj = com_freelist[fc];
+        com_freelist[fc] = rd32(obj + 12);
+        guest_memset(obj, 0, size);
+    } else {
+        obj = hle_alloc(size);
+    }
     wr32(obj, cls->vtbl);
     wr32(obj + 4, 1);
-    wr32(obj + 8, (uint32_t)class_id(cls));
-    hle_log("  COM object %08x created: %s\n", obj, cls->name);
+    wr32(obj + 8, (uint32_t)class_id(cls) | (fc << 16));
+    if (!quiet) hle_log("  COM object %08x created: %s\n", obj, cls->name);
     return obj;
+}
+
+void com_free(uint32_t obj)
+{
+    uint32_t fc = rd32(obj + 8) >> 16;
+    wr32(obj + 8, 0xFFFFu);  /* class id no longer valid: a use after free traps in com_class_of */
+    if (fc && fc < COM_FREE_CLASSES) {
+        wr32(obj + 12, com_freelist[fc]);
+        com_freelist[fc] = obj;
+    }
 }
 
 ComClass *com_class_of(uint32_t obj)
 {
-    uint32_t id = rd32(obj + 8);
+    uint32_t id = rd32(obj + 8) & 0xFFFFu;
     if (id >= (uint32_t)n_classes) {
         hle_log("TRAP %08x is not an HLE COM object\n", obj);
         hle_stop("bad COM object");
@@ -462,6 +508,8 @@ static const struct { const char *name; uint32_t handle; } fake_modules[] = {
     { "ADVAPI32.DLL", 0x7a200000u }, { "OLE32.DLL", 0x79a00000u }, { "WINMM.DLL", 0x79400000u },
     { "DDRAW.DLL", 0x011f0000u }, { "DINPUT.DLL", 0x67ac0000u }, { "DINPUT8.DLL", 0x67a00000u },
     { "DSOUND.DLL", 0x67000000u },
+    /* only loaded by the DirectX version probe, which reports "8.0 or Higher" when it loads */
+    { "D3D8.DLL", 0x66e00000u },
 };
 
 uint32_t hle_module_handle(const char *name)

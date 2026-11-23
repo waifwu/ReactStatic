@@ -1,0 +1,512 @@
+/* The frame loop: HLE override of the game's present + 60 Hz limiter FUN_0040f8a0
+ * (BROWSER_PORT_PLAN.md §2.1), frame dumps, frames.log, and the frame-indexed
+ * keyboard script.
+ *
+ * Frame numbering and script semantics match the Phase 0 probe
+ * (port-work/tools/mbprobe/mbprobe.c), so the same scripts drive both builds and
+ * frame N means the same thing: N counts calls of FUN_0040f8a0, and on frame N the
+ * probe runs due script steps and dumps the render target *before* the frame is
+ * presented. Key changes take effect at the game's next keyboard poll.
+ *
+ * Environment (see README): MBR_OUT, MBR_INPUT, MBR_DUMP_AT, MBR_DUMP_EVERY,
+ * MBR_EXIT_AT, MBR_HASH, MBR_HASH_RANGES, MBR_HASH_MASK, MBR_LOG_FRAMES. */
+#include "hle.h"
+#include "hle_gfx.h"
+#include "hle_thread.h"
+#include "gfx.h"
+#include "host.h"
+#include "png.h"
+
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#define ADDR_LIMITER 0x0040f8a0u
+#define ADDR_FRAME_COUNTER 0x00644074u  /* incremented by every limiter call */
+#define ADDR_DDRAW 0x00647dccu          /* IDirectDraw7 */
+#define ADDR_LAST_HRESULT 0x00647dd4u
+#define ADDR_REPLAY_MODE 0x0078b605u
+#define ADDR_SCENE 0x007cae0cu
+#define DATA_START 0x00476000u
+#define DATA_END 0x00a5e41cu
+#define HASH_CHUNK 0x40000u
+
+/* ------------------------------------------------------------------ settings */
+static char out_dir[1024];
+static FILE *frames_log;
+static unsigned frame_no, exit_at, dump_every, log_frames = 3, logwin_a, logwin_b;
+static unsigned dump_at[256];
+static int dump_at_n, hash_mode;
+static struct { uint32_t start, len, gran; } hash_ranges[32];
+static int hash_ranges_n;
+static struct { uint32_t start, len; } hash_masks[32];
+static int hash_masks_n;
+static double t_start;
+
+unsigned hle_frame_number(void) { return frame_no; }
+
+static void mkdirs(const char *path)
+{
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++)
+        if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+    mkdir(tmp, 0755);
+}
+
+/* ------------------------------------------------------------------ script (probe format) */
+enum { OP_DOWN, OP_UP, OP_PRESS, OP_DUMP, OP_EXIT, OP_WAITFOR, OP_DUMPMEM };
+typedef struct { int op, rel, key, lineno; unsigned n, hold, timeout; uint32_t addr, value; } Step;
+static Step *script;
+static int script_n, script_pc;
+static unsigned script_anchor, waitfor_since;
+static uint8_t inj_keys[256];
+static struct { int key; unsigned frame; } releases[64];
+static int releases_n;
+
+static int key_code(const char *name)
+{
+    static const struct { const char *n; int k; } named[] = {
+        { "ESCAPE", 0x01 }, { "ESC", 0x01 }, { "MINUS", 0x0C }, { "EQUALS", 0x0D }, { "BACK", 0x0E }, { "TAB", 0x0F },
+        { "RETURN", 0x1C }, { "ENTER", 0x1C }, { "LCTRL", 0x1D }, { "SEMICOLON", 0x27 }, { "LSHIFT", 0x2A },
+        { "COMMA", 0x33 }, { "PERIOD", 0x34 }, { "SLASH", 0x35 }, { "RSHIFT", 0x36 }, { "LALT", 0x38 }, { "SPACE", 0x39 },
+        { "NUM7", 0x47 }, { "NUM8", 0x48 }, { "NUM9", 0x49 }, { "NUM4", 0x4B }, { "NUM5", 0x4C }, { "NUM6", 0x4D },
+        { "NUM1", 0x4F }, { "NUM2", 0x50 }, { "NUM3", 0x51 }, { "NUM0", 0x52 }, { "RCTRL", 0x9D },
+        { "UP", 0xC8 }, { "LEFT", 0xCB }, { "RIGHT", 0xCD }, { "DOWN", 0xD0 },
+    };
+    static const char *row1 = "QWERTYUIOP", *row2 = "ASDFGHJKL", *row3 = "ZXCVBNM", *digits = "1234567890";
+    if (name[0] == '0' && (name[1] == 'x' || name[1] == 'X')) return (int)strtol(name, NULL, 16) & 0xff;
+    for (size_t i = 0; i < sizeof named / sizeof named[0]; i++)
+        if (strcasecmp(name, named[i].n) == 0) return named[i].k;
+    if ((name[0] == 'F' || name[0] == 'f') && name[1] >= '1' && name[1] <= '9') {
+        int n = atoi(name + 1);
+        if (n >= 1 && n <= 10) return 0x3B + n - 1;
+        if (n == 11) return 0x57;
+        if (n == 12) return 0x58;
+    }
+    if (name[0] && name[1] == 0) {
+        char c = (char)toupper((unsigned char)name[0]);
+        const char *p;
+        if ((p = strchr(row1, c))) return 0x10 + (int)(p - row1);
+        if ((p = strchr(row2, c))) return 0x1E + (int)(p - row2);
+        if ((p = strchr(row3, c))) return 0x2C + (int)(p - row3);
+        if ((p = strchr(digits, c))) return 0x02 + (int)(p - digits);
+    }
+    return -1;
+}
+
+static void load_script(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "input script %s not found\n", path);
+        exit(1);
+    }
+    char line[256];
+    int lineno = 0, cap = 0;
+    while (fgets(line, sizeof line, f)) {
+        lineno++;
+        char *hash = strchr(line, '#');
+        if (hash) *hash = 0;
+        char fr[32] = "", act[32] = "", a1[32] = "", a2[32] = "", a3[32] = "";
+        if (sscanf(line, "%31s %31s %31s %31s %31s", fr, act, a1, a2, a3) < 2) continue;
+        Step l = { 0 };
+        l.lineno = lineno;
+        l.rel = fr[0] == '+';
+        l.n = (unsigned)strtoul(fr + l.rel, NULL, 10);
+        if (!strcasecmp(act, "dump")) l.op = OP_DUMP;
+        else if (!strcasecmp(act, "exit")) l.op = OP_EXIT;
+        else if (!strcasecmp(act, "dumpmem")) {
+            l.op = OP_DUMPMEM;
+            l.addr = (uint32_t)strtoul(a1, NULL, 0);
+            l.value = (uint32_t)strtoul(a2, NULL, 0);
+            if (l.addr < 0x400000u || !l.value || l.addr + l.value > 0xa63000u) {
+                fprintf(stderr, "%s:%d: dumpmem needs a range inside the exe image\n", path, lineno);
+                continue;
+            }
+        } else if (!strcasecmp(act, "waitfor")) {
+            l.op = OP_WAITFOR;
+            l.addr = (uint32_t)strtoul(a1, NULL, 0);
+            l.value = (uint32_t)strtoul(a2, NULL, 0) & 0xff;
+            l.timeout = a3[0] ? (unsigned)strtoul(a3, NULL, 10) : 0;
+            if (l.addr < 0x400000u || l.addr >= 0xa63000u || !a2[0]) {
+                fprintf(stderr, "%s:%d: waitfor needs an address inside the exe image and a value\n", path, lineno);
+                continue;
+            }
+        } else {
+            l.key = key_code(a1);
+            if (l.key < 0) { fprintf(stderr, "%s:%d: unknown key '%s'\n", path, lineno, a1); continue; }
+            if (!strcasecmp(act, "down")) l.op = OP_DOWN;
+            else if (!strcasecmp(act, "up")) l.op = OP_UP;
+            else if (!strcasecmp(act, "press")) {
+                l.op = OP_PRESS;
+                l.hold = a2[0] ? (unsigned)strtoul(a2, NULL, 10) : 6;
+                if (!l.hold) l.hold = 1;
+            } else { fprintf(stderr, "%s:%d: unknown action '%s'\n", path, lineno, act); continue; }
+        }
+        if (script_n == cap) {
+            cap = cap ? cap * 2 : 64;
+            script = realloc(script, sizeof *script * (size_t)cap);
+        }
+        script[script_n++] = l;
+    }
+    fclose(f);
+    hle_log("input script %s: %d steps\n", path, script_n);
+}
+
+static void finish(const char *why, int dump);
+static void dump_target(void);
+
+static void dump_memory(uint32_t addr, uint32_t len)
+{
+    char path[1200];
+    snprintf(path, sizeof path, "%s/mem_%06u_%08x.bin", out_dir, frame_no, addr);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(G2H(addr), 1, len, f);
+    fclose(f);
+    hle_log("frame %u: dumped %u bytes at %08x to %s\n", frame_no, len, addr, path);
+}
+
+/* Due steps for this frame; returns 1 if a dump was requested. */
+static int run_script(void)
+{
+    int dump = 0;
+    for (int i = 0; i < releases_n;) {
+        if (releases[i].frame <= frame_no) {
+            inj_keys[releases[i].key] = 0;
+            hle_log("frame %u: key %#04x up\n", frame_no, releases[i].key);
+            releases[i] = releases[--releases_n];
+        } else i++;
+    }
+    while (script_pc < script_n) {
+        Step *l = &script[script_pc];
+        unsigned target = l->rel ? script_anchor + l->n : l->n;
+        if (target > frame_no) break;
+        if (l->op == OP_WAITFOR) {
+            if (!waitfor_since) {
+                waitfor_since = frame_no;
+                hle_log("frame %u: waiting for byte %08x == %u (line %d)\n", frame_no, l->addr, l->value, l->lineno);
+            }
+            if (rd8(l->addr) == (uint8_t)l->value) {
+                hle_log("frame %u: condition met after %u frames\n", frame_no, frame_no - waitfor_since);
+                script_anchor = frame_no;
+                waitfor_since = 0;
+                script_pc++;
+                continue;
+            }
+            if (l->timeout && frame_no - waitfor_since >= l->timeout) {
+                if (dump) dump_target();
+                char why[120];
+                snprintf(why, sizeof why, "script waitfor (line %d) timed out at frame %u", l->lineno, frame_no);
+                hle_stop(why); /* not an "exit:": the run failed */
+            }
+            break;
+        }
+        script_anchor = target;
+        switch (l->op) {
+        case OP_DOWN: inj_keys[l->key] = 1; hle_log("frame %u: key %#04x down\n", frame_no, l->key); break;
+        case OP_UP: inj_keys[l->key] = 0; hle_log("frame %u: key %#04x up\n", frame_no, l->key); break;
+        case OP_PRESS:
+            inj_keys[l->key] = 1;
+            hle_log("frame %u: key %#04x down\n", frame_no, l->key);
+            if (releases_n < 64) {
+                releases[releases_n].key = l->key;
+                releases[releases_n].frame = frame_no + l->hold;
+                releases_n++;
+            }
+            break;
+        case OP_DUMP: dump = 1; break;
+        case OP_DUMPMEM: dump_memory(l->addr, l->value); break;
+        case OP_EXIT: finish("script exit", dump); break;
+        }
+        script_pc++;
+    }
+    return dump;
+}
+
+const uint8_t *hle_input_keys(void)
+{
+    static uint8_t k[256];
+    const uint8_t *h = host_keys();
+    for (int i = 0; i < 256; i++) k[i] = (uint8_t)(h[i] | inj_keys[i]);
+    return k;
+}
+
+/* ------------------------------------------------------------------ hashing (probe's frames.log columns) */
+static uint64_t hash_words(const uint8_t *p, size_t n)
+{
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
+    size_t words = n / 8;
+    for (size_t i = 0; i < words; i++) {
+        uint64_t w;
+        memcpy(&w, p + 8 * i, 8);
+        h ^= w;
+        h *= 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    for (size_t i = words * 8; i < n; i++) {
+        h ^= p[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+static uint64_t hash_masked(uint32_t addr, uint32_t len)
+{
+    static uint8_t copy[HASH_CHUNK];
+    int overlaps = 0;
+    for (int m = 0; m < hash_masks_n; m++)
+        if (hash_masks[m].start < addr + len && addr < hash_masks[m].start + hash_masks[m].len) overlaps = 1;
+    if (!overlaps || len > sizeof copy) return hash_words(G2H(addr), len);
+    memcpy(copy, G2H(addr), len);
+    for (int m = 0; m < hash_masks_n; m++) {
+        uint32_t lo = hash_masks[m].start > addr ? hash_masks[m].start : addr;
+        uint32_t hi = hash_masks[m].start + hash_masks[m].len < addr + len ? hash_masks[m].start + hash_masks[m].len : addr + len;
+        if (lo < hi) memset(copy + (lo - addr), 0, hi - lo);
+    }
+    return hash_words(copy, len);
+}
+
+static void log_frame(int mode)
+{
+    if (!frames_log) return;
+    uint8_t replay = rd8(ADDR_REPLAY_MODE), scene = rd8(ADDR_SCENE);
+    fprintf(frames_log, "%u %lu %d %04x %u %u", frame_no, (unsigned long)((host_now() - t_start) * 1000.0), mode, cpu.fcw,
+            replay, scene);
+    if (hash_mode == 1 || (hash_mode == 2 && replay == 1) || (hash_mode == 3 && replay != 0)) {
+        if (hash_ranges_n) {
+            for (int r = 0; r < hash_ranges_n; r++) {
+                uint32_t end = hash_ranges[r].start + hash_ranges[r].len;
+                for (uint32_t a = hash_ranges[r].start; a < end; a += hash_ranges[r].gran) {
+                    uint32_t len = end - a < hash_ranges[r].gran ? end - a : hash_ranges[r].gran;
+                    fprintf(frames_log, " %016llx", (unsigned long long)hash_masked(a, len));
+                }
+            }
+        } else {
+            for (uint32_t a = DATA_START; a < DATA_END; a += HASH_CHUNK) {
+                uint32_t len = DATA_END - a < HASH_CHUNK ? DATA_END - a : HASH_CHUNK;
+                fprintf(frames_log, " %016llx", (unsigned long long)hash_words(G2H(a), len));
+            }
+        }
+    }
+    fputc('\n', frames_log);
+    if (frame_no % 60 == 0) fflush(frames_log);
+}
+
+/* ------------------------------------------------------------------ init */
+static int gfx_ready = -1;
+
+int hle_gfx_init(void)
+{
+    if (gfx_ready >= 0) return gfx_ready;
+    gfx_ready = (host_init(640, 480) == 0 && gfx_init() == 0) ? 0 : 1;
+    if (!gfx_ready) {
+        const HostConfig *h = host_config();
+        hle_log("host window ready (headless %d, scale %d, paced %d): %s\n", h->headless, h->scale, h->pace,
+                gfx_renderer_name());
+    }
+    return gfx_ready;
+}
+
+void hle_gfx_swap(void) { host_swap(); }
+
+static void parse_ranges(const char *v, int masks)
+{
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", v);
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        char *c1 = strchr(tok, ':');
+        if (!c1) continue;
+        uint32_t st = (uint32_t)strtoul(tok, NULL, 0), ln = (uint32_t)strtoul(c1 + 1, NULL, 0);
+        if (masks) {
+            if (ln && hash_masks_n < 32) { hash_masks[hash_masks_n].start = st; hash_masks[hash_masks_n].len = ln; hash_masks_n++; }
+            continue;
+        }
+        char *c2 = strchr(c1 + 1, ':');
+        uint32_t gr = c2 ? (uint32_t)strtoul(c2 + 1, NULL, 0) : ln;
+        if (st < 0x400000u || st + ln > 0xa63000u || !ln || !gr || hash_ranges_n == 32) continue;
+        hash_ranges[hash_ranges_n].start = st;
+        hash_ranges[hash_ranges_n].len = ln;
+        hash_ranges[hash_ranges_n].gran = gr;
+        hash_ranges_n++;
+    }
+}
+
+/* Watchdog (MBR_WATCHDOG seconds, default 20 headless / off with a window): when no
+ * frame reaches the limiter for that long, report every fiber and stop. A spin-on-flag
+ * or a wait nobody satisfies then ends the run with a diagnosis instead of a hang. */
+static volatile unsigned wd_last_frame;
+static unsigned wd_secs, wd_idle;
+static void on_alarm(int sig)
+{
+    (void)sig;
+    if (frame_no != wd_last_frame) { wd_last_frame = frame_no; wd_idle = 0; return; }
+    if (++wd_idle < wd_secs) return;
+    fprintf(stderr, "\nwatchdog: no frame for %u s (last frame %u)\n", wd_secs, frame_no);
+    thr_dump_states(stderr);
+    hle_log("watchdog: no frame for %u s (last frame %u)\n", wd_secs, frame_no);
+    hle_flush_log();
+    _exit(4);
+}
+
+void hle_frame_init(void)
+{
+    const char *v = getenv("MBR_OUT");
+    snprintf(out_dir, sizeof out_dir, "%s", v && *v ? v : "out/run/frames");
+    mkdirs(out_dir);
+    char p[1200];
+    snprintf(p, sizeof p, "%s/frames.log", out_dir);
+    frames_log = fopen(p, "w");
+    if ((v = getenv("MBR_EXIT_AT"))) exit_at = (unsigned)strtoul(v, NULL, 10);
+    if ((v = getenv("MBR_DUMP_EVERY"))) dump_every = (unsigned)strtoul(v, NULL, 10);
+    if ((v = getenv("MBR_LOG_FRAMES"))) log_frames = (unsigned)strtoul(v, NULL, 10);
+    if ((v = getenv("MBR_LOG_WINDOW"))) {
+        char *dash = strchr(v, '-');
+        logwin_a = (unsigned)strtoul(v, NULL, 10);
+        logwin_b = dash ? (unsigned)strtoul(dash + 1, NULL, 10) : logwin_a;
+    }
+    if ((v = getenv("MBR_HASH"))) hash_mode = atoi(v);
+    if ((v = getenv("MBR_HASH_RANGES"))) parse_ranges(v, 0);
+    if ((v = getenv("MBR_HASH_MASK"))) parse_ranges(v, 1);
+    if ((v = getenv("MBR_DUMP_AT"))) {
+        char buf[2048];
+        snprintf(buf, sizeof buf, "%s", v);
+        for (char *t = strtok(buf, ","); t && dump_at_n < 256; t = strtok(NULL, ",")) dump_at[dump_at_n++] = (unsigned)strtoul(t, NULL, 10);
+    }
+    if (frames_log) { /* the probe's header, so port-work/tools/compare_hashes.py reads both */
+        fprintf(frames_log, "# frame elapsed_ms limiter_mode fpu_cw replay_mode scene%s\n",
+                !hash_mode ? "" : hash_ranges_n ? " [hashes of MBPROBE_HASH_RANGES pieces]" : " [24 hashes of .data in 256 KB chunks, from 0x476000]");
+        fprintf(frames_log, "# pieces:");
+        if (hash_ranges_n) {
+            for (int r = 0; r < hash_ranges_n; r++)
+                for (uint32_t a = hash_ranges[r].start; a < hash_ranges[r].start + hash_ranges[r].len; a += hash_ranges[r].gran)
+                    fprintf(frames_log, " %#x", a);
+        } else {
+            for (uint32_t a = DATA_START; a < DATA_END; a += HASH_CHUNK) fprintf(frames_log, " %#x", a);
+        }
+        fputc('\n', frames_log);
+    }
+    if ((v = getenv("MBR_INPUT")) && *v) load_script(v);
+    v = getenv("MBR_WATCHDOG");
+    wd_secs = v ? (unsigned)strtoul(v, NULL, 10) : (getenv("MBR_HEADLESS") && atoi(getenv("MBR_HEADLESS")) ? 20u : 0u);
+    if (wd_secs) {
+        signal(SIGALRM, on_alarm);
+        struct itimerval it = { { 1, 0 }, { 1, 0 } };
+        setitimer(ITIMER_REAL, &it, NULL);
+    }
+    hle_log("frames: out %s, exit at %u, dump every %u, %d dump frames, hash mode %d\n", out_dir, exit_at, dump_every,
+            dump_at_n, hash_mode);
+}
+
+/* ------------------------------------------------------------------ dumps, exit */
+static void dump_target(void)
+{
+    uint8_t *rgba;
+    int w, h;
+    if (hle_gfx_read_target(&rgba, &w, &h) != 0) {
+        hle_log("frame %u: no render target yet, dump skipped\n", frame_no);
+        return;
+    }
+    uint8_t *rgb = malloc((size_t)w * (size_t)h * 3);
+    for (size_t i = 0; i < (size_t)w * (size_t)h; i++) memcpy(rgb + 3 * i, rgba + 4 * i, 3);
+    char path[1200];
+    snprintf(path, sizeof path, "%s/frame_%06u.png", out_dir, frame_no);
+    if (png_write(path, w, h, 3, rgb) == 0) hle_log("frame %u: dumped %s\n", frame_no, path);
+    free(rgb);
+}
+
+void hle_frame_report(FILE *f)
+{
+    char s[300];
+    hle_gfx_stats(s, sizeof s);
+    fprintf(f, "  frames: %u; %s\n", frame_no, s);
+    thr_report(f);
+}
+
+static void finish(const char *why, int dump)
+{
+    if (dump) dump_target();
+    if (frames_log) fflush(frames_log);
+    char s[200];
+    snprintf(s, sizeof s, "exit: %s at frame %u", why, frame_no);
+    hle_stop(s);
+}
+
+/* ------------------------------------------------------------------ the limiter override */
+static double next_deadline;
+
+static void pace(int mode)
+{
+    const HostConfig *h = host_config();
+    if (!h || !h->pace || mode == 0) return;
+    const double period = 1.0 / 60.0;
+    double now = host_now();
+    if (next_deadline == 0 || now - next_deadline > 0.25) next_deadline = now; /* first frame or a long stall: resync */
+    next_deadline += period;
+    for (;;) {
+        now = host_now();
+        double left = next_deadline - now;
+        if (left <= 0) break;
+        thr_yield();
+        host_poll();
+        if (left > 0.002) host_sleep(left - 0.0015);
+    }
+}
+
+static void frame_limiter(void)
+{
+    uint32_t esp = cpu.r[R_ESP];
+    uint32_t ret = rd32(esp);
+    int mode = (int)rd32(esp + 4);
+    uint32_t result = 0;
+    wr32(ADDR_FRAME_COUNTER, rd32(ADDR_FRAME_COUNTER) + 1);
+    frame_no++;
+    if (frame_no == 1) t_start = host_now();
+    log_frame(mode);
+    int dump = dump_every && frame_no % dump_every == 0;
+    for (int i = 0; i < dump_at_n && !dump; i++) dump = dump_at[i] == frame_no;
+    if (run_script()) dump = 1;
+    if (dump) dump_target();
+    if (frame_no == 1) hle_log("first frame reached the limiter (mode %d)\n", mode);
+    hle_log("--- frame %u\n", frame_no);
+    if (exit_at && frame_no == exit_at) finish("MBR_EXIT_AT reached", 0);
+    if (frame_no == log_frames) {
+        hle_log("frame %u: from here on each call site is logged only for its first occurrences (MBR_LOG_FRAMES)\n", frame_no);
+        hle_set_quiet(1);
+    }
+    if (logwin_a && frame_no == logwin_a) { hle_log("frame %u: verbose logging on (MBR_LOG_WINDOW)\n", frame_no); hle_set_quiet(0); }
+    if (logwin_a && frame_no == logwin_b + 1) { hle_log("frame %u: verbose logging off\n", frame_no); hle_set_quiet(1); }
+    if (rd32(ADDR_DDRAW)) {
+        /* the original waits (pumping messages), then blits the back buffer to the window */
+        host_poll();
+        if (host_quit_requested()) {
+            static int sent;
+            if (!sent++) hle_user32_post_close();
+        }
+        if (!hle_user32_pump()) finish("WM_QUIT", 0);
+        if (mode) hle_clock_frame();
+        thr_yield();
+        pace(mode);
+        hle_gfx_present_backbuffer();
+        wr32(ADDR_LAST_HRESULT, 0);
+        result = 1;
+    }
+    cpu.r[R_EAX] = result;
+    cpu.ret_addr = ret;
+    cpu.r[R_ESP] = esp + 4;
+}
+
+void rt_override(uint32_t a)
+{
+    if (a == ADDR_LIMITER) {
+        frame_limiter();
+        return;
+    }
+    hle_stop("override table names a function without an implementation");
+}

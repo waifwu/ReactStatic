@@ -3,6 +3,8 @@
 #include "rt.h"
 #include "hle.h"
 #include "layout.h"
+#include "png.h"
+#include "hle_thread.h"
 
 #include <errno.h>
 #include <fenv.h>
@@ -288,7 +290,9 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
 void hle_cpuid(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
 {
     /* What the Wine reference reported in Debug.txt: GenuineIntel, family 6 model 12
-     * stepping 0, and only MTRR among the features the game prints. */
+     * stepping 0, and one feature line, "Memory Type Range Registers". The game's name
+     * table (0x47af28) is off by one from bit 4 on: "Page Size Extension" and "Time Stamp
+     * Counter" are a single entry, so that line is EDX bit 11, not MTRR's bit 12. */
     uint32_t leaf = *a;
     if (leaf == 0) {
         *a = 1;
@@ -299,7 +303,7 @@ void hle_cpuid(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
         *a = 0x000006C0;
         *b = 0;
         *c = 0;
-        *d = 1u << 12; /* MTRR */
+        *d = 1u << 11; /* prints as "Memory Type Range Registers" (see above) */
     } else {
         *a = *b = *c = *d = 0;
     }
@@ -307,15 +311,13 @@ void hle_cpuid(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
 
 uint64_t hle_rdtsc(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return (uint64_t)(hle_clock() * 1e9); /* 1 GHz on the guest clock (hle_thread.c) */
 }
 
 /* ------------------------------------------------------------------ x87 helpers */
 void fldcw_set(uint16_t v)
 {
-    cpu.fcw = v;
+    cpu.fcw = (uint16_t)(v | 0x0040u); /* reserved bit 6 reads back as 1 on x87 (the reference logs 027f) */
     cpu.fprec_single = ((v >> 8) & 3) == 0;
 }
 
@@ -426,8 +428,7 @@ void fpu_restore(uint32_t a)
 /* ------------------------------------------------------------------ main */
 int main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    if (argc > 1 && strcmp(argv[1], "--imgdiff") == 0) return imgdiff_main(argc, argv);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_fault;
@@ -439,6 +440,7 @@ int main(int argc, char **argv)
     mem_init();
     load_image(hle_config()->exe_path);
     hle_init();
+    hle_frame_init();
 
     /* TEB/PEB: only the fields start-up code reads */
     wr32(TEB_ADDR + 0x00, 0xFFFFFFFFu);      /* SEH chain end */

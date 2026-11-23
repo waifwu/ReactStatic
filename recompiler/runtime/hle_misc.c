@@ -1,27 +1,15 @@
-/* ADVAPI32, OLE32, WINMM, DSOUND, DINPUT8/DINPUT and DDRAW HLE.
+/* ADVAPI32, OLE32, WINMM, DSOUND and DINPUT8/DINPUT HLE (DDRAW: hle_ddraw.c).
  * COM interfaces are listed slot by slot; a slot without an implementation is a
  * logged stub that returns 0 and is reported at the end of the run. */
 #include "hle.h"
 #include "layout.h"
+#include "hle_gfx.h"
+#include "hle_thread.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <time.h>
-
-static int iid_is(const uint8_t iid[16], const char *text)
-{
-    /* text: {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx} */
-    uint8_t g[16];
-    unsigned d1, d2, d3, b[8];
-    if (sscanf(text, "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}", &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5],
-               &b[6], &b[7]) != 11)
-        return 0;
-    g[0] = (uint8_t)d1; g[1] = (uint8_t)(d1 >> 8); g[2] = (uint8_t)(d1 >> 16); g[3] = (uint8_t)(d1 >> 24);
-    g[4] = (uint8_t)d2; g[5] = (uint8_t)(d2 >> 8); g[6] = (uint8_t)d3; g[7] = (uint8_t)(d3 >> 8);
-    for (int i = 0; i < 8; i++) g[8 + i] = (uint8_t)b[i];
-    return memcmp(g, iid, 16) == 0;
-}
 
 static uint32_t ok0(HleCtx *c) { (void)c; return 0; }
 
@@ -58,9 +46,7 @@ static uint32_t a_RegCloseKey(HleCtx *c) { (void)c; return 0; }
 static uint32_t w_timeGetTime(HleCtx *c)
 {
     (void)c;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+    return 5000000u + (uint32_t)(hle_clock() * 1000.0); /* guest clock (hle_thread.c) */
 }
 
 /* ------------------------------------------------------------------ generic COM object */
@@ -92,7 +78,18 @@ static uint32_t o_CoCreateInstance(HleCtx *c)
 
 /* ------------------------------------------------------------------ DINPUT8 */
 static uint32_t di_CreateDevice(HleCtx *c);
-static uint32_t did_GetDeviceState(HleCtx *c) { memset(G2H(ARG(2)), 0, ARG(1)); return 0; }
+/* extra bytes of a device object: +0 kind (1 keyboard, 2 mouse, 0 other) */
+static uint32_t did_GetDeviceState(HleCtx *c)
+{
+    uint32_t n = ARG(1), out = ARG(2);
+    memset(G2H(out), 0, n);
+    if (rd32(com_extra(ARG(0))) == 1 && n == 256) {
+        const uint8_t *k = hle_input_keys();
+        for (int i = 0; i < 256; i++)
+            if (k[i]) wr8(out + (uint32_t)i, 0x80);
+    }
+    return 0;
+}
 static uint32_t did_GetDeviceData(HleCtx *c) { if (ARG(3)) wr32(ARG(3), 0); return 0; }
 
 #define DI8 "IDirectInput8A"
@@ -124,7 +121,10 @@ static uint32_t di_CreateDevice(HleCtx *c)
     char g[40];
     guid_str(ARG(1), g);
     uint32_t dev = com_new(&cls_did8, 16);
-    hle_log("  device %s -> %08x\n", g, dev);
+    uint32_t kind = strcasecmp(g, "{6f1d2b61-d5a0-11cf-bfc7-444553540000}") == 0 ? 1
+                  : strcasecmp(g, "{6f1d2b60-d5a0-11cf-bfc7-444553540000}") == 0 ? 2 : 0;
+    wr32(com_extra(dev), kind);
+    hle_log("  device %s -> %08x%s\n", g, dev, kind == 1 ? " (keyboard)" : kind == 2 ? " (mouse)" : "");
     wr32(ARG(2), dev);
     return 0;
 }
@@ -147,81 +147,6 @@ static uint32_t s_DirectSoundCreate8(HleCtx *c)
     return 0x88780078u; /* DSERR_NODRIVER */
 }
 
-/* ------------------------------------------------------------------ DDRAW (version probe only) */
-#define IDD_COMMON(I) \
-    QI_ADDREF_RELEASE(I), M(I, "Compact", 4), M(I, "CreateClipper", 16), M(I, "CreatePalette", 20), \
-    MI(I, "CreateSurface", 16, dd_CreateSurface), M(I, "DuplicateSurface", 12), M(I, "EnumDisplayModes", 20), \
-    M(I, "EnumSurfaces", 20), M(I, "FlipToGDISurface", 4), M(I, "GetCaps", 12), M(I, "GetDisplayMode", 8), \
-    M(I, "GetFourCCCodes", 12), M(I, "GetGDISurface", 8), M(I, "GetMonitorFrequency", 8), M(I, "GetScanLine", 8), \
-    M(I, "GetVerticalBlankStatus", 8), M(I, "Initialize", 8), M(I, "RestoreDisplayMode", 4), \
-    MI(I, "SetCooperativeLevel", 12, ok0)
-
-#define IDDS_COMMON(I) \
-    QI_ADDREF_RELEASE(I), M(I, "AddAttachedSurface", 8), M(I, "AddOverlayDirtyRect", 8), M(I, "Blt", 24), \
-    M(I, "BltBatch", 16), M(I, "BltFast", 24), M(I, "DeleteAttachedSurface", 12), M(I, "EnumAttachedSurfaces", 12), \
-    M(I, "EnumOverlayZOrders", 16), M(I, "Flip", 12), M(I, "GetAttachedSurface", 12), M(I, "GetBltStatus", 8), \
-    M(I, "GetCaps", 8), M(I, "GetClipper", 8), M(I, "GetColorKey", 12), M(I, "GetDC", 8), M(I, "GetFlipStatus", 8), \
-    M(I, "GetOverlayPosition", 12), M(I, "GetPalette", 8), M(I, "GetPixelFormat", 8), M(I, "GetSurfaceDesc", 8), \
-    M(I, "Initialize", 12), M(I, "IsLost", 4), M(I, "Lock", 20), M(I, "ReleaseDC", 8), M(I, "Restore", 4), \
-    M(I, "SetClipper", 8), M(I, "SetColorKey", 12), M(I, "SetOverlayPosition", 12), M(I, "SetPalette", 8), \
-    M(I, "Unlock", 8), M(I, "UpdateOverlay", 24), M(I, "UpdateOverlayDisplay", 8), M(I, "UpdateOverlayZOrder", 12)
-
-static uint32_t dd_CreateSurface(HleCtx *c);
-static const ComClass *dd_query(const uint8_t iid[16]);
-static const ComClass *dds_query(const uint8_t iid[16]);
-
-static const HleDef dd1_methods[] = { IDD_COMMON("IDirectDraw"), M("IDirectDraw", "SetDisplayMode", 16),
-                                      M("IDirectDraw", "WaitForVerticalBlank", 12) };
-static const HleDef dd2_methods[] = { IDD_COMMON("IDirectDraw2"), M("IDirectDraw2", "SetDisplayMode", 24),
-                                      M("IDirectDraw2", "WaitForVerticalBlank", 12),
-                                      M("IDirectDraw2", "GetAvailableVidMem", 16) };
-static const HleDef dds1_methods[] = { IDDS_COMMON("IDirectDrawSurface") };
-static const HleDef dds3_methods[] = { IDDS_COMMON("IDirectDrawSurface3"), M("IDirectDrawSurface3", "GetDDInterface", 8),
-                                       M("IDirectDrawSurface3", "PageLock", 8), M("IDirectDrawSurface3", "PageUnlock", 8),
-                                       M("IDirectDrawSurface3", "SetSurfaceDesc", 12) };
-static const HleDef dds4_methods[] = { IDDS_COMMON("IDirectDrawSurface4"), M("IDirectDrawSurface4", "GetDDInterface", 8),
-                                       M("IDirectDrawSurface4", "PageLock", 8), M("IDirectDrawSurface4", "PageUnlock", 8),
-                                       M("IDirectDrawSurface4", "SetSurfaceDesc", 12),
-                                       M("IDirectDrawSurface4", "SetPrivateData", 20),
-                                       M("IDirectDrawSurface4", "GetPrivateData", 16),
-                                       M("IDirectDrawSurface4", "FreePrivateData", 8),
-                                       M("IDirectDrawSurface4", "GetUniquenessValue", 8),
-                                       M("IDirectDrawSurface4", "ChangeUniquenessValue", 4) };
-static ComClass cls_dd1 = { "IDirectDraw", dd1_methods, sizeof dd1_methods / sizeof dd1_methods[0], dd_query, 0 };
-static ComClass cls_dd2 = { "IDirectDraw2", dd2_methods, sizeof dd2_methods / sizeof dd2_methods[0], dd_query, 0 };
-static ComClass cls_dds1 = { "IDirectDrawSurface", dds1_methods, sizeof dds1_methods / sizeof dds1_methods[0], dds_query, 0 };
-static ComClass cls_dds3 = { "IDirectDrawSurface3", dds3_methods, sizeof dds3_methods / sizeof dds3_methods[0], dds_query, 0 };
-static ComClass cls_dds4 = { "IDirectDrawSurface4", dds4_methods, sizeof dds4_methods / sizeof dds4_methods[0], dds_query, 0 };
-
-static const ComClass *dd_query(const uint8_t iid[16])
-{
-    if (iid_is(iid, "{6c14db80-a733-11ce-a521-0020af0be560}")) return &cls_dd1; /* IID_IDirectDraw */
-    if (iid_is(iid, "{b3a6f3e0-2b43-11cf-a2de-00aa00b93356}")) return &cls_dd2; /* IID_IDirectDraw2 */
-    return NULL; /* IDirectDraw4/7 are not offered by DirectDrawCreate objects here */
-}
-
-static const ComClass *dds_query(const uint8_t iid[16])
-{
-    if (iid_is(iid, "{6c14db81-a733-11ce-a521-0020af0be560}")) return &cls_dds1;
-    if (iid_is(iid, "{da044e00-69b2-11d0-a1d5-00aa00b8dfbb}")) return &cls_dds3;
-    if (iid_is(iid, "{0b2b8630-ad35-11d0-8ea6-00609797ea5b}")) return &cls_dds4;
-    return NULL;
-}
-
-static uint32_t dd_CreateSurface(HleCtx *c)
-{
-    uint32_t desc = ARG(1);
-    hle_log("  surface desc: flags %08x caps %08x\n", rd32(desc + 4), rd32(desc + 0x68));
-    wr32(ARG(2), com_new(&cls_dds1, 16));
-    return 0;
-}
-
-static uint32_t d_DirectDrawCreate(HleCtx *c)
-{
-    wr32(ARG(1), com_new(&cls_dd1, 0));
-    return 0;
-}
-
 /* ------------------------------------------------------------------ table */
 const HleDef hle_misc[] = {
     { "ADVAPI32.DLL", "RegOpenKeyExA", -1, "xsxxx", a_RegOpenKeyExA },
@@ -233,9 +158,6 @@ const HleDef hle_misc[] = {
     { "OLE32.DLL", "CoCreateInstance", -1, "gxxgx", o_CoCreateInstance },
     { "DINPUT8.DLL", "DirectInput8Create", -1, "xxgxx", i_DirectInput8Create },
     { "DSOUND.DLL", "DirectSoundCreate8", -1, "gxx", s_DirectSoundCreate8 },
-    { "DDRAW.DLL", "DirectDrawCreateEx", -1, "xxgx", NULL },
-    /* reached through GetProcAddress by the DirectX version probe */
-    { "DDRAW.DLL", "DirectDrawCreate", 12, "xxx", d_DirectDrawCreate },
     { "DINPUT.DLL", "DirectInputCreateA", 16, "xxxx", NULL },
 };
 const size_t hle_misc_count = sizeof hle_misc / sizeof hle_misc[0];
