@@ -17,6 +17,11 @@ and prints merged ranges of differing bytes (with a constant-delta test on 16/32
 fields: one delta in every differing pair suggests an allocated ID or pointer) and the
 nearest named symbol from the Ghidra export (DAT_xxxxxxxx references in all_ft.c).
 
+--by-tick pairs dumps by game moment instead: the (round index, replay tick) of each dump
+frame is read from the run's frames.log watch columns w88babc and wa47354 (MBPROBE_WATCH),
+and dumps with equal (round, tick > 0) are paired. Use it whenever stalls may have changed
+the length of the wall-clock-driven intro fades (FUN_00437250), e.g. with many dumps.
+
 --save FILE writes the per-byte result (two arrays: dynamic flags and differing-pair
 counts, plus the number of pairs) as JSON-free binary for tools/build_stateset.py.
 
@@ -76,6 +81,23 @@ def b_frame(a_rel, steps):
     return a_rel + add
 
 
+def ticks(folder):
+    """frame -> (round index, replay tick) from frames.log watch columns."""
+    out, cols = {}, None
+    with open(os.path.join(folder, "frames.log")) as f:
+        for line in f:
+            if line.startswith("# frame"):
+                names = line[1:].split()
+                if "w88babc" in names and "wa47354" in names:
+                    cols = (names.index("w88babc"), names.index("wa47354"))
+                continue
+            if line[0] == "#" or not cols:
+                continue
+            p = line.split()
+            out[int(p[0])] = (int(p[cols[1]]), int(p[cols[0]]))
+    return out
+
+
 def symbols(path):
     if not path or not os.path.exists(path):
         return []
@@ -106,6 +128,7 @@ def main():
     ap.add_argument("--map-b", default="")
     ap.add_argument("--symbols", default="")
     ap.add_argument("--save", default="")
+    ap.add_argument("--by-tick", action="store_true", help="pair dumps by (round, replay tick) from frames.log")
     ap.add_argument("--gap", type=int, default=8, help="merge differing bytes closer than this")
     ap.add_argument("--max-ranges", type=int, default=400)
     args = ap.parse_args()
@@ -116,7 +139,18 @@ def main():
     steps = parse_map(args.map_b)
     setb = set(fb)
     pairs, skipped = [], []
-    for f in fa:
+    if args.by_tick:
+        ta, tb = ticks(args.a), ticks(args.b)
+        byt = {}
+        for g in fb:
+            if g in tb and tb[g][1] > 0:
+                byt.setdefault(tb[g], g)
+        for f in fa:
+            if f in ta and ta[f] in byt:
+                pairs.append((f, byt[ta[f]]))
+        a0, b0 = 0, 0
+    else:
+      for f in fa:
         rel = f - a0
         g = b0 + b_frame(rel, steps)
         if g in setb:

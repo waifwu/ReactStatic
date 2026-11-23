@@ -2,7 +2,31 @@
 
 `stateset.txt` is the set of game memory the Phase 0 oracle hashes every frame, and that the port must reproduce frame for frame (plan §5, Phase 6). The probe reads it with `MBPROBE_STATESET=tools/stateset/stateset.txt`. The port's hasher should read the same file and hash the same pieces the same way (`hash_words` in `tools/mbprobe/mbprobe.c`, masks zeroed in a copy).
 
-Version 1 covers about 1.33 MB of `.data` in 19 ranges (44 hashed pieces, one `frames.log` column each), with 36 mask lines. Strided masks cover about 2,500 ID fields.
+Version 5 covers about 1.33 MB of `.data` in 19 ranges (121 hashed pieces, one `frames.log` column each), with 36 mask lines. Strided masks cover about 2,500 ID fields.
+
+Small blocks whose differences were not yet localized are split into 16- or 32-byte pieces, so that a failure shows which bytes are involved and the other pieces still verify: `0x883738`, `0x9e2ed0`, `0xa47130`, `0xa4a500`.
+
+History:
+- **v1**: first cut, from the VS04 pp survey and the round-1 rp survey of #6.
+- **v2**: finer pieces; the frame counters split off.
+- **v3**:
+  - the frame counters `0x78b5fc` and `0x9e0d90`, and the fade progress `0x9e2ed8`, are masked as volatile, because a tick-paired dump survey showed they differ between two playbacks: they count the wall-clock-driven fade frames;
+  - the font-handle mask is widened to a dword;
+  - two per-player config bytes from #8 are added;
+  - the history is tagged `[pp]`.
+- **v4**: the pieces `0xa47390` (0x20) and `0xa4a500` (0x10) are tagged `[pp]`. In #9 every other piece re-synced after the round change, but these two stayed different for the rest of the match:
+  - `0xa47394` is the `FUN_00445560` fade counter and `0xa47398` is +1 per frame in `FUN_004456a0`; both count frames, including the playback-only KO-sequence frames;
+  - `0xa4a500`/`0xa4a508`/`0xa4a50c` are flags tested by the round-end code.
+
+  v4 has the same pieces and masks as v3, so logs recorded with v3 compare unchanged.
+- **v5**: new masks from #11 (Hisui & Kohaku, a two-character team) and #12. In those replays a few pieces differed by a constant through the whole match:
+  - the font handles `0x883750`–`0x88375b`, which also differed between #11's two playbacks;
+  - the heap pointer `0xa47330` (`malloc` of 0x12c000);
+  - the render scratch float `0xa47338`;
+  - the per-player input source `0x9e0dd0` + i×4 for all 4 players (the partner too);
+  - per-player config fields +0x04, +0x1c..+0x23 and +0x28..+0x2f of every `0x789cfc` + i×0x34 entry (strided).
+
+  These masks change the hashes of 5 pieces (`0x789cf0`, `0x883738`, `0x883758`, `0x9e0ce8`, `0xa47330`). Logs recorded with v3/v4 (#8–#12) are compared with their own version and `--drop` for those pieces; #13 is recorded with v5.
 
 ## Method
 
@@ -14,12 +38,15 @@ Version 1 covers about 1.33 MB of `.data` in 19 ranges (44 hashed pieces, one `f
      - `differs`: anything else.
 2. **Byte survey.** `tools/survey_dumps.py` pairs whole-`.data` dumps of two runs taken at the same game moment. A pair is used only if the masked player structures are byte-identical. For every byte it records whether it changed during battle (*dynamic*) and in how many pairs the runs disagree. A differing 16-bit field with one constant delta in every pair is an allocated ID or a pointer.
 3. **Naming.** Each region is named from the Ghidra export (`analysis/all_ft.c`) by the code that reads or writes it. Array bounds come from the loops that walk the arrays.
-4. **Two tiers of evidence:**
+4. **Pairing by game moment.** Dumps must be paired by game moment, not by frame number. The round-intro fade advances by wall-clock time (`FUN_00437250`), so stalls from the dumps themselves change how many frames it lasts. Pairs are therefore keyed by (round index `0xa47354`, replay tick `0x88babc`), taken from the probe's watch columns (`survey_dumps.py --by-tick`). Playback dump scripts can wait for an exact tick with `waitfor 0x88babc:4 N`.
+5. **Two tiers of evidence:**
    - **pp**: two playbacks of the same replay (VS04 / replay #5). 24 dump pairs, plus 4,633 page-hashed frames in one segment.
-   - **rp**: a recording and its playback (replay #6). 18 dump pairs from round 1, plus 4,673 of 4,674 page-hashed frames in 3 segments.
+   - **rp**: a recording and its playback:
+     - replay #6: 18 dump pairs from round 1, plus 4,673 of 4,674 page-hashed frames in 3 segments;
+     - replay #8's round 1 (VS HUMAN): 9 tick-paired dump pairs.
 
    A byte that differs in pp is volatile: timing, a pointer, or a value set in the menus. A byte that is equal in pp but differs in rp is mode-dependent: VS mode versus REPLAY mode, or an allocated ID.
-5. **Control.** Every kept range was compared between two *different* replays (VS04 against #6, rows paired by index from the battle start). All 19 differ (0–60 % of frames equal), so none is trivially constant. The weakest is `0x94e9c0`, which is equal on 99.9 % of frames. It is kept but carries little evidence.
+6. **Control.** Every kept range was compared between two *different* replays (VS04 against #6, rows paired by index from the battle start). All 19 differ (0–60 % of frames equal), so none is trivially constant. The weakest is `0x94e9c0`, which is equal on 99.9 % of frames. It is kept but carries little evidence.
 
 ## What is in the set (gameplay state)
 
@@ -51,18 +78,26 @@ Version 1 covers about 1.33 MB of `.data` in 19 ranges (44 hashed pieces, one `f
   - history entries +0x18 (0x1c bytes), 480 entries.
 - **Volatile (differs between two playbacks):**
   - `0x789dcc`, `0x78b608`: millisecond time stamps;
+  - `0x78b5fc`, `0x9e0d90`: frame counters that include the wall-clock fade frames;
+  - `0x9e2ed8`: intro fade progress (wall-clock steps);
+  - `0xa47330`: a heap pointer; `0xa47338`: a render scratch float;
   - `0x9da360`: FPS counter;
   - `0x9e2fb8`: POLY_GT4 count (render);
   - `0xa47178`: a seed drawn in the menus;
   - `0xa472f0`: 4 dwords, timing.
+- **`[pp]` (whole range, recording-vs-playback checks only).**
+  - The per-actor history `0x9da368` shifts on every tick. Playback has extra ticks at a round change, because the recording skipped the KO sequence (see `PROGRESS-oracle.md` §4), so the history differs between recording and playback for ~120 ticks afterwards. Between two playbacks it is deterministic.
+  - The frame counters in `0xa47390`–`0xa473af` and the round-end flags in `0xa4a500`–`0xa4a50f` are tagged for the same reason, but stay different for the rest of the match.
 - **Mode-dependent (equal in pp, different in rp, constant during battle):**
   - game mode `0x7be6a0` (VS against replay);
   - per-player input source `0x7be6b0`;
   - replay mode `0x78b605`;
   - replay round length `0x88386c` (playback only);
-  - the per-player menu/config bytes in `0x789d00`–`0x789e55`;
+  - the per-player menu/config fields in `0x789cfc`+i×0x34, and `0x789e55`;
+  - the font handles `0x883750`–`0x88375b`;
+  - the per-player input source `0x9e0dd0`+i×4;
   - two 26-dword tables `0x699850` and `0xa471e8`;
-  - single bytes at `0x7be6c0`, `0x7bf488`, `0x7bf6c4`, `0x7cae10`, `0x883754`, `0x94e9cc`, `0x9e0dd2/d6`, `0xa4734c`, `0xa4738c`.
+  - single bytes at `0x7be6c0`, `0x7bf488`, `0x7bf6c4`, `0x7cae10`, `0x94e9cc`, `0xa4734c`, `0xa4738c`.
 
   Their meaning is not decoded beyond what the table says. They are constant through the battle in both runs, so they hold no evolving gameplay state.
 
@@ -97,3 +132,4 @@ Version 1 covers about 1.33 MB of `.data` in 19 ranges (44 hashed pieces, one `f
   - The replays recorded with this set (#7 onward) test it. See `../../PROGRESS-oracle.md`.
 - **Heap.** Only the exe image's `.data` is hashed. Values that look like heap pointers (the stage data at `*0x49ff44`, the texture tables) point at state the probe cannot see. Anything gameplay keeps on the heap is outside the oracle.
 - **Battle frame 0.** Every match's first battle frame differs in the RNG piece (pre-`srand`). `--segments` reports it as one unmatched frame.
+- **Precision.** The set is precision-sensitive by design. A 24-bit playback of a 53-bit recording differs within a few hundred battle frames: P1 health and the damage stats, from `FUN_0044fa50`. See `PROGRESS-oracle.md` §3.

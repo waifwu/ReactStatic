@@ -192,6 +192,8 @@ HRESULT WINAPI DirectInput8Create(HINSTANCE h, DWORD ver, REFIID riid, LPVOID *o
  *                                     pass first, the run ends (logged as a timeout).
  *                                     ADDR:2 or ADDR:4 compares a 16- or 32-bit value;
  *                                     VALUE written !V waits until the value is not V.
+ *   <frame> waitfor ADDR VALUE max skip  as above, but on timeout carry on with the next
+ *                                     step instead of ending the run.
  *   <frame> guard ADDR VALUE          from <frame>, while the value at ADDR (ADDR:2/:4 as
  *                                     for waitfor) still equals VALUE, run the following
  *                                     steps normally; once it differs, skip ahead to the
@@ -205,7 +207,7 @@ HRESULT WINAPI DirectInput8Create(HINSTANCE h, DWORD ver, REFIID riid, LPVOID *o
  * Useful byte: 0x7cae0c is the main-loop scene (5 = win screen, FUN_00413610). */
 enum { OP_DOWN, OP_UP, OP_PRESS, OP_DUMP, OP_EXIT, OP_WAITFOR, OP_DUMPMEM, OP_GUARD };
 struct script_line {
-    int op, rel, key, lineno, size, negate;
+    int op, rel, key, lineno, size, negate, skip_on_timeout;
     unsigned n, hold, timeout;
     uint32_t addr, value;
 };
@@ -280,8 +282,8 @@ static void load_input_script(void)
         lineno++;
         char *hash = strchr(line, '#');
         if (hash) *hash = 0;
-        char fr[32] = "", act[32] = "", a1[32] = "", a2[32] = "", a3[32] = "";
-        if (sscanf(line, "%31s %31s %31s %31s %31s", fr, act, a1, a2, a3) < 2) continue;
+        char fr[32] = "", act[32] = "", a1[32] = "", a2[32] = "", a3[32] = "", a4[32] = "";
+        if (sscanf(line, "%31s %31s %31s %31s %31s %31s", fr, act, a1, a2, a3, a4) < 2) continue;
         struct script_line l = { 0 };
         l.lineno = lineno;
         l.rel = fr[0] == '+';
@@ -308,6 +310,7 @@ static void load_input_script(void)
             if (l.size == 1) l.value &= 0xff;
             if (l.size == 2) l.value &= 0xffff;
             l.timeout = a3[0] ? (unsigned)strtoul(a3, NULL, 10) : 0;
+            l.skip_on_timeout = !_stricmp(a4, "skip");
             if (l.addr < 0x400000u || l.addr >= 0xa63000u || !a2[0]) {
                 logf_main("input script line %d: %s needs an address inside the exe image and a value", lineno, act);
                 continue;
@@ -375,7 +378,14 @@ static int run_script(void)
                 script_pc++;
                 continue;
             }
-            if (l->timeout && frame_no - waitfor_since >= l->timeout) end_run("waitfor timed out", dump);
+            if (l->timeout && frame_no - waitfor_since >= l->timeout) {
+                if (!l->skip_on_timeout) end_run("waitfor timed out", dump);
+                logf_main("frame %u: waitfor at line %d timed out; carrying on", frame_no, l->lineno);
+                script_anchor = frame_no;
+                waitfor_since = 0;
+                script_pc++;
+                continue;
+            }
             break;
         }
         script_anchor = target;

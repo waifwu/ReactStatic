@@ -1,0 +1,4 @@
+Slot mix-up: the script asked for slot VS10, but the SELECT SAVE SLOT list stops at VS09 on page 1
+(DOWN does not turn the page), so this match was saved over VS09 (replacing replay #10 there; no
+confirmation prompt). The playbacks also selected VS09, i.e. this match. The round files here were
+copied from VS09 and renamed vs10_*.rpd.

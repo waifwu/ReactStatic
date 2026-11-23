@@ -1,0 +1,28 @@
+# Overwrite test: an idle-P1 VS COM match saved over the occupied slot VS00 (dumps at each save step).
+1250 press N 4          # title -> main menu
++80 press DOWN 4        # Arcade Mode
++20 press DOWN 4        # VS Mode
++40 press N 4           # VS submenu, cursor on VS HUMAN
++60 press DOWN 4        # VS COM
++20 press N 4           # character select (recording mode is now on)
++90 press N 4           # P1 picks the highlighted character (Arcueid if no moves)
++60 press N 4           # P1 confirms its mode
++60 press N 4           # P1 picks the CPU character
++60 dump               # stage select?
++40 press UP 4           # stage select (from Random; 1 = Church)
++30 dump               # chosen stage
++20 press N 4           # start
++150 dump               # battle intro
+# --- save the replay once the win screen (scene 5) appears ---
++0 waitfor 0x7cae0c 5 20000
++240 dump               # post-match menu
++10 press DOWN 4        # ONCE AGAIN
++30 press DOWN 4        # SAVE REPLAY
++30 dump
++10 press N 4           # open SELECT SAVE SLOT
++90 dump
++20 dump
++10 press N 4           # save to slot VS00
++90 dump
++60 dump
++300 exit

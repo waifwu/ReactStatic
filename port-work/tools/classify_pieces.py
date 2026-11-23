@@ -72,11 +72,15 @@ def segments(fa, fb, keya, keyb, confirm=30):
         j = rb.get(fa[i] - off)
         return j is not None and keya[i] == keyb[j]
 
-    pairs, off, i, segs, unmatched = {}, None, 0, [], 0
+    pairs, off, i, segs, unmatched, open_seg = {}, None, 0, [], 0, False
     while i < len(fa):
         if off is not None and ok(i, off):
             pairs[i] = rb[fa[i] - off]
-            segs[-1][1] = fa[i]
+            if open_seg:
+                segs[-1][1] = fa[i]
+            else:
+                segs.append([fa[i], fa[i], off])
+                open_seg = True
             i += 1
             continue
         found = None
@@ -87,9 +91,11 @@ def segments(fa, fb, keya, keyb, confirm=30):
                 break
         if found is None:
             unmatched += 1
+            open_seg = False
             i += 1
             continue
         off = found
+        open_seg = True
         segs.append([fa[i], fa[i], off])
         pairs[i] = rb[fa[i] - off]
         i += 1

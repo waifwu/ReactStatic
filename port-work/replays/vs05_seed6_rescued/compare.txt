@@ -1,0 +1,24 @@
+# replay #6 (slot VS05): recording vs playback A (FPU 53-bit), P1/P2 actor slots with the ID masks
+state = pieces 0x7bfeec, 0x7c28ac; A frames 2083..6756 (4674 rows)
+matched frame for frame: 4673 of 4674 (99.98 %) in 3 segment(s)
+  A frames 2083..4457 (2375) = B frames 1750..4124 (offset 333)
+  A frames 4459..4498 (40) = B frames 4298..4337 (offset 161)
+  A frames 4499..6756 (2258) = B frames 4342..6599 (offset 157)
+unmatched A frames: 1 in 1 run(s): 4458..4458
+
+# recording vs playback B (53-bit, with whole-.data dumps)
+state = pieces 0x7bfeec, 0x7c28ac; A frames 2083..6756 (4674 rows)
+matched frame for frame: 4673 of 4674 (99.98 %) in 3 segment(s)
+  A frames 2083..4457 (2375) = B frames 1751..4125 (offset 332)
+  A frames 4459..4498 (40) = B frames 4299..4338 (offset 160)
+  A frames 4499..6756 (2258) = B frames 4344..6601 (offset 155)
+unmatched A frames: 1 in 1 run(s): 4458..4458
+
+# recording vs playback at FPU 24-bit
+state = pieces 0x7bfeec, 0x7c28ac; A frames 2083..6756 (4674 rows)
+matched frame for frame: 630 of 4674 (13.48 %) in 4 segment(s)
+  A frames 2083..2126 (44) = B frames 1767..1810 (offset 316)
+  A frames 2127..2473 (347) = B frames 1810..2156 (offset 317)
+  A frames 4459..4498 (40) = B frames 4314..4353 (offset 145)
+  A frames 4499..4697 (199) = B frames 4358..4556 (offset 141)
+unmatched A frames: 4044 in 2 run(s): 2474..4458, 4698..6756

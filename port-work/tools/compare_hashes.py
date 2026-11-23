@@ -160,11 +160,16 @@ def compare_segments(pa, pb, cols, confirm=30, map_frames=None):
         return all(fa[k] - off in rb and ra[fa[k]] == rb[fa[k] - off] for k in range(i, min(i + n, len(fa))))
 
     segments, unmatched = [], []
-    off, i = None, 0
+    off, i, open_seg = None, 0, False
     while i < len(fa):
         f = fa[i]
         if off is not None and f - off in rb and ra[f] == rb[f - off]:
-            segments[-1][1] = f
+            if open_seg:
+                segments[-1][1] = f
+            else:
+                # matching again at the same offset after unmatched frames: new segment
+                segments.append([f, f, off])
+                open_seg = True
             i += 1
             continue
         found = None
@@ -176,10 +181,12 @@ def compare_segments(pa, pb, cols, confirm=30, map_frames=None):
                 break
         if found is None:
             unmatched.append(f)
+            open_seg = False
             i += 1
             continue
         off = found
         segments.append([f, f, off])
+        open_seg = True
         i += 1
     if map_frames is not None:
         # A battle-relative frames (from A's first row) -> B battle-relative frames, using
@@ -241,6 +248,7 @@ if __name__ == "__main__":
     ap.add_argument("--per-piece", action="store_true",
                     help="run the distinct-state comparison on every piece separately (one line each)")
     ap.add_argument("--stateset", help="state-set file (for --tier)")
+    ap.add_argument("--drop", help="with --segments all: also leave out these pieces (start addresses, e.g. 0x789cf0)")
     ap.add_argument("--tier", choices=["pp", "rp"], default="pp",
                     help="with --segments all: rp leaves out ranges tagged [pp] in --stateset "
                          "(use for recording vs playback; pp = every piece, for playback vs playback)")
@@ -264,6 +272,10 @@ if __name__ == "__main__":
                 dropped = [c for c in cols if any(s <= pieces[c] < s + n for s, n in skip)]
                 cols = [c for c in cols if c not in dropped]
                 print("tier rp: leaving out [pp] pieces " + ", ".join(f"0x{pieces[c]:06x}" for c in dropped))
+            if args.drop:
+                drop = {int(x, 16) for x in args.drop.split(",")}
+                cols = [c for c in cols if pieces[c] not in drop]
+                print("also leaving out (--drop): " + ", ".join(f"0x{x:06x}" for x in sorted(drop)))
         else:
             cols = [int(x) for x in args.segments.split(",")]
         sys.exit(compare_segments(args.a, args.b, cols, map_frames=mp))

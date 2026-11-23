@@ -240,8 +240,15 @@ def main():
                 # in the recording only (the round-end handler reads live input), which makes
                 # playback insert frames at the round change.
                 ev.append((40, 0, "guard 0x699848 0       # stop inputs at the KO"))
-            lines.append("+0 waitfor 0xa47354:1 %d 12000   # round %d (%s active)" % (r, r + 1, who))
-            lines.append("+0 waitfor 0x9e0d94 255 3000   # fight starts")
+            if r < 2:
+                lines.append("+0 waitfor 0xa47354:1 %d 12000   # round %d (%s active)" % (r, r + 1, who))
+                lines.append("+0 waitfor 0x9e0d94 255 3000   # fight starts")
+            else:
+                # The match may already be over (2-0). Then both waits time out and carry on
+                # (700 frames, well inside the win screen's ~1,800), and the scene guard
+                # below skips this round's steps, so the save still happens.
+                lines.append("+0 waitfor 0xa47354:1 %d 400 skip   # round %d (%s active), if there is one" % (r, r + 1, who))
+                lines.append("+0 waitfor 0x9e0d94 255 300 skip   # fight starts")
             lines.append("+0 guard 0xa47354 %d          # stop this round's inputs when it ends" % r)
             lines.append("+0 guard 0x7cae0c 1          # ... or when the match ends (scene leaves battle)")
             lines += timeline(ev)

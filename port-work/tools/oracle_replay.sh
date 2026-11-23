@@ -34,7 +34,7 @@ fpu_env() {  # $1 = 24 or 53
 run() {  # $1 = output folder, $2 = input script, $3 = precision
     MBPROBE_HASH=3 MBPROBE_STATESET="$STATESET" MBPROBE_INPUT="$2" MBPROBE_FPU_PC="$(fpu_env "$3")" \
     MBPROBE_PAGES="${PAGES:-}" MBPROBE_WATCH="0x88babc:4,0xa47354:1,0x9e0d94:1,0x952238:1" \
-    MBREF_TIMEOUT=900 "$HERE/tools/ref_run.sh" "$1"
+    MBREF_TIMEOUT=1500 "$HERE/tools/ref_run.sh" "$1"
 }
 slot_file="$GAME/replay/vs$(printf %02d "$SLOT")_0.rpd"
 if ls "$GAME/replay/"_?.rpd >/dev/null 2>&1; then
