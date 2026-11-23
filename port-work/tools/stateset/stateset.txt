@@ -1,0 +1,130 @@
+# Phase 0 oracle state set, version 6 (2026-11-23). Read by the probe (MBPROBE_STATESET) and
+# meant to be read by the port's own hasher the same way. Evidence and method: README.md
+# next to this file.
+#
+#   range START LEN [GRAN]          hash [START, START+LEN) in pieces of GRAN bytes
+#   mask  START LEN [STRIDE COUNT]  zero these bytes (in a copy) before hashing
+#
+# A range whose comment contains [pp] is deterministic between two playbacks (the Phase 6
+# gate compares the port's playback with the reference playback on every piece) but
+# legitimately differs between a recording and its playback, because playback inserts
+# frames at round changes and these fields also advance during them. Recording-vs-playback
+# checks leave [pp] pieces out: compare_hashes.py --segments all --tier rp --stateset FILE.
+#
+# Survey shorthand in the comments:
+#   pp = two playbacks of VS04 (24 paired whole-.data dumps, 4,633 page-hashed frames)
+#   rp = recording vs playback of replay #6 (18 paired dumps, round 1; 4,673 frames)
+#   "dyn" = changes during battle; "=" = equal in every paired dump / every aligned frame
+
+# --- CRT rand() state (rand 0x468841, srand 0x468837). Seeded at every round start from the
+# replay header (FUN_00445b70: recording draws the seed with rand(), playback reloads it).
+# dyn; = in pp and rp except battle frame 0 of a match, which is before that srand.
+range 0x487714 0x4
+
+# --- Battle globals A: effect-processing temporaries (0x697df4 "current effect", 0x697e5c..),
+# the table at 0x698720, background scroll / camera (0x6994b0, 0x6994b4: FUN_00403570 args in
+# the main loop), per-player table 0x699608 + i*0x90 (FUN_00442b80), timers 0x699848.
+# Ends where the POLY_GT4 draw list starts (0x699930). dyn; = in pp and rp after masks.
+range 0x697df0 0x1b40 0x400
+mask 0x69984c 0x4      # copy of 0xa46188, set in menus; differs rec/play (constant in battle)
+mask 0x699850 0x70     # dword table 0x699850[2..27]; differs rec/play (constant in battle)
+
+# --- Battle globals B: per-player config 0x789cfc + i*0x34 (character IDs etc.), match rules
+# (0x78a5dc rounds to win), slow-motion counter 0x78a5d8, 0x78b5fc. dyn; =.
+range 0x789cf0 0x1920 0x400
+# per-player menu/config table 0x789cfc + i*0x34: fields +0x04, +0x1c..+0x23, +0x28..+0x2f differ
+# rec/play (VS vs REPLAY), constant in battle (#6: P1/P2 entries; #8, #12: further bytes)
+mask 0x789d00 0x4 0x34 4
+mask 0x789d18 0x8 0x34 4
+mask 0x789d24 0x8 0x34 4
+mask 0x789dcc 0x4      # millisecond time stamp (FUN_00412ba0); differs in pp
+mask 0x789e55 0x1
+mask 0x78b5fc 0x4      # frame counter, +1 with 0x9e0d90 on every unslowed frame: counts the wall-clock-driven intro-fade frames, so it differs between two playbacks of the same replay
+mask 0x78b605 0x1      # replay mode: 2 recording, 1 playback
+mask 0x78b608 0x4      # frame time in ms (FUN_00412ba0, main loop); differs in pp
+
+# --- Battle globals C: game mode 0x7be6a0 (1 VS, 4 replay), per-player input mode 0x7be6b0,
+# 0x7be700.., 0x7bf120... dyn; =.
+range 0x7be6a0 0x1848 0x400
+mask 0x7be6a0 0x1      # game mode: VS (recording) vs replay (playback)
+mask 0x7be6b0 0x10     # per-player input source; differs rec/play
+mask 0x7be6c0 0x4      # heap pointer (e.g. 0x0254ee18 vs 0x0254ed68): differs between runs; v5 masked only its low byte
+mask 0x7bf488 0x2
+mask 0x7bf6c4 0x1
+
+# --- Player actors: 4 slots of 0x29c0 from 0x7bfee8 (the code's loops start at 0x7bfee8 and
+# end at 0x7ca5e8; "P1 at 0x7bfeec" in the plan is this + 4). One piece per slot.
+# Allocated IDs: +0x1b6 (a reference to another actor's ID) and the (ID, value) list at
+# +0x2ba..+0x2e3, shifted by one constant per run (replay #4: 242 dump pairs).
+range 0x7bfee8 0xa700 0x29c0
+mask 0x7c009e 0x2 0x29c0 4
+mask 0x7c01a2 0x2a 0x29c0 4
+
+# --- Battle globals D: 0x7ca5e8.. (training flag 0x7ca5e8, 0x7ca6xx-0x7ca8xx tables), scene
+# byte 0x7cae0c. dyn; =.
+range 0x7ca5e8 0x830 0x200
+mask 0x7cae10 0x1      # flag cleared by the menus; differs rec/play
+
+# --- EFFECT actors: 1,000 x 0x2f4 from 0x7cae18 to 0x883738 (counted as "EFFECT" by the debug
+# overlay FUN_00436990). Same actor layout as the players: the ID list at +0x2ba differs
+# rec/play by a constant per entry (rp, entries 0-5). +0x1b6 masked by analogy with the players.
+range 0x7cae18 0xb8920 0x12750
+mask 0x7cb0d2 0x2a 0x2f4 1000
+mask 0x7cafce 0x2 0x2f4 1000
+
+# --- Battle globals E: 0x883738.. (render-skip flag 0x883740, 0x883744.., 0x883864..0x883874).
+range 0x883738 0x140 0x20
+mask 0x883750 0xc      # font handles 0x883750/54/58 (FUN_00438d90 "font.fnt", "fonts.fnt"); differ rec/play and between playbacks (#11)
+mask 0x88386c 0x4      # replay round length (playback only)
+
+# --- Battle globals F: 0x94e9c8.. (0x94e9cc, 0x94e9d0/d1, 0x94e9d4). dyn; =.
+range 0x94e9c0 0x30
+mask 0x94e9cc 0x1      # differs rec/play, constant in battle
+
+# --- EFFECT2 objects: header 0x957018 + 5,000 x 0x60 from 0x957020 to 0x9cc320 ("EFFECT2" in
+# FUN_00436990). dyn; = in pp and rp with no mask.
+range 0x957018 0x75308 0xbb80
+
+# --- Battle globals G: winner flag 0x9da34c, countdown 0x9da354.
+range 0x9da340 0x28
+mask 0x9da360 0x4      # frames-per-second counter (FUN_00412c10); differs in pp
+
+# --- Per-actor history: 4 x 0x1860 from 0x9da368 (FUN_00440fd0: 120 entries of 0x34 per
+# player, shifted every frame). Each entry copies the actor's position, state and the ID
+# fields at +0x2bc..+0x2d7, so +0x18..+0x33 of every entry holds allocated IDs (rp: one
+# constant delta). dyn; = after the mask.
+range 0x9da368 0x6180 0x1860   # [pp] shifted every tick; playback's extra KO-sequence ticks keep it different from the recording for ~120 ticks after a round change
+mask 0x9da380 0x1c 0x34 480
+
+# --- Battle globals H: round-end flags 0x9e04e9/0x9e04ea, 0x9e0d8c, frame counter 0x9e0d90,
+# battle phase 0x9e0d94 (FUN_0044dc40), slow motion 0x9e0dc0, pause 0x9e0e20/0x9e0e28.
+range 0x9e04e8 0x958 0x100
+mask 0x9e0d90 0x4      # frame counter (see 0x78b5fc); volatile
+mask 0x9e0dd0 0x10     # per-player input source 0x9e0dd0 + i*4 (FUN_00438fd0); differs rec/play, constant in battle (#11: also the tag partner)
+range 0x9e2ed0 0xf8 0x20   # 0x9e2ed8, 0x9e2ee0, 0x9e2ee8; replay settings block 0x9e2ef0 (200 bytes)
+mask 0x9e2ed8 0x4      # intro fade progress, advanced by wall-clock 16 ms steps (FUN_00437250 via QPC)
+mask 0x9e2fb8 0x2      # POLY_GT4 count (render); differs in pp
+range 0x9e3540 0x20
+
+# --- Battle globals I: round index 0xa47354, frame-skip accumulator 0xa4733c (float),
+# 0xa47340, pause-menu state 0xa47358, 0xa47394/0xa47398. dyn; =.
+range 0xa46600 0x120
+range 0xa47130 0x260 0x20
+range 0xa47390 0x20     # [pp] 0xa47394 (FUN_00445560 fade counter), 0xa47398 (+1 per frame in FUN_004456a0): count frames, so the playback-only KO-sequence frames leave them different for the rest of the match
+range 0xa473b0 0x90 0x20
+mask 0xa47178 0x2      # seed drawn with rand() in menus; differs in pp
+mask 0xa471f0 0x68     # dword table 0xa471e8[2..27]; differs rec/play (constant in battle)
+mask 0xa472f0 0x10     # 4 dwords; differ in pp (timing)
+mask 0xa47330 0x4      # heap pointer (malloc of a 0x12c000 buffer); differs between runs (#11)
+mask 0xa47338 0x4      # render scratch float (alpha * 1/255); differs between runs (#11)
+mask 0xa4734c 0x4      # copy of 0x9e2fc0; differs rec/play
+mask 0xa4738c 0x1      # differs rec/play
+
+# --- Battle globals J: 0xa4a500.. (intro skip-fade counter 0xa4a514, 0xa4a510, 0xa4a528).
+range 0xa4a500 0x10     # [pp] 0xa4a500 flag, 0xa4a508, 0xa4a50c (round-end condition, see the FUN_00454400 caller): differ for the rest of the match after a recording skipped a KO sequence
+range 0xa4a510 0x60 0x10
+
+# --- Sound requests: 0xa4cab0.., per-sound flags 0xa4cd00+id (FUN_004540d0 plays and clears
+# them each frame), table 0xa4cd64 (cleared each frame). Derived from gameplay; dyn; =.
+# Stops before 0xa4d660 (loader-thread handshake, FUN_00453f20/0x453e60, timing-dependent).
+range 0xa4cab0 0xbb0

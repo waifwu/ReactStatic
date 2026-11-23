@@ -1,0 +1,16 @@
+# replay #5 (slot VS04): recording (53-bit) vs playback at FPU 24-bit, P1/P2 with the ID masks
+state = pieces 0x7bfeec, 0x7c28ac; A frames 1981..6514 (4534 rows)
+matched frame for frame: 1177 of 4534 (25.96 %) in 3 segment(s)
+  A frames 1981..2739 (759) = B frames 1783..2541 (offset 198)
+  A frames 3993..4032 (40) = B frames 3892..3931 (offset 101)
+  A frames 4033..4410 (378) = B frames 3928..4305 (offset 105)
+unmatched A frames: 3357 in 2 run(s): 2740..3992, 4411..6514
+
+# recording vs playback A (53-bit), for reference
+state = pieces 0x7bfeec, 0x7c28ac; A frames 1981..6514 (4534 rows)
+matched frame for frame: 4533 of 4534 (99.98 %) in 4 segment(s)
+  A frames 1981..2024 (44) = B frames 1730..1773 (offset 251)
+  A frames 2025..3991 (1967) = B frames 1776..3742 (offset 249)
+  A frames 3993..4036 (44) = B frames 3841..3884 (offset 152)
+  A frames 4037..6514 (2478) = B frames 3886..6363 (offset 151)
+unmatched A frames: 1 in 1 run(s): 3992..3992

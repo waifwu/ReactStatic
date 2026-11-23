@@ -1,0 +1,13 @@
+# replay #2 (slot VS01): recording hashed raw (no ID masks) and started through the old menu bug (plan: the stage-select presses landed on the confirm screen).
+# recording vs playback A, P1+P2 (raw):
+state = pieces 0x7bfeec, 0x7c28ac; A frames 2093..7475 (5383 rows)
+matched frame for frame: 0 of 5383 (0.00 %) in 0 segment(s)
+unmatched A frames: 5383 in 1 run(s): 2093..7475
+
+# playback A vs playback B (P1+P2 raw):
+state = pieces 0x7bfeec, 0x7c28ac; A frames 1491..8760 (7270 rows)
+matched frame for frame: 7269 of 7270 (99.99 %) in 3 segment(s)
+  A frames 1491..1638 (148) = B frames 1491..1638 (offset 0)
+  A frames 1640..1652 (13) = B frames 1640..1652 (offset 0)
+  A frames 1653..8760 (7108) = B frames 1651..8758 (offset 2)
+unmatched A frames: 1 in 1 run(s): 1639..1639

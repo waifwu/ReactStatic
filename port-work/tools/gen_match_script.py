@@ -1,4 +1,4 @@
-"""Generate a probe input script for a recorded VS COM match.
+"""Generate a probe input script for a recorded VS COM or VS HUMAN match.
 
 title -> VS Mode -> VS COM (recording is on in VS HUMAN/COM) -> Arcueid vs the CPU's pick
 on Church -> P1 plays a fixed pseudo-random pattern (seeded) for --battle-frames frames,
@@ -6,24 +6,59 @@ then stops so the CPU finishes the match. With --save it waits for the win scree
 (main-loop scene byte 0x7cae0c == 5, FUN_00413610), then selects SAVE REPLAY and the
 first slot, with screenshots after each step.
 
+Options added for the Phase 0 oracle replays (see port-work/README.md):
+  --mode human        VS HUMAN instead of VS COM: P2 is scripted too (keys T/G/F/H move,
+                      Z X C V buttons; Z confirms in menus)
+  --second-moves      cursor moves before the second pick (the CPU's character in VS COM,
+                      made with P1's keys; P2's own pick in VS HUMAN, made with P2's keys),
+                      e.g. RIGHT,RIGHT,DOWN (direction names; mapped to P2 keys in human mode)
+  --rounds PLAN       per-round input plan, e.g. p1,p2,both: round r waits for the round
+                      index byte 0xa47354 to equal r, then plays seeded random inputs for the
+                      named side(s) for up to --round-frames frames; a guard on the same
+                      byte cuts the inputs off as soon as the round ends. Without --rounds,
+                      P1 (and P2 with --p2-active) play for --battle-frames as before.
+
 Post-match menu (verified): RETURN CHARACTER SELECT / ONCE AGAIN / SAVE REPLAY. It times
-out back to character select after a while (seen within ~8,500 frames), which is why
-the save is triggered by the scene change rather than a fixed frame.
+out back to character select ~1,800 frames after it appears (replay #6 lost its save that
+way), which is why the save is triggered by the scene change and the battle timeline is
+guarded by the scene byte.
 """
 import argparse
 import random
 
 
+def frame_list(text):
+    """'0,1,44-47,500-4500/500' -> sorted battle frames."""
+    frames = set()
+    for part in text.split(","):
+        step = 1
+        if "/" in part:
+            part, st = part.split("/")
+            step = int(st)
+        if "-" in part:
+            lo, hi = part.split("-")
+            frames.update(range(int(lo), int(hi) + 1, step))
+        elif part:
+            frames.add(int(part))
+    return sorted(frames)
+
+
 def dump_schedule(a):
-    """(battle frame, step) pairs for the memory dumps: frames 0, 1, 120, plus every
-    --dump-every frames up to --dump-until."""
-    if not a.battle_dumpmem:
-        return []
-    addr, length = a.battle_dumpmem.split(":")
-    frames = {0, 1, 120}
-    if a.dump_every:
-        frames.update(range(0, a.dump_until + 1, a.dump_every))
-    return [(f, "dumpmem %s %s" % (addr, length)) for f in sorted(frames)]
+    """(battle frame, step) pairs for the memory dumps: --battle-dumpmem at frames 0, 1,
+    120, plus every --dump-every frames up to --dump-until; and each --dump
+    ADDR:LEN@FRAMES (FRAMES as in frame_list)."""
+    out = []
+    if a.battle_dumpmem:
+        addr, length = a.battle_dumpmem.split(":")
+        frames = {0, 1, 120}
+        if a.dump_every:
+            frames.update(range(0, a.dump_until + 1, a.dump_every))
+        out += [(f, "dumpmem %s %s" % (addr, length)) for f in sorted(frames)]
+    for spec in a.dump or []:
+        rng, frames = spec.split("@")
+        addr, length = rng.split(":")
+        out += [(f, "dumpmem %s %s" % (addr, length)) for f in frame_list(frames)]
+    return sorted(out)
 
 
 def timeline(events):
@@ -33,6 +68,34 @@ def timeline(events):
         out.append("+%d %s" % (at - prev, body))
         prev = at
     return out
+
+
+ROUND_INDEX = 0xa47354   # byte: 0 in round 1, 1 in round 2, ... (FUN_0044e8xx, FUN_00454400 arg)
+KEYS = {
+    "p1": {"moves": [("RIGHT", 20), ("LEFT", 12), ("DOWN", 10), ("UP", 6)],
+           "buttons": ["N", "M", "COMMA", "PERIOD"]},
+    # P2 starts on the right, so its long walk goes left (toward P1), mirroring P1's table
+    "p2": {"moves": [("F", 20), ("H", 12), ("G", 10), ("T", 6)],
+           "buttons": ["Z", "X", "C", "V"]},
+}
+P2_DIR = {"UP": "T", "DOWN": "G", "LEFT": "F", "RIGHT": "H"}
+
+
+def random_inputs(rng, side, start, length):
+    """Seeded pseudo-random presses for one side from frame `start` for `length` frames
+    (same distribution as the original P1 generator)."""
+    events, t, at = [], 0, start
+    k = KEYS[side]
+    while t < length:
+        step = rng.randint(8, 24)
+        at += step
+        if rng.random() < 0.45:
+            key, hold = rng.choice(k["moves"])
+            events.append((at, 2, "press %s %d" % (key, hold)))
+        else:
+            events.append((at, 2, "press %s %d" % (rng.choice(k["buttons"]), rng.randint(2, 5))))
+        t += step
+    return events
 
 
 def write_playback(a, dump_lines):
@@ -52,13 +115,17 @@ def write_playback(a, dump_lines):
     ]
     lines += ["+20 press DOWN 4         # next replay"] * a.slot
     lines += [
-        "+20 press N 4           # play",
+        "+15 dump                # cursor on the chosen replay",
+        "+5 press N 4            # play",
         "+0 waitfor 0x7cae0c 1 3000   # battle scene starts",
     ]
-    events = [(t, 0, body) for t, body in dump_lines]
-    last = max((t for t, _ in dump_lines), default=0)
-    events.append((max(last + 60, a.playback_frames), 1, "exit"))
-    lines += timeline(events)
+    # Dumps (if any) run under a guard on the battle scene; the run then ends 60 frames
+    # after the battle scene ends (or after --playback-frames if it never does).
+    if dump_lines:
+        lines.append("+0 guard 0x7cae0c 1          # skip remaining dumps when the battle ends")
+        lines += timeline([(t, 0, body) for t, body in dump_lines])
+    lines += ["+0 waitfor 0x7cae0c !1 %d   # replay over: scene leaves battle" % a.playback_frames,
+              "+60 exit"]
     with open(a.emit_playback, "w") as f:
         f.write("\n".join(lines) + "\n")
     print("wrote", a.emit_playback)
@@ -66,20 +133,36 @@ def write_playback(a, dump_lines):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("out")
+    ap.add_argument("out", help="recording script to write ('-' = none, e.g. with --emit-playback only)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--battle-frames", type=int, default=9000)
     ap.add_argument("--save", action="store_true", help="save the replay to the first slot after the match")
     ap.add_argument("--exit-after-save", type=int, default=600)
     ap.add_argument("--p1-right", type=int, default=0, help="move the P1 cursor right N times before picking")
+    ap.add_argument("--p1-moves", default="", help="P1 cursor moves before picking, e.g. DOWN,RIGHT (after --p1-right)")
+    ap.add_argument("--mode", choices=["com", "human"], default="com")
+    ap.add_argument("--second-moves", default="", help="cursor moves before the second pick, e.g. RIGHT,DOWN")
+    ap.add_argument("--p2-active", action="store_true", help="human mode without --rounds: P2 plays too")
+    ap.add_argument("--rounds", default="", help="per-round plan, e.g. p1,p2,both (see module doc)")
+    ap.add_argument("--stop-at-ko", action="store_true",
+                    help="with --rounds: release all keys when a KO starts (no KO-sequence skip)")
+    ap.add_argument("--round-frames", type=int, default=5400, help="max input frames per round with --rounds")
+    ap.add_argument("--menu-dump-gap", type=int, default=40, help=argparse.SUPPRESS)
     ap.add_argument("--stage-ups", type=int, default=1, help="UP presses on stage select (1 = Church)")
     ap.add_argument("--slot", type=int, default=0, help="save slot: DOWN presses in SELECT SAVE SLOT (0 = VS00)")
     ap.add_argument("--battle-dumpmem", default="", help="ADDR:LEN to dump at battle frames 0, 1 and 120 (scene 1)")
     ap.add_argument("--dump-every", type=int, default=0, help="also dump every N battle frames ...")
     ap.add_argument("--dump-until", type=int, default=0, help="... up to this battle frame")
+    ap.add_argument("--dump", action="append", metavar="ADDR:LEN@FRAMES",
+                    help="dump ADDR:LEN at these battle frames, e.g. 0x476000:0x5e841c@0,1,500-4500/500 "
+                         "(repeatable; used by the recording and by --emit-playback)")
     ap.add_argument("--emit-playback", default="", help="also write a playback script for --slot with the same dumps")
-    ap.add_argument("--playback-frames", type=int, default=0, help="keep the playback running this many battle frames")
+    ap.add_argument("--playback-frames", type=int, default=20000, help="end the playback run if the battle lasts longer than this")
     a = ap.parse_args()
+    if a.save and not 0 <= a.slot <= 9:
+        # SELECT SAVE SLOT shows VS00-VS09 on page 1 and DOWN stops at VS09 (it does not turn
+        # the page): replays #11 and #12, meant for VS10/VS11, were saved over VS09.
+        ap.error("--slot must be 0-9 (the save list's first page); archive and remove older slot files instead")
 
     lines = [
         "# Generated by tools/gen_match_script.py: seed %d, P1 active %d frames, save %s."
@@ -88,43 +171,91 @@ def main():
         "+80 press DOWN 4        # Arcade Mode",
         "+20 press DOWN 4        # VS Mode",
         "+40 press N 4           # VS submenu, cursor on VS HUMAN",
-        "+60 press DOWN 4        # VS COM",
-        "+20 press N 4           # character select (recording mode is now on)",
     ]
+    if a.mode == "com":
+        lines += ["+60 press DOWN 4        # VS COM",
+                  "+20 press N 4           # character select (recording mode is now on)"]
+    else:
+        lines += ["+60 press N 4           # VS HUMAN: character select (recording mode is now on)"]
     # Character select needs ~90 frames before it takes input (seen in menu_explore runs).
-    lines += ["+%d press RIGHT 4        # P1 cursor right" % (90 if i == 0 else 30) for i in range(a.p1_right)]
-    lines += [
-        "+%d press N 4           # P1 picks the highlighted character (Arcueid if no moves)" % (40 if a.p1_right else 90),
-        "+60 press N 4           # P1 picks the CPU character",
-        # One more confirmation before stage select (seen in menu_explore: 5 confirms from
-        # character select to battle). Without it the stage-select presses land on this
-        # screen and the match only starts when a later button press confirms; replays
-        # #1 and #2 started that way, so their stage is not the one the comments name.
-        "+60 press N 4           # confirm before stage select",
-    ]
-    lines += ["+40 press UP 4           # stage select (from Random; 1 = Church)"] * a.stage_ups
-    lines += ["+20 press N 4           # start"]
+    p1_moves = ["RIGHT"] * a.p1_right + [m for m in a.p1_moves.split(",") if m]
+    lines += ["+%d press %s 4        # P1 cursor" % (90 if i == 0 else 30, m) for i, m in enumerate(p1_moves)]
+    a.p1_right = len(p1_moves)  # timing of the pick below depends on whether the cursor moved
+    second = [m for m in a.second_moves.split(",") if m]
+    if a.mode == "com":
+        # Order seen in menu_explore screenshots: P1's character, P1's mode (PC/AC), then
+        # the CPU's character (cursor moved with P1's keys), then stage select. Replays #1
+        # and #2 missed the third confirmation, so their stage is not the one named.
+        lines += [
+            "+%d press N 4           # P1 picks the highlighted character (Arcueid if no moves)" % (40 if a.p1_right else 90),
+            "+60 press N 4           # P1 confirms its mode",
+        ]
+        lines += ["+%d press %s 4        # CPU cursor" % (60 if i == 0 else 30, m) for i, m in enumerate(second)]
+        lines += ["+%d press N 4           # P1 picks the CPU character" % (40 if second else 60)]
+    else:
+        lines += [
+            "+%d press N 4           # P1 picks the highlighted character (Arcueid if no moves)" % (40 if a.p1_right else 90),
+            "+60 press N 4           # P1 confirms its mode",
+            "+%d dump" % a.menu_dump_gap,
+        ]
+        lines += ["+%d press %s 4        # P2 cursor" % (30, P2_DIR.get(m, m)) for m in second]
+        lines += [
+            "+40 press Z 4           # P2 picks",
+            "+60 press Z 4           # P2 confirms its mode",
+        ]
+    lines += ["+60 dump               # stage select?"]
+    lines += ["+%d press UP 4           # stage select (from Random; 1 = Church)" % (40 if i == 0 else 30) for i in range(a.stage_ups)]
+    lines += ["+30 dump               # chosen stage", "+20 press N 4           # start"]
     # Battle timeline, in frames from the start of the battle scene (or from the start
     # press when no memory dumps are requested). Inputs begin at frame 150 as before.
     dump_lines = dump_schedule(a)
     events = [(t, 0, body) for t, body in dump_lines]
     events.append((150, 1, "dump               # battle intro"))
-    rng = random.Random(a.seed)
-    moves = [("RIGHT", 20), ("LEFT", 12), ("DOWN", 10), ("UP", 6)]
-    buttons = ["N", "M", "COMMA", "PERIOD"]
-    t, at = 0, 150
-    while t < a.battle_frames:
-        step = rng.randint(8, 24)
-        at += step
-        if rng.random() < 0.45:
-            key, hold = rng.choice(moves)
-            events.append((at, 2, "press %s %d" % (key, hold)))
-        else:
-            events.append((at, 2, "press %s %d" % (rng.choice(buttons), rng.randint(2, 5))))
-        t += step
-    if a.battle_dumpmem:
+    t = a.battle_frames
+    if not a.rounds:
+        events += random_inputs(random.Random(a.seed), "p1", 150, a.battle_frames)
+        if a.p2_active:
+            events += random_inputs(random.Random(a.seed * 7919 + 1), "p2", 150, a.battle_frames)
+    if dump_lines or a.rounds:
         lines.append("+0 waitfor 0x7cae0c 1 3000   # battle scene starts")
-    lines += timeline(events)
+    if not a.rounds:
+        # The win screen times out back to character select after ~1,800 frames, so
+        # nothing scheduled after the match may delay the save: a guard on the scene
+        # byte skips the rest of the battle timeline once the battle scene ends.
+        if dump_lines:
+            lines.append("+0 guard 0x7cae0c 1          # skip the rest when the battle ends")
+        lines += timeline(events)
+    else:
+        # Round 1's dumps/screenshot are relative to the battle start; each round block
+        # then waits for its round index and is guarded by it.
+        plan = a.rounds.split(",")
+        for r, who in enumerate(plan):
+            # Times in a round block count from the start of that round's fight (battle
+            # phase byte 0x9e0d94 == 0xff, FUN_0044dc40), so intros of any length are skipped.
+            ev = [(t, 0, body) for t, body in dump_lines] if r == 0 else []
+            ev.append((0, 1, "dump               # round %d fight starts" % (r + 1)))
+            sides = {"p1": ["p1"], "p2": ["p2"], "both": ["p1", "p2"], "none": []}[who]
+            for side in sides:
+                seed = a.seed * 1000 + r * 10 + (1 if side == "p1" else 2)
+                ev += random_inputs(random.Random(seed), side, 10, a.round_frames)
+            if a.stop_at_ko:
+                # 0x699848 is set to 30 when the fight starts and counts down to 0; a KO sets
+                # it to 0x50. A button press while it runs after a KO skips the KO sequence
+                # in the recording only (the round-end handler reads live input), which makes
+                # playback insert frames at the round change.
+                ev.append((40, 0, "guard 0x699848 0       # stop inputs at the KO"))
+            if r < 2:
+                lines.append("+0 waitfor 0xa47354:1 %d 12000   # round %d (%s active)" % (r, r + 1, who))
+                lines.append("+0 waitfor 0x9e0d94 255 3000   # fight starts")
+            else:
+                # The match may already be over (2-0). Then both waits time out and carry on
+                # (700 frames, well inside the win screen's ~1,800), and the scene guard
+                # below skips this round's steps, so the save still happens.
+                lines.append("+0 waitfor 0xa47354:1 %d 400 skip   # round %d (%s active), if there is one" % (r, r + 1, who))
+                lines.append("+0 waitfor 0x9e0d94 255 300 skip   # fight starts")
+            lines.append("+0 guard 0xa47354 %d          # stop this round's inputs when it ends" % r)
+            lines.append("+0 guard 0x7cae0c 1          # ... or when the match ends (scene leaves battle)")
+            lines += timeline(ev)
     if a.save:
         lines += [
             "# --- save the replay once the win screen (scene 5) appears ---",
@@ -144,11 +275,12 @@ def main():
             "+60 dump",
             "+%d exit" % a.exit_after_save,
         ]
-    with open(a.out, "w") as f:
-        f.write("\n".join(lines) + "\n")
+    if a.out != "-":
+        with open(a.out, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        print("wrote", a.out, len(lines), "lines; P1 inputs end about", 2120 + 150 + t, "frames in")
     if a.emit_playback:
         write_playback(a, dump_lines)
-    print("wrote", a.out, len(lines), "lines; P1 inputs end about", 2120 + 150 + t, "frames in")
 
 
 if __name__ == "__main__":

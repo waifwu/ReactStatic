@@ -1,0 +1,9 @@
+# replay #1 (slot VS00): the recording was not hashed (recording/frames.log has no hash columns), so no recording-vs-playback check is possible.
+# playback A vs playback B, P1-P4 slot hashes (raw, IDs included; both are playbacks):
+state = pieces 0x7bfeec, 0x7c28ac; A frames 1491..8740 (7250 rows)
+matched frame for frame: 7239 of 7250 (99.85 %) in 4 segment(s)
+  A frames 1491..1618 (128) = B frames 1491..1618 (offset 0)
+  A frames 1630..5171 (3542) = B frames 1665..5206 (offset -35)
+  A frames 5172..8716 (3545) = B frames 5196..8740 (offset -24)
+  A frames 8717..8740 (24) = B frames 8717..8740 (offset 0)
+unmatched A frames: 11 in 1 run(s): 1619..1629

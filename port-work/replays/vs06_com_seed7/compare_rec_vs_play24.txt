@@ -1,0 +1,11 @@
+# recording (FPU 53-bit) vs playback (FPU 24-bit). Recorded with state set v1 (44 pieces).
+# Left out: 7 v1 pieces that need v2's [pp] split or masks found later: 0x789cf0 and 0x9e04e8 (frame counters
+# 0x78b5fc/0x9e0d90 inside), 0x9da368/0x9dbbc8 (history, [pp]), 0x883738, 0x9e2ed0, 0xa47130, 0xa4a500 (see PROGRESS-oracle.md).
+state = pieces 0x487714, 0x697df0, 0x7be6a0, 0x7bfee8, 0x7c28a8, 0x7c5268, 0x7c7c28, 0x7ca5e8, 0x7cae18, 0x7dd568, 0x7efcb8, 0x802408, 0x814b58, 0x8272a8, 0x8399f8, 0x84c148, 0x85e898, 0x870fe8, 0x94e9c0, 0x957018, 0x962b98, 0x96e718, 0x97a298, 0x985e18, 0x991998, 0x99d518, 0x9a9098, 0x9b4c18, 0x9c0798, 0x9cc318, 0x9da340, 0x9dd428, 0x9dec88, 0x9e3540, 0xa46600, 0xa4cab0; A frames 2179..8269 (6091 rows)
+matched frame for frame: 306 of 6091 (5.02 %) in 1 segment(s)
+  A frames 2180..2486 (307) = B frames 1791..2097 (offset 389)
+unmatched A frames: 5785 in 3 run(s): 2179..2179, 2390..2390, 2487..8269
+
+# all 44 v1 pieces:
+matched frame for frame: 0 of 6091 (0.00 %) in 0 segment(s)
+unmatched A frames: 6091 in 1 run(s): 2179..8269
