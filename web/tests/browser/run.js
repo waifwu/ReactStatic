@@ -6,7 +6,7 @@
 // import under "mbr" is never touched.
 
 import { entryKey, fmtBytes } from '../../lib/manifest.js';
-import { planImport, startImport, startDeepVerify, quickVerify, clearData, removeExtras, storageInfo } from '../../lib/import-client.js';
+import { planImport, startImport, startDeepVerify, quickVerify, clearData, removeExtras, storageInfo, candidatesFromDirectoryHandle } from '../../lib/import-client.js';
 import { getRoot, getDir, writeWholeFile } from '../../lib/opfs.js';
 import { mountGameFs } from '../../lib/vfs.js';
 import { readZip } from '../../lib/zip.js';
@@ -216,6 +216,41 @@ async function main() {
     eq(table, 16, 'rows rendered');
     const msg = win.document.getElementById('message').textContent;
     assert(/All files are imported/.test(msg), `message: ${msg}`);
+    frame.remove();
+  });
+
+  await t('import from directory handles (the showDirectoryPicker path)', async () => {
+    // A real FileSystemDirectoryHandle: the synthetic set written into OPFS in
+    // the layout extract.sh produces (react/, mb/, plus unrelated files).
+    const srcName = newRoot('src');
+    const src = await getRoot(srcName);
+    for (const f of set.files) {
+      const sub = await getDir(src, [f.dir === 'ReACT' ? 'react' : 'mb', ...(f.name === 'MBOP.mpg' ? ['movie'] : [])], { create: true });
+      await writeWholeFile(sub, f.name.toUpperCase() === 'MBR.EXE' ? 'MBR.EXE' : f.name, f.bytes);
+    }
+    await writeWholeFile(await getDir(src, ['react'], { create: true }), 'Readme.txt', new Uint8Array(10));
+    await getDir(src, ['react', 'replay'], { create: true });
+    // library path
+    const cands = await candidatesFromDirectoryHandle(src);
+    eq(cands.length, 17, 'candidates found recursively');
+    const root = newRoot('fromhandle');
+    const { plan, files } = await importAll(root, M, cands);
+    eq([plan.copy.length, plan.ignored], [16, 1], 'plan');
+    for (const e of M) eq(files[entryKey(e)].status, 'ok', entryKey(e));
+    // page path: the hook takes the directory handle itself
+    const root2 = newRoot('pagehandle');
+    const frame = document.createElement('iframe');
+    frame.src = new URL('../../index.html', location.href).href;
+    document.body.append(frame);
+    await new Promise((r) => frame.addEventListener('load', r, { once: true }));
+    const win = frame.contentWindow;
+    for (let i = 0; i < 200 && win.document.documentElement.dataset.ready !== '1'; i++) await new Promise((r) => setTimeout(r, 50));
+    await win.mbImport.configure({ manifest: M, root: root2 });
+    await win.mbImport.addCandidates([await getDir(src, ['react']), await getDir(src, ['mb'])]);
+    eq(win.mbImport.plan.copy.length, 16, 'page plan from handles');
+    const res = await win.mbImport.runImport();
+    assert(!res.error, `page import error ${res.error && res.error.message}`);
+    for (const e of M) eq(win.mbImport.rows[entryKey(e)].status, 'ok', `page row ${entryKey(e)}`);
     frame.remove();
   });
 

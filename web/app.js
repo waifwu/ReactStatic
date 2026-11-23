@@ -2,7 +2,7 @@
 //
 // Test hook: window.mbImport exposes the same functions the buttons use, so
 // browser tests can import File objects without a native folder picker:
-//   await mbImport.addCandidates(files)   // File[] (or {name,size,path,ref}[])
+//   await mbImport.addCandidates(items)   // File[], file or directory handles, or {name,size,path,ref}[]
 //   await mbImport.runImport()            // resolves with the worker result
 //   await mbImport.refresh()              // re-check storage, returns quickVerify()
 // Options (manifest, OPFS root) can be overridden before use with
@@ -133,7 +133,17 @@ async function refreshStorage() {
 // ------------------------------------------------------------ picking
 
 async function addCandidates(list) {
-  const norm = Array.from(list, (x) => (x instanceof File ? { name: x.name, size: x.size, path: x.webkitRelativePath || x.name, ref: x } : x));
+  // Accepts File objects, FileSystemFileHandle / FileSystemDirectoryHandle
+  // (what showDirectoryPicker and getAsFileSystemHandle return), or ready
+  // { name, size, path, ref } candidates. Duck-typed so objects from another
+  // frame (tests) work too.
+  const norm = [];
+  for (const x of Array.from(list)) {
+    if (x && x.kind === 'directory') norm.push(...(await candidatesFromDirectoryHandle(x)));
+    else if (x && x.kind === 'file' && typeof x.getFile === 'function') norm.push({ name: x.name, size: (await x.getFile()).size, path: x.name, ref: x });
+    else if (x && typeof x.slice === 'function' && typeof x.size === 'number' && 'name' in x) norm.push({ name: x.name, size: x.size, path: x.webkitRelativePath || x.name, ref: x });
+    else norm.push(x);
+  }
   const seen = new Set(candidates.map((c) => c.path + '\0' + c.size));
   for (const c of norm) if (!seen.has(c.path + '\0' + c.size)) candidates.push(c);
   return refresh();

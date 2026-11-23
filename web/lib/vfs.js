@@ -87,7 +87,8 @@ export class GameFs {
     this.game = new Map(); // folded key -> { id, key, name, size, file?, ah? }
     this.gameDirs = new Map(); // folded dir key -> Map(foldedName -> { name, isDir })
     this.user = new Map(); // folded key -> node { name, isDir, data, length, mtime }
-    this.dirty = new Set(); // folded keys to write
+    this.dirty = new Map(); // folded key -> change number; written behind by flush()
+    this._changeSeq = 0;
     this.deleted = new Map(); // folded key -> original-case path parts, to remove from OPFS
     this.fds = new Map();
     this.nextFd = 3;
@@ -543,12 +544,20 @@ export class GameFs {
 
   // ------------------------------------------------------------ persistence
 
-  _markDirty(key) { this.dirty.add(key); this._scheduleFlush(); }
+  _markDirty(key) { this.dirty.set(key, ++this._changeSeq); this._scheduleFlush(); }
 
-  _scheduleFlush() {
+  _scheduleFlush(delay = this.autoFlushMs) {
     if (this.autoFlushMs === null || this.closed || this._flushTimer) return;
     if (this.dirty.size === 0 && this.deleted.size === 0) return;
-    this._flushTimer = setTimeout(() => { this._flushTimer = null; this.flush().catch((e) => this.info.warnings.push(`flush failed: ${e.message}`)); }, this.autoFlushMs);
+    this._flushTimer = setTimeout(() => {
+      this._flushTimer = null;
+      this.flush().catch((e) => {
+        // Keep the last few errors for the host, and retry later (a lock held
+        // by another tab or a full disk may clear).
+        this.info.warnings = [...this.info.warnings.slice(-9), `flush failed: ${e.name}: ${e.message}`];
+        this._scheduleFlush(Math.max(2000, this.autoFlushMs * 8));
+      });
+    }, delay);
   }
 
   /**
@@ -557,33 +566,34 @@ export class GameFs {
    * Worker) must call this themselves at yield points (frame boundaries).
    */
   flush() {
-    this._flushChain = this._flushChain.then(() => this._flushNow());
-    return this._flushChain;
+    // A failed flush rejects its own promise but must not poison later ones,
+    // and every change it did not write stays pending for the next call.
+    const run = this._flushChain.catch(() => {}).then(() => this._flushNow());
+    this._flushChain = run.catch(() => {});
+    return run;
   }
 
   async _flushNow() {
     if (this.dirty.size === 0 && this.deleted.size === 0) return;
     const userRoot = await getDir(this.root, [USER_DIR], { create: true });
-    const deleted = [...this.deleted.values()];
-    this.deleted.clear();
-    for (const parts of deleted) {
+    // Each change is cleared only after it reached OPFS, and only if it was
+    // not changed again meanwhile (the user area stays writable during awaits).
+    for (const [key, parts] of [...this.deleted]) {
       const dir = await getDir(userRoot, parts.slice(0, -1));
       if (dir) await removeIfExists(dir, parts[parts.length - 1], { recursive: true });
+      if (this.deleted.get(key) === parts) this.deleted.delete(key);
     }
-    const keys = [...this.dirty].sort((a, b) => a.split('/').length - b.split('/').length);
-    this.dirty.clear();
-    for (const key of keys) {
+    const pending = [...this.dirty].sort((a, b) => a[0].split('/').length - b[0].split('/').length);
+    for (const [key, seq] of pending) {
       const node = this.user.get(key);
-      if (!node) continue;
+      if (!node) { if (this.dirty.get(key) === seq) this.dirty.delete(key); continue; }
       const parts = this._userParts(key, node.name);
-      if (node.isDir) { await getDir(userRoot, parts, { create: true }); continue; }
-      const dir = await getDir(userRoot, parts.slice(0, -1), { create: true });
-      try {
-        this.info.userWriteMethod = await writeWholeFile(dir, node.name, node.data.subarray(0, node.length));
-      } catch (e) {
-        this.dirty.add(key); // retry next time
-        throw e;
+      if (node.isDir) await getDir(userRoot, parts, { create: true });
+      else {
+        const dir = await getDir(userRoot, parts.slice(0, -1), { create: true });
+        this.info.userWriteMethod = await writeWholeFile(dir, node.name, node.data.slice(0, node.length));
       }
+      if (this.dirty.get(key) === seq) this.dirty.delete(key);
     }
   }
 
@@ -637,14 +647,21 @@ export class GameFs {
     return done;
   }
 
-  /** Flush and release the sync access handles. */
+  /**
+   * Flush and release the sync access handles. The handles are released even
+   * when the flush fails; the flush error is then rethrown (the unwritten
+   * changes are lost with this object, so callers should report it).
+   */
   async unmount() {
     if (this._flushTimer) { clearTimeout(this._flushTimer); this._flushTimer = null; }
-    await this.flush();
-    this.closed = true;
-    for (const g of this.game.values()) if (g.ah) { try { g.ah.close(); } catch {} g.ah = null; }
-    this.fds.clear();
-    if (this.cache) this.cache.clear();
+    try {
+      await this.flush();
+    } finally {
+      this.closed = true;
+      for (const g of this.game.values()) if (g.ah) { try { g.ah.close(); } catch {} g.ah = null; }
+      this.fds.clear();
+      if (this.cache) this.cache.clear();
+    }
   }
 }
 

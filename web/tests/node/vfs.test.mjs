@@ -220,3 +220,62 @@ test('randomized reads match the source in both modes (small blocks, full cache)
     await fs.unmount();
   }
 });
+
+test('a failed flush loses nothing and later flushes still work', async () => {
+  const { root, set } = await makeRoot();
+  const fs = await mountGameFs({ rootHandle: root, manifest: set.manifest, autoFlushMs: null });
+  fs.writeFile('cfg.cfg', new Uint8Array([1]));
+  await fs.flush();
+  // lock user/ReACT/cfg.cfg exclusively, as another tab or worker would
+  const userReact = await (await root.getDirectoryHandle('user')).getDirectoryHandle('ReACT');
+  const lock = await (await userReact.getFileHandle('cfg.cfg')).createSyncAccessHandle();
+  fs.writeFile('cfg.cfg', new Uint8Array([2]));
+  fs.writeFile('app.cfg', new Uint8Array([3]));
+  fs.writeFile('replay\\vs01_0.rpd', new Uint8Array([4]));
+  await assert.rejects(fs.flush(), /locked/);
+  lock.close();
+  fs.writeFile('_ex.cfg', new Uint8Array([5]));
+  await fs.flush(); // must not stay rejected, and must write everything still pending
+  assert.deepEqual(await readFakeFile(root, ['user', 'ReACT', 'cfg.cfg']), new Uint8Array([2]));
+  assert.deepEqual(await readFakeFile(root, ['user', 'ReACT', 'app.cfg']), new Uint8Array([3]));
+  assert.deepEqual(await readFakeFile(root, ['user', 'ReACT', 'replay', 'vs01_0.rpd']), new Uint8Array([4]));
+  assert.deepEqual(await readFakeFile(root, ['user', 'ReACT', '_ex.cfg']), new Uint8Array([5]));
+  // a failed deletion is retried too
+  const lock2 = await (await userReact.getFileHandle('app.cfg')).createSyncAccessHandle();
+  fs.unlink('app.cfg');
+  await assert.rejects(fs.flush());
+  lock2.close();
+  await fs.flush();
+  await assert.rejects(readFakeFile(root, ['user', 'ReACT', 'app.cfg']));
+  await fs.unmount();
+});
+
+test('unmount releases handles even when the final flush fails', async () => {
+  const { root, set } = await makeRoot();
+  const fs = await mountGameFs({ rootHandle: root, mode: 'sync', manifest: set.manifest, autoFlushMs: null });
+  fs.writeFile('cfg.cfg', new Uint8Array([1]));
+  await fs.flush();
+  const userReact = await (await root.getDirectoryHandle('user')).getDirectoryHandle('ReACT');
+  const lock = await (await userReact.getFileHandle('cfg.cfg')).createSyncAccessHandle();
+  fs.writeFile('cfg.cfg', new Uint8Array([2]));
+  await assert.rejects(fs.unmount());
+  lock.close();
+  const again = await mountGameFs({ rootHandle: root, mode: 'sync', manifest: set.manifest, autoFlushMs: null }); // would be EBUSY if handles leaked
+  await again.unmount();
+});
+
+test('a failed automatic flush retries by itself', async () => {
+  const { root, set } = await makeRoot();
+  const fs = await mountGameFs({ rootHandle: root, manifest: set.manifest, autoFlushMs: 5 });
+  fs.writeFile('cfg.cfg', new Uint8Array([1]));
+  await fs.flush();
+  const userReact = await (await root.getDirectoryHandle('user')).getDirectoryHandle('ReACT');
+  const lock = await (await userReact.getFileHandle('cfg.cfg')).createSyncAccessHandle();
+  fs.writeFile('cfg.cfg', new Uint8Array([9]));
+  await new Promise((r) => setTimeout(r, 60));
+  assert.match(fs.info.warnings.join(), /flush failed/);
+  lock.close();
+  await new Promise((r) => setTimeout(r, 2300)); // retry after max(2 s, 8 x autoFlushMs)
+  assert.deepEqual(await readFakeFile(root, ['user', 'ReACT', 'cfg.cfg']), new Uint8Array([9]));
+  await fs.unmount();
+});
