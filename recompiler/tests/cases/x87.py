@@ -565,6 +565,10 @@ def make(rng):
                       n_per_cw=24, cws=game_cws, dev=lambda inp: TRANS, tol=0, observe=[], stores=[(SWO, 'sw')],
                       input_fn=lambda rng, pc, rc: mk_input(rng, pc, rc, a=rng.uniform(-1e3, 1e3),
                                                             b=float(rng.randint(-60, 60)))))
+    # --- f2xm1 keeps full relative accuracy for small |x| (x87 computes 2^x - 1 directly)
+    S.append(x87_snip('f2xm1 relative accuracy', ['fld ' + MA], ['f2xm1'], rng, n_per_cw=48, cws=game_cws,
+                      input_fn=lambda rng, pc, rc: mk_input(rng, pc, rc, a=f2xm1_arg(rng)), dev=lambda inp: TRANS,
+                      tol=1 << 13, observe=[], stores=[(SWO, 'sw')]))
     # --- 24-bit double rounding: operands wider than 24 bits, constructed ties
     def dr_input(rng, pc, rc):
         k = rng.randint(1, 1000)
