@@ -1,0 +1,24 @@
+<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><title>probe</title>
+<script type="module">
+// Does FileSystemWritableFileStream.write(view) honour the view's offset and length?
+const top = await navigator.storage.getDirectory();
+const d = await top.getDirectoryHandle('mbr-probe-writable', { create: true });
+const out = {};
+for (const [label, make] of [
+  ['subarray(0,3) of 4096', () => { const b = new Uint8Array(4096); b.set([1, 2, 3]); return b.subarray(0, 3); }],
+  ['subarray(5,8) of 4096', () => { const b = new Uint8Array(4096); b.set([1, 2, 3], 5); return b.subarray(5, 8); }],
+  ['exact Uint8Array(3)', () => new Uint8Array([1, 2, 3])],
+]) {
+  const h = await d.getFileHandle('f', { create: true });
+  const w = await h.createWritable();
+  await w.write(make());
+  await w.close();
+  const f = await h.getFile();
+  out[label] = { size: f.size, first: Array.from(new Uint8Array(await f.slice(0, 4).arrayBuffer())) };
+}
+await top.removeEntry('mbr-probe-writable', { recursive: true });
+let left = []; for await (const [n] of top.entries()) left.push(n);
+const est = await navigator.storage.estimate();
+await fetch('/__report', { method: 'POST', body: JSON.stringify({ probe: out, opfsTopLevel: left, usage: est.usage, userAgent: navigator.userAgent }) });
+document.title = 'DONE';
+</script>

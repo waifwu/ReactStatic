@@ -30,3 +30,4 @@ __pycache__/
 
 # Probe logs record local folder paths; frames.log, scripts and .rpd files are kept
 probe.log
+!/web/

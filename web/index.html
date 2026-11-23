@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Import game files</title>
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <h1>Import your game files</h1>
+  <p class="lede">This page copies <strong>your own</strong> extracted MELTY BLOOD ReACT files into this browser's private storage
+  (the Origin Private File System) and checks them. Nothing is uploaded: the files stay on this computer.
+  Prepare them first with <a href="tools/extract.sh"><code>tools/extract.sh</code></a> (see the <a href="README.md">README</a>).</p>
+  <p id="unsupported" class="banner error" hidden></p>
+</header>
+
+<main>
+<section aria-labelledby="pick-h">
+  <h2 id="pick-h">1. Pick the folders with your files</h2>
+  <p>Pick the folder that holds both extracted folders, or each of them in turn
+  (the ReACT folder with <code>mbr.exe</code> and the <code>.p</code> archives, and the MELTY BLOOD folder with
+  <code>data00.p</code>&ndash;<code>data03.p</code> and <code>MBOP.mpg</code>). Files are found by name in any subfolder.</p>
+  <div class="row">
+    <button id="pick-dir" type="button">Choose folder&hellip;</button>
+    <label class="filebtn" id="pick-input-label">Choose folder&hellip;
+      <input id="pick-input" type="file" webkitdirectory multiple>
+    </label>
+    <button id="pick-clear" type="button" class="secondary">Forget picked files</button>
+  </div>
+  <div id="drop" class="drop" tabindex="0">or drop the folders here</div>
+  <p id="pick-summary" class="muted" aria-live="polite">No folders picked yet.</p>
+</section>
+
+<section aria-labelledby="files-h">
+  <h2 id="files-h">2. Files</h2>
+  <table id="files">
+    <thead><tr><th scope="col">File</th><th scope="col">Expected size</th><th scope="col">Status</th><th scope="col">Details</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <div id="extras" hidden>
+    <p class="warn">Files in storage that are not part of the game: <span id="extras-list"></span></p>
+    <button id="extras-remove" type="button" class="secondary">Remove them</button>
+  </div>
+  <ul id="rejected" class="notes"></ul>
+  <div class="row">
+    <button id="import" type="button" disabled>Import</button>
+    <button id="cancel" type="button" class="secondary" disabled>Cancel</button>
+    <button id="verify" type="button" class="secondary">Check again</button>
+    <button id="deep-verify" type="button" class="secondary">Re-hash stored files</button>
+  </div>
+  <div id="progress" hidden>
+    <label>Current file: <span id="p-file"></span>
+      <progress id="p-file-bar" max="1" value="0"></progress></label>
+    <label>Overall: <span id="p-all"></span>
+      <progress id="p-all-bar" max="1" value="0"></progress></label>
+  </div>
+  <p id="message" class="banner" role="status" aria-live="polite" hidden></p>
+</section>
+
+<section aria-labelledby="storage-h">
+  <h2 id="storage-h">3. Storage</h2>
+  <dl class="kv">
+    <dt>Used by this site</dt><dd id="s-usage">&ndash;</dd>
+    <dt>Quota</dt><dd id="s-quota">&ndash;</dd>
+    <dt>Persistent</dt><dd id="s-persist">&ndash;</dd>
+  </dl>
+  <div class="row">
+    <button id="persist" type="button" class="secondary">Keep my data (request persistent storage)</button>
+  </div>
+  <h3>Saves, configs and replays</h3>
+  <p>The game's own files (settings, replays) live apart from the imported files. Back them up or restore them as a zip.</p>
+  <div class="row">
+    <button id="user-export" type="button" class="secondary">Export as zip</button>
+    <label class="filebtn secondary">Import zip&hellip;<input id="user-import" type="file" accept=".zip,application/zip"></label>
+  </div>
+  <h3>Remove data</h3>
+  <div class="row">
+    <button id="clear-game" type="button" class="danger">Clear imported game files&hellip;</button>
+    <button id="clear-all" type="button" class="danger">Clear everything&hellip;</button>
+  </div>
+</section>
+
+<section aria-labelledby="diag-h">
+  <h2 id="diag-h">Diagnostics</h2>
+  <details>
+    <summary>Browser features</summary>
+    <dl id="features" class="kv"></dl>
+  </details>
+  <details>
+    <summary>Archive table lister</summary>
+    <p class="muted">Lists the table of an imported <code>.p</code> archive (plan Appendix B). The list is shown here only.</p>
+    <div class="row"><select id="lister-file"></select><button id="lister-go" type="button" class="secondary">List</button></div>
+    <pre id="lister-out"></pre>
+  </details>
+</section>
+</main>
+
+<dialog id="confirm">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <div class="row end">
+      <button value="cancel" class="secondary" autofocus>Cancel</button>
+      <button value="ok" class="danger" id="confirm-ok">Delete</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
