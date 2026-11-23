@@ -20,7 +20,7 @@
 import { BlockCache, blockSpan, blockBounds, DEFAULT_BLOCK_SIZE, DEFAULT_CACHE_BYTES } from './blockcache.js';
 import { resolveWinPath, matchWildcard, splitPattern, foldCase, DEFAULT_MOUNTS, DEFAULT_CWD } from './paths.js';
 import { GAME_DIR, USER_DIR, entryKey, MANIFEST } from './manifest.js';
-import { DEFAULT_ROOT, getRoot, getDir, readState, listTree, writeWholeFile, removeIfExists } from './opfs.js';
+import { DEFAULT_ROOT, getRoot, getDir, readState, listTree, writeWholeFile, removeIfExists, openSyncRead } from './opfs.js';
 import { writeZip, readZip, ZipError } from './zip.js';
 
 /** Win32 error numbers for each code, for the HLE's SetLastError. */
@@ -141,10 +141,7 @@ export class GameFs {
     // Prefer shared read-only handles so several readers (a second tab, the
     // import page's verify) can coexist; browsers without the `mode` option
     // ignore it and give an exclusive lock.
-    const open = async (h) => {
-      try { return await h.createSyncAccessHandle({ mode: 'read-only' }); }
-      catch (e) { if (e.name === 'TypeError') return h.createSyncAccessHandle(); throw e; }
-    };
+    const open = openSyncRead;
     const opened = [];
     try {
       for (const g of this.game.values()) { g.ah = await open(g.handle); opened.push(g); }

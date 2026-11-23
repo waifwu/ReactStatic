@@ -115,6 +115,17 @@ function helperWrite(handle, bytes) {
   });
 }
 
+/**
+ * Open a synchronous access handle for reading only. Where the browser has
+ * the `mode` option (Chrome 121+) this is a shared lock, so a running game,
+ * the import page's re-hash and a second tab can all read at once; elsewhere
+ * the option is ignored and the handle is exclusive.
+ */
+export async function openSyncRead(fileHandle) {
+  try { return await fileHandle.createSyncAccessHandle({ mode: 'read-only' }); }
+  catch (e) { if (e.name === 'TypeError') return fileHandle.createSyncAccessHandle(); throw e; }
+}
+
 export async function writeState(root, state) {
   return writeWholeFile(root, STATE_FILE, new TextEncoder().encode(JSON.stringify(state, null, 1)));
 }

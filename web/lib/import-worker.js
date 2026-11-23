@@ -18,7 +18,7 @@
 import { Sha256 } from './sha256.js';
 import { checkPArchive } from './pfile.js';
 import { verifyEntry, entryKey, GAME_DIR } from './manifest.js';
-import { getRoot, getDir, readState, writeState, removeIfExists, getFileIfExists, describeStorageError } from './opfs.js';
+import { getRoot, getDir, readState, writeState, removeIfExists, getFileIfExists, describeStorageError, openSyncRead } from './opfs.js';
 
 const DEFAULT_CHUNK = 8 << 20;
 let cancelled = false;
@@ -187,7 +187,7 @@ async function runDeepVerify({ root: rootName, entries, chunkSize = DEFAULT_CHUN
     }
     let ah = null;
     try {
-      ah = await fh.createSyncAccessHandle();
+      ah = await openSyncRead(fh);
       const size = ah.getSize();
       const hash = new Sha256();
       const buf = new Uint8Array(chunkSize);
