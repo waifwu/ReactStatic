@@ -106,6 +106,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     t0 = time.time()
+    args.out = os.path.abspath(args.out)     # Wine runs from the temp directory
     os.makedirs(args.out, exist_ok=True)
     work = os.path.join(args.out, 'work')
     if os.path.isdir(work):

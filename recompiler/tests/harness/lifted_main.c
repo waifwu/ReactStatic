@@ -113,6 +113,7 @@ int main(int argc, char **argv)
             cpu.eflags_hi = 0x200;
             cpu.flags = 0;
             cpu.ret_addr = 0;
+            cpu.fs_base = T_DATA_BASE + 0x8000u;   /* a stand-in TEB inside the data block */
             fpu_init();
             uint32_t status;
             if (!fn) {

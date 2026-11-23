@@ -117,7 +117,7 @@ def main(argv=None):
                     w = None
                     cur = a
                     crossed = False
-                    for _ in range(32):
+                    for _ in range(400):
                         p = prev.get(cur)
                         if p is None:
                             break
@@ -198,6 +198,31 @@ def main(argv=None):
         out.append('%s: %d functions' % (cat, len(fns)))
         for e in sorted(fns):
             out.append('  %#x  %s' % (e, ', '.join(sorted(fns[e]))))
+    out.append('')
+    out.append('== x87 exposure: functions holding values wider than a double, and their callers (3 levels) ==')
+    callers = collections.defaultdict(set)
+    for e in entries:
+        for t in funcs[e].calls | funcs[e].tails:
+            callers[t].add(e)
+    sources = collections.defaultdict(set)
+    for e in x87.get('transcendental', {}):
+        sources[e].add('transcendental')
+    for e in x87.get('constant load', {}):
+        sources[e].add('constant')
+    for e, ms in x87.get('80-bit or int64 memory', {}).items():
+        if any('m80fp' in m for m in ms):
+            sources[e].add('m80')
+    for e in sorted(sources):
+        lvl, seen, chain = {e}, {e}, []
+        for _ in range(3):
+            nxt = set()
+            for f in lvl:
+                nxt |= callers.get(f, set())
+            nxt -= seen
+            seen |= nxt
+            chain.append(' '.join('%x' % c for c in sorted(nxt)) or '-')
+            lvl = nxt
+        out.append('  %#x [%s]  callers: %s' % (e, ','.join(sorted(sources[e])), ' | '.join(chain)))
     out.append('')
     out.append('x87-using functions: ' + ' '.join('%x' % e for e in sorted(x87_fns)))
     open(os.path.join(args.out, 'inventory.txt'), 'w').write('\n'.join(out) + '\n')

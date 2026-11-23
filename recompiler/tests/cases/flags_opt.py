@@ -183,6 +183,18 @@ def make(rng):
             tail='{L}g:\ntest eax, ebx\nret 4\n.balign 16, 0xcc\n{L}f:\ncmp eax, 3\nje {L}g\nmov esi, eax\ncmp eax, ebx\nret 4'))
         S.append(Snippet('flags/call f -> set%s live (f: dec; ret)' % cc, 'flags',
                          ['call {L}f', 'set%s al' % cc], inputs(rng, 24), tail='{L}f:\nsub eax, ebx\nret'))
+    # a loop counter set long before its branch, with x87 code in between (the shape of the
+    # game's vertex loops: dec/cmp, then dozens of fld/fadd/fstp, then jne/jg)
+    x87blk = ['fld dword ptr ds:[%#x]' % OPS, 'fld st(0)', 'fadd st, st(1)', 'fstp dword ptr ds:[%#x]' % (OPS + 4),
+              'fld dword ptr ds:[%#x]' % (OPS + 8), 'fxch', 'fsub st, st(1)', 'fmul dword ptr ds:[%#x]' % (OPS + 12),
+              'fstp dword ptr ds:[%#x]' % (OPS + 16), 'fstp st(0)'] * 5
+    for setter, cc in (('dec ecx', 'ne'), ('cmp ecx, 3', 'g'), ('sub ecx, 1', 'ne'), ('cmp ecx, 2', 'ge')):
+        body = ['and ecx, 7', 'add ecx, 2', 'fninit', '{L}l:', setter if setter.startswith('dec') or setter.startswith('sub')
+                else 'dec ecx', setter if setter.startswith('cmp') else 'nop'] + x87blk + ['j%s {L}l' % cc, 'fninit']
+        ins = inputs(rng, 24)
+        for inp in ins:
+            inp.mem[0x10:0x20] = struct.pack('<4f', 1.5, -2.25, 0.5, 3.0)
+        S.append(Snippet('flags/%s; 50 x87 instructions; j%s (loop)' % (setter, cc), 'flags', body, ins))
     # multi-word idioms
     idioms = [
         ('add/adc 64', 'add eax, ecx\nadc edx, ebx'), ('sub/sbb 64', 'sub eax, ecx\nsbb edx, ebx'),

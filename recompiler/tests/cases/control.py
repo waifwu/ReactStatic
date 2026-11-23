@@ -75,4 +75,9 @@ def make(rng):
     S.append(Snippet('ctl/loop with call', 'ctl', ['and ecx, 7', 'inc ecx', 'xor esi, esi', '{L}l:', 'push ecx',
                                                   'call {L}f', 'pop ecx', 'add esi, eax', 'dec ecx', 'jnz {L}l'],
                      inputs(rng, 20), tail='{L}f:\nlea eax, [ecx*2+1]\nret'))
+    # fs-relative forms on the TEB's application-owned slot (fs:[0x14], ArbitraryUserPointer):
+    # save, write, read back, restore. Exercises the lifter's fs addressing on both sides.
+    S.append(Snippet('ctl/fs:[0x14] save write read restore', 'ctl', [
+        'push dword ptr fs:[0x14]', 'mov dword ptr fs:[0x14], ebx', 'mov eax, dword ptr fs:[0x14]',
+        'pop dword ptr fs:[0x14]'], inputs(rng, 20)))
     return S
