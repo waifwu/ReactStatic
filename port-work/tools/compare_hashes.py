@@ -14,6 +14,7 @@ pointers) to exclude; pieces that match and then start differing mark a real div
 Usage: python3 compare_hashes.py run_a/frames.log run_b/frames.log
        python3 compare_hashes.py --states 0,1 [--scenes 1] run_a/frames.log run_b/frames.log
 """
+import gzip
 import sys
 
 DATA_START = 0x476000
@@ -31,7 +32,7 @@ def load(path):
     rows = []
     pieces = None
     lead, scene_col = 5, None
-    with open(path) as f:
+    with (gzip.open(path, "rt") if path.endswith(".gz") else open(path)) as f:
         for line in f:
             if line.startswith("# pieces:"):
                 pieces = [int(x, 16) for x in line.split()[2:]] or None
@@ -109,6 +110,20 @@ def main(pa, pb):
     return 0 if identical == len(pairs) else 1
 
 
+def pp_only_ranges(path):
+    """Ranges tagged [pp] in a state-set file (comment on the range line): state that is
+    deterministic between two playbacks but legitimately differs between a recording and
+    its playback (e.g. counters that also run during the frames playback inserts)."""
+    out = []
+    with open(path) as f:
+        for line in f:
+            body, _, comment = line.partition("#")
+            tok = body.split()
+            if len(tok) >= 3 and tok[0] == "range" and "[pp]" in comment:
+                out.append((int(tok[1], 0), int(tok[2], 0)))
+    return out
+
+
 def collapse(rows, cols):
     """Sequence of distinct states (selected hash columns), with consecutive repeats
     removed, and the frame where each state first appears."""
@@ -121,7 +136,7 @@ def collapse(rows, cols):
     return seq, frames
 
 
-def compare_segments(pa, pb, cols, confirm=30):
+def compare_segments(pa, pb, cols, confirm=30, map_frames=None):
     """Frame-for-frame comparison that tolerates inserted or dropped frames.
 
     Walks A's frames keeping the current offset (A frame - B frame). While A[f] equals
@@ -137,7 +152,9 @@ def compare_segments(pa, pb, cols, confirm=30):
     if not fa or not rb:
         print("no hashed rows")
         return 2
-    lo_off, hi_off = fa[0] - max(rb), fa[-1] - min(rb)
+    bykey = {}
+    for g, key in rb.items():
+        bykey.setdefault(key, []).append(g)
 
     def matches(i, off, n):
         return all(fa[k] - off in rb and ra[fa[k]] == rb[fa[k] - off] for k in range(i, min(i + n, len(fa))))
@@ -151,7 +168,9 @@ def compare_segments(pa, pb, cols, confirm=30):
             i += 1
             continue
         found = None
-        for cand in sorted(range(lo_off, hi_off + 1), key=lambda o: abs(o - (off if off is not None else 0))):
+        # candidate offsets: only those where B has a row equal to A's row f
+        cands = sorted({f - g for g in bykey.get(ra[f], ())}, key=lambda o: abs(o - (off if off is not None else 0)))
+        for cand in cands:
             if matches(i, cand, confirm):
                 found = cand
                 break
@@ -162,6 +181,16 @@ def compare_segments(pa, pb, cols, confirm=30):
         off = found
         segments.append([f, f, off])
         i += 1
+    if map_frames is not None:
+        # A battle-relative frames (from A's first row) -> B battle-relative frames, using
+        # the offset of the segment that contains them.
+        b0 = min(rb)
+        out = []
+        for rel in map_frames:
+            f = fa[0] + rel
+            seg = next((sg for sg in segments if sg[0] <= f <= sg[1]), None)
+            out.append(f"{rel}:{f - seg[2] - b0}" if seg else f"{rel}:-")
+        print("map (A rel:B rel): " + ",".join(out))
     names = ", ".join(f"0x{pieces[c]:06x}" for c in cols)
     matched = len(fa) - len(unmatched)
     print(f"state = pieces {names}; A frames {fa[0]}..{fa[-1]} ({len(fa)} rows)")
@@ -211,13 +240,33 @@ if __name__ == "__main__":
     ap.add_argument("--scenes", help="only use frames whose scene byte (0x7cae0c) is in this list, e.g. 1")
     ap.add_argument("--per-piece", action="store_true",
                     help="run the distinct-state comparison on every piece separately (one line each)")
-    ap.add_argument("--segments", help="frame-for-frame comparison over these piece indexes, tolerating "
+    ap.add_argument("--stateset", help="state-set file (for --tier)")
+    ap.add_argument("--tier", choices=["pp", "rp"], default="pp",
+                    help="with --segments all: rp leaves out ranges tagged [pp] in --stateset "
+                         "(use for recording vs playback; pp = every piece, for playback vs playback)")
+    ap.add_argument("--map", help="with --segments: comma-separated frames counted from A's first row; "
+                    "prints the matching frames counted from B's first row")
+    ap.add_argument("--segments", help="frame-for-frame comparison over these piece indexes ('all' = every "
+                    "hashed piece), tolerating "
                     "inserted/dropped frames (reports matching segments and their offsets)")
     args = ap.parse_args()
     if args.scenes:
         SCENES = {int(x) for x in args.scenes.split(",")}
     if args.segments:
-        sys.exit(compare_segments(args.a, args.b, [int(x) for x in args.segments.split(",")]))
+        mp = [int(x) for x in args.map.split(",")] if args.map else None
+        if args.segments == "all":
+            pieces = load(args.a)[1] or []
+            cols = list(range(len(pieces)))
+            if args.tier == "rp":
+                if not args.stateset:
+                    sys.exit("--tier rp needs --stateset")
+                skip = pp_only_ranges(args.stateset)
+                dropped = [c for c in cols if any(s <= pieces[c] < s + n for s, n in skip)]
+                cols = [c for c in cols if c not in dropped]
+                print("tier rp: leaving out [pp] pieces " + ", ".join(f"0x{pieces[c]:06x}" for c in dropped))
+        else:
+            cols = [int(x) for x in args.segments.split(",")]
+        sys.exit(compare_segments(args.a, args.b, cols, map_frames=mp))
     if args.per_piece:
         (ra, pieces), (rb, _) = load(args.a), load(args.b)
         same = 0

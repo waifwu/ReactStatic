@@ -30,6 +30,25 @@
  *                      start:len[:granularity], e.g. 0x7bfeec:0x29c0,0x7b6000:0x40000:0x1000
  *   MBPROBE_HASH_MASK  comma-separated start:len byte ranges zeroed before hashing the
  *                      MBPROBE_HASH_RANGES pieces (e.g. runtime-allocated ID fields)
+ *   MBPROBE_STATESET   Windows path of a state-set file adding hash ranges and masks, one
+ *                      per line: "range START LEN [GRAN]" or "mask START LEN [STRIDE COUNT]"
+ *                      (a strided mask repeats COUNT times, STRIDE bytes apart); '#' starts a
+ *                      comment (see port-work/tools/stateset/). Up to 256 ranges and 256 masks
+ *                      in total with the two variables above.
+ *   MBPROBE_WATCH      up to 8 comma-separated ADDR:SIZE (SIZE 1, 2 or 4): logged as
+ *                      decimal columns w<addr> after the scene column of frames.log, e.g.
+ *                      0x88babc:4 (replay tick), 0xa47354:1 (round index)
+ *   MBPROBE_PAGES      page size (e.g. 0x1000): also write pages.log, the same format as
+ *                      frames.log but hashing all of .data in pieces of this size (with the
+ *                      masks applied), whenever frames.log rows are hashed. For state
+ *                      surveys (tools/classify_pieces.py); large, never committed.
+ *   MBPROBE_FPU_PC     24, 53 or 64: right after the game's IDirect3D7::CreateDevice
+ *                      succeeds, set the x87 precision control of the calling thread to this
+ *                      (rounding to nearest, exception masks kept), as Direct3D 7 on Windows
+ *                      does for an application without DDSCL_FPUPRESERVE. From then on the
+ *                      word is checked at every frame boundary and set again if anything
+ *                      changed it (logged). Default: unset = leave Wine's behaviour alone
+ *                      (the CRT's 0x027F, 53-bit, stays in force).
  *   MBPROBE_EXIT_AT    quit after this frame (default 0 = never)
  *   MBPROBE_INPUT      Windows path of a keyboard script (default: none)
  *
@@ -171,19 +190,37 @@ HRESULT WINAPI DirectInput8Create(HINSTANCE h, DWORD ver, REFIID riid, LPVOID *o
  *                                     the exe image) equals VALUE; following +N steps
  *                                     count from the frame it matched. If `max` frames
  *                                     pass first, the run ends (logged as a timeout).
+ *                                     ADDR:2 or ADDR:4 compares a 16- or 32-bit value;
+ *                                     VALUE written !V waits until the value is not V.
+ *   <frame> guard ADDR VALUE          from <frame>, while the value at ADDR (ADDR:2/:4 as
+ *                                     for waitfor) still equals VALUE, run the following
+ *                                     steps normally; once it differs, skip ahead to the
+ *                                     next waitfor (releasing scripted keys). Used to stop
+ *                                     a round's inputs when the round ends. Up to 4 guards
+ *                                     can be on at once (all must hold); a waitfor ends
+ *                                     them.
  * KEY is a DirectInput key name (A-Z, 0-9, UP DOWN LEFT RIGHT, RETURN, ESCAPE, SPACE,
  * TAB, BACK, LSHIFT, RSHIFT, LCTRL, RCTRL, LALT, F1-F12, NUM0-NUM9, COMMA, PERIOD,
  * SLASH, SEMICOLON, MINUS, EQUALS) or a hex scancode such as 0x1c.
  * Useful byte: 0x7cae0c is the main-loop scene (5 = win screen, FUN_00413610). */
-enum { OP_DOWN, OP_UP, OP_PRESS, OP_DUMP, OP_EXIT, OP_WAITFOR, OP_DUMPMEM };
+enum { OP_DOWN, OP_UP, OP_PRESS, OP_DUMP, OP_EXIT, OP_WAITFOR, OP_DUMPMEM, OP_GUARD };
 struct script_line {
-    int op, rel, key, lineno;
+    int op, rel, key, lineno, size, negate;
     unsigned n, hold, timeout;
     uint32_t addr, value;
 };
 static struct script_line *script;
 static int script_n, script_cap, script_pc;
 static unsigned script_anchor, waitfor_since;
+static struct script_line *guards[4];   /* active guard steps */
+static int guards_n;
+
+static uint32_t read_value(const struct script_line *l)
+{
+    return l->size == 4 ? *(volatile uint32_t *)(uintptr_t)l->addr
+         : l->size == 2 ? *(volatile uint16_t *)(uintptr_t)l->addr
+         : *(volatile uint8_t *)(uintptr_t)l->addr;
+}
 static unsigned frame_no; /* frames seen by the limiter hook (defined below) */
 static struct { int key; unsigned frame; } releases[64];
 static int releases_n;
@@ -260,13 +297,19 @@ static void load_input_script(void)
                 continue;
             }
         }
-        else if (!_stricmp(act, "waitfor")) {
-            l.op = OP_WAITFOR;
+        else if (!_stricmp(act, "waitfor") || !_stricmp(act, "guard")) {
+            l.op = _stricmp(act, "guard") ? OP_WAITFOR : OP_GUARD;
+            char *colon = strchr(a1, ':');
+            l.size = colon ? atoi(colon + 1) : 1;
+            if (l.size != 2 && l.size != 4) l.size = 1;
             l.addr = (uint32_t)strtoul(a1, NULL, 0);
-            l.value = (uint32_t)strtoul(a2, NULL, 0) & 0xff;
+            l.negate = a2[0] == '!';
+            l.value = (uint32_t)strtoul(a2 + l.negate, NULL, 0);
+            if (l.size == 1) l.value &= 0xff;
+            if (l.size == 2) l.value &= 0xffff;
             l.timeout = a3[0] ? (unsigned)strtoul(a3, NULL, 10) : 0;
             if (l.addr < 0x400000u || l.addr >= 0xa63000u || !a2[0]) {
-                logf_main("input script line %d: waitfor needs an address inside the exe image and a value", lineno);
+                logf_main("input script line %d: %s needs an address inside the exe image and a value", lineno, act);
                 continue;
             }
         } else {
@@ -301,6 +344,19 @@ static int run_script(void)
             releases[i] = releases[--releases_n];
         } else i++;
     }
+    for (int g = 0; g < guards_n; g++) {
+        struct script_line *gl = guards[g];
+        if ((read_value(gl) == gl->value) != gl->negate) continue;
+        int from = script_pc;
+        while (script_pc < script_n && script[script_pc].op != OP_WAITFOR) script_pc++;
+        memset(inj_keys, 0, sizeof inj_keys);
+        releases_n = 0;
+        logf_main("frame %u: guard at line %d no longer holds (value %lu); skipped %d steps, keys released",
+                  frame_no, gl->lineno, (unsigned long)read_value(gl), script_pc - from);
+        guards_n = 0;
+        script_anchor = frame_no;
+        break;
+    }
     while (script_pc < script_n) {
         struct script_line *l = &script[script_pc];
         unsigned target = l->rel ? script_anchor + l->n : l->n;
@@ -308,10 +364,11 @@ static int run_script(void)
         if (l->op == OP_WAITFOR) {
             if (!waitfor_since) {
                 waitfor_since = frame_no;
-                logf_main("frame %u: waiting for byte %#lx == %lu (line %d)", frame_no,
-                          (unsigned long)l->addr, (unsigned long)l->value, l->lineno);
+                logf_main("frame %u: waiting for %d-byte value at %#lx == %lu (line %d)", frame_no,
+                          l->size, (unsigned long)l->addr, (unsigned long)l->value, l->lineno);
             }
-            if (*(volatile uint8_t *)(uintptr_t)l->addr == (uint8_t)l->value) {
+            guards_n = 0;
+            if ((read_value(l) == l->value) != l->negate) {
                 logf_main("frame %u: condition met after %u frames", frame_no, frame_no - waitfor_since);
                 script_anchor = frame_no;
                 waitfor_since = 0;
@@ -337,6 +394,11 @@ static int run_script(void)
         case OP_DUMP: dump = 1; break;
         case OP_DUMPMEM: dump_memory(l->addr, l->value); break;
         case OP_EXIT: end_run("script exit", dump); break;
+        case OP_GUARD:
+            if (guards_n < 4) guards[guards_n++] = l;
+            logf_main("frame %u: guard on: %d-byte value at %#lx == %lu (line %d), now %lu", frame_no, l->size,
+                      (unsigned long)l->addr, (unsigned long)l->value, l->lineno, (unsigned long)read_value(l));
+            break;
         }
         script_pc++;
     }
@@ -345,17 +407,21 @@ static int run_script(void)
 
 /* ---- settings and logging ---- */
 static char out_dir[MAX_PATH];
-static FILE *log_main, *log_frames;
-static int cfg_auto_ok = 1, cfg_fullscreen = 0, cfg_dump_every = 0, cfg_hash = 0;
+static FILE *log_main, *log_frames, *log_pages;
+static uint32_t cfg_pages;
+static struct { uint32_t addr; int size; } watches[8];
+static int watches_n;
+static int cfg_auto_ok = 1, cfg_fullscreen = 0, cfg_dump_every = 0, cfg_hash = 0, cfg_fpu_pc = 0;
 static unsigned cfg_exit_at = 0;
 static unsigned dump_at[64];
 static int dump_at_n = 0;
 static DWORD t0;
 /* Hash ranges: each entry hashes [start, start+len) in pieces of `gran` bytes. */
-static struct { uint32_t start, len, gran; } hash_ranges[32];
+#define MAX_RANGES 256
+static struct { uint32_t start, len, gran; } hash_ranges[MAX_RANGES];
 static int hash_ranges_n;
 /* Byte ranges zeroed (in a copy) before hashing, e.g. runtime-allocated ID fields. */
-static struct { uint32_t start, len; } hash_masks[32];
+static struct { uint32_t start, len, stride, count; } hash_masks[MAX_RANGES];
 static int hash_masks_n;
 
 static int env_int(const char *name, int def)
@@ -377,9 +443,66 @@ static void logf_main(const char *fmt, ...)
     va_end(ap);
 }
 
+/* "START<sep>LEN[<sep>GRAN]": a hashed range inside the exe image. */
+static void add_range(char *tok, char sep)
+{
+    char *end;
+    uint32_t st = (uint32_t)strtoul(tok, &end, 0), ln = 0, gr = 0;
+    while (*end == sep || *end == ' ' || *end == '\t') end++;
+    ln = (uint32_t)strtoul(end, &end, 0);
+    while (*end == sep || *end == ' ' || *end == '\t') end++;
+    gr = *end ? (uint32_t)strtoul(end, NULL, 0) : ln;
+    if (!gr) gr = ln;
+    if (hash_ranges_n >= MAX_RANGES || st < 0x400000u || st + ln > 0xa63000u || !ln) return; /* exe image only */
+    hash_ranges[hash_ranges_n].start = st;
+    hash_ranges[hash_ranges_n].len = ln;
+    hash_ranges[hash_ranges_n].gran = gr;
+    hash_ranges_n++;
+}
+
+static void add_mask(char *tok, char sep)
+{
+    char *end;
+    uint32_t st = (uint32_t)strtoul(tok, &end, 0), ln, stride = 0, count = 1;
+    while (*end == sep || *end == ' ' || *end == '\t') end++;
+    ln = (uint32_t)strtoul(end, &end, 0);
+    while (*end == sep || *end == ' ' || *end == '\t') end++;
+    if (*end >= '0' && *end <= '9') {
+        stride = (uint32_t)strtoul(end, &end, 0);
+        while (*end == sep || *end == ' ' || *end == '\t') end++;
+        count = (uint32_t)strtoul(end, NULL, 0);
+    }
+    if (hash_masks_n >= MAX_RANGES || !ln || !count) return;
+    if (!stride) { stride = ln; count = 1; }
+    hash_masks[hash_masks_n].start = st;
+    hash_masks[hash_masks_n].len = ln;
+    hash_masks[hash_masks_n].stride = stride;
+    hash_masks[hash_masks_n].count = count;
+    hash_masks_n++;
+}
+
+static char stateset_path[MAX_PATH];
+
+/* State-set file: "range START LEN [GRAN]" / "mask START LEN" lines, '#' comments. */
+static void load_stateset(const char *path)
+{
+    char line[512];
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = 0;
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!strncmp(p, "range", 5) && (p[5] == ' ' || p[5] == '\t')) add_range(p + 6, ' ');
+        else if (!strncmp(p, "mask", 4) && (p[4] == ' ' || p[4] == '\t')) add_mask(p + 5, ' ');
+    }
+    fclose(f);
+}
+
 static void load_settings(void)
 {
-    char buf[512];
+    char buf[4096];
     DWORD n = GetEnvironmentVariableA("MBPROBE_OUT", out_dir, sizeof out_dir);
     if (!n || n >= sizeof out_dir) {
         GetModuleFileNameA(NULL, out_dir, sizeof out_dir);
@@ -394,32 +517,31 @@ static void load_settings(void)
     cfg_hash = env_int("MBPROBE_HASH", 0);
     cfg_exit_at = (unsigned)env_int("MBPROBE_EXIT_AT", 0);
     n = GetEnvironmentVariableA("MBPROBE_HASH_RANGES", buf, sizeof buf);
-    if (n && n < sizeof buf) {
-        for (char *tok = strtok(buf, ","); tok && hash_ranges_n < 32; tok = strtok(NULL, ",")) {
-            uint32_t st = 0, ln = 0, gr = 0;
-            char *c1 = strchr(tok, ':');
-            if (!c1) continue;
-            st = (uint32_t)strtoul(tok, NULL, 0);
-            ln = (uint32_t)strtoul(c1 + 1, NULL, 0);
-            char *c2 = strchr(c1 + 1, ':');
-            gr = c2 ? (uint32_t)strtoul(c2 + 1, NULL, 0) : ln;
-            if (st < 0x400000u || st + ln > 0xa63000u || !ln || !gr) continue; /* exe image only */
-            hash_ranges[hash_ranges_n].start = st;
-            hash_ranges[hash_ranges_n].len = ln;
-            hash_ranges[hash_ranges_n].gran = gr;
-            hash_ranges_n++;
-        }
-    }
+    if (n && n < sizeof buf)
+        for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ","))
+            add_range(tok, ':');
     n = GetEnvironmentVariableA("MBPROBE_HASH_MASK", buf, sizeof buf);
-    if (n && n < sizeof buf) {
-        for (char *tok = strtok(buf, ","); tok && hash_masks_n < 32; tok = strtok(NULL, ",")) {
-            char *c1 = strchr(tok, ':');
-            if (!c1) continue;
-            hash_masks[hash_masks_n].start = (uint32_t)strtoul(tok, NULL, 0);
-            hash_masks[hash_masks_n].len = (uint32_t)strtoul(c1 + 1, NULL, 0);
-            if (hash_masks[hash_masks_n].len) hash_masks_n++;
+    if (n && n < sizeof buf)
+        for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ","))
+            add_mask(tok, ':');
+    n = GetEnvironmentVariableA("MBPROBE_STATESET", stateset_path, sizeof stateset_path);
+    if (n && n < sizeof stateset_path) load_stateset(stateset_path);
+    else stateset_path[0] = 0;
+    cfg_fpu_pc = env_int("MBPROBE_FPU_PC", 0);
+    n = GetEnvironmentVariableA("MBPROBE_WATCH", buf, sizeof buf);
+    if (n && n < sizeof buf)
+        for (char *tok = strtok(buf, ","); tok && watches_n < 8; tok = strtok(NULL, ",")) {
+            char *c = strchr(tok, ':');
+            uint32_t a = (uint32_t)strtoul(tok, NULL, 0);
+            int sz = c ? atoi(c + 1) : 1;
+            if (sz != 2 && sz != 4) sz = 1;
+            if (a < 0x400000u || a + sz > 0xa63000u) continue;
+            watches[watches_n].addr = a;
+            watches[watches_n].size = sz;
+            watches_n++;
         }
-    }
+    n = GetEnvironmentVariableA("MBPROBE_PAGES", buf, sizeof buf);
+    cfg_pages = (n && n < sizeof buf) ? (uint32_t)strtoul(buf, NULL, 0) : 0;
     n = GetEnvironmentVariableA("MBPROBE_DUMP_AT", buf, sizeof buf);
     if (n && n < sizeof buf) {
         for (char *tok = strtok(buf, ","); tok && dump_at_n < 64; tok = strtok(NULL, ","))
@@ -507,6 +629,7 @@ static void end_run(const char *why, int dump)
     logf_main("frame %u: %s", frame_no, why);
     if (dump) dump_render_target(frame_no);
     if (log_frames) fflush(log_frames);
+    if (log_pages) fflush(log_pages);
     ExitProcess(0);
 }
 
@@ -515,18 +638,95 @@ static uint64_t hash_words(const uint8_t *p, size_t n);
 /* Hash [addr, addr+len) with MBPROBE_HASH_MASK ranges zeroed (on a copy). */
 static uint64_t hash_masked(uint32_t addr, uint32_t len)
 {
-    static uint8_t copy[HASH_CHUNK];
+    static uint8_t *copy;
+    static uint32_t copy_cap;
     int overlaps = 0;
-    for (int m = 0; m < hash_masks_n; m++)
-        if (hash_masks[m].start < addr + len && addr < hash_masks[m].start + hash_masks[m].len) overlaps = 1;
-    if (!overlaps || len > sizeof copy) return hash_words((const uint8_t *)(uintptr_t)addr, len);
+    for (int m = 0; m < hash_masks_n; m++) {
+        uint32_t lo = hash_masks[m].start, hi = lo + hash_masks[m].stride * (hash_masks[m].count - 1) + hash_masks[m].len;
+        if (lo < addr + len && addr < hi) overlaps = 1;
+    }
+    if (!overlaps) return hash_words((const uint8_t *)(uintptr_t)addr, len);
+    if (len > copy_cap) {
+        uint8_t *n = realloc(copy, len);
+        if (!n) return 0;
+        copy = n;
+        copy_cap = len;
+    }
     memcpy(copy, (const void *)(uintptr_t)addr, len);
     for (int m = 0; m < hash_masks_n; m++) {
-        uint32_t lo = hash_masks[m].start > addr ? hash_masks[m].start : addr;
-        uint32_t hi = hash_masks[m].start + hash_masks[m].len < addr + len ? hash_masks[m].start + hash_masks[m].len : addr + len;
-        if (lo < hi) memset(copy + (lo - addr), 0, hi - lo);
+        uint32_t st = hash_masks[m].start, ml = hash_masks[m].len, sd = hash_masks[m].stride, n = hash_masks[m].count;
+        /* entries k whose [st + k*sd, +ml) can overlap [addr, addr+len) */
+        uint32_t k0 = addr + 1 > st + ml ? (addr + 1 - ml - st + sd - 1) / sd : 0;
+        for (uint32_t k = k0; k < n; k++) {
+            uint32_t es = st + k * sd, ee = es + ml;
+            if (es >= addr + len) break;
+            uint32_t lo = es > addr ? es : addr, hi = ee < addr + len ? ee : addr + len;
+            if (lo < hi) memset(copy + (lo - addr), 0, hi - lo);
+        }
     }
     return hash_words(copy, len);
+}
+
+/* ---- Direct3D 7 FPU behaviour (MBPROBE_FPU_PC) ----
+ * Windows' Direct3D 7 switches the x87 to single precision on the thread that creates a
+ * device unless the window's cooperative level has DDSCL_FPUPRESERVE (the game uses
+ * DDSCL_NORMAL only), and the game keeps running that way. GPTK Wine's ddraw doesn't:
+ * it saves the caller's control word around each device call and restores it, so the
+ * CRT's 0x027F (53-bit) stays in force. With MBPROBE_FPU_PC set, the probe does what
+ * Windows does: the IAT entry of DirectDrawCreateEx is wrapped; for each new
+ * IDirectDraw7 the probe asks for its IDirect3D7 interface (Wine hands out the same
+ * interface pointer to the game later) and swaps in a private vtable copy whose
+ * CreateDevice (slot 4) sets the precision after a successful call. Wine's per-call
+ * save/restore then preserves the forced word. pre_frame checks it every frame. */
+static uint16_t fpu_forced_cw;          /* 0 until CreateDevice forced a word */
+static unsigned fpu_reforced;           /* frames where something had changed it */
+static DWORD fpu_thread;
+static void **d3d7_vtbl_copy;
+static void *orig_D3DCreateDevice;
+typedef HRESULT (WINAPI *PFN_DirectDrawCreateEx)(GUID *, LPVOID *, REFIID, IUnknown *);
+typedef HRESULT (WINAPI *PFN_D3DCreateDevice)(void *, REFCLSID, void *, void **);
+static PFN_DirectDrawCreateEx real_DirectDrawCreateEx;
+static const GUID iid_d3d7 = { 0xf5049e77, 0x4861, 0x11d2, { 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8 } };
+
+static uint16_t read_cw(void) { uint16_t cw; __asm__ volatile("fnstcw %0" : "=m"(cw)); return cw; }
+static void write_cw(uint16_t cw) { __asm__ volatile("fldcw %0" : : "m"(cw)); }
+
+static HRESULT WINAPI hook_D3DCreateDevice(void *d3d, REFCLSID clsid, void *surf, void **dev)
+{
+    uint16_t before = read_cw();
+    HRESULT hr = ((PFN_D3DCreateDevice)orig_D3DCreateDevice)(d3d, clsid, surf, dev);
+    uint16_t after = read_cw();
+    if (SUCCEEDED(hr) && cfg_fpu_pc) {
+        uint16_t pc = cfg_fpu_pc == 24 ? 0 : cfg_fpu_pc == 64 ? 3 : 2;
+        fpu_forced_cw = (uint16_t)((after & ~0x0F00) | (pc << 8)); /* precision, round to nearest */
+        write_cw(fpu_forced_cw);
+        fpu_thread = GetCurrentThreadId();
+    }
+    logf_main("IDirect3D7::CreateDevice -> %08lx on thread %lu: FPU control word %04x before, %04x after the call, now %04x",
+              hr, GetCurrentThreadId(), before, after, read_cw());
+    return hr;
+}
+
+static HRESULT WINAPI hook_DirectDrawCreateEx(GUID *guid, LPVOID *out, REFIID iid, IUnknown *outer)
+{
+    HRESULT hr = real_DirectDrawCreateEx(guid, out, iid, outer);
+    if (SUCCEEDED(hr) && out && *out && cfg_fpu_pc) {
+        IUnknown *dd = *out;
+        void *d3d = NULL;
+        if (SUCCEEDED(dd->lpVtbl->QueryInterface(dd, &iid_d3d7, &d3d)) && d3d) {
+            if (!d3d7_vtbl_copy) {
+                /* IDirect3D7: QI, AddRef, Release, EnumDevices, CreateDevice (slot 4), ... 8 methods */
+                d3d7_vtbl_copy = swap_vtable(d3d, 8, 4, (void *)hook_D3DCreateDevice, &orig_D3DCreateDevice);
+            } else if (*(void ***)d3d != d3d7_vtbl_copy) {
+                *(void ***)d3d = d3d7_vtbl_copy;
+            }
+            ((IUnknown *)d3d)->lpVtbl->Release((IUnknown *)d3d);
+            logf_main("DirectDrawCreateEx: IDirect3D7 %p wrapped (MBPROBE_FPU_PC=%d)", d3d, cfg_fpu_pc);
+        } else {
+            logf_main("DirectDrawCreateEx: QueryInterface(IDirect3D7) failed; MBPROBE_FPU_PC has no effect");
+        }
+    }
+    return hr;
 }
 
 /* ---- per-frame hook ---- */
@@ -557,6 +757,12 @@ void __cdecl pre_frame(int mode)
     uint16_t cw;
     __asm__ volatile("fnstcw %0" : "=m"(cw));
     frame_no++;
+    if (fpu_forced_cw && cw != fpu_forced_cw) {
+        if (fpu_reforced++ < 20)
+            logf_main("frame %u: FPU control word was %04x on thread %lu, set back to %04x", frame_no, cw,
+                      GetCurrentThreadId(), fpu_forced_cw);
+        write_cw(fpu_forced_cw);
+    }
     if (cw != last_cw) {
         logf_main("frame %u: FPU control word %04x (precision %s, rounding %u)", frame_no, cw,
                   ((cw >> 8) & 3) == 0 ? "24-bit" : ((cw >> 8) & 3) == 2 ? "53-bit" : ((cw >> 8) & 3) == 3 ? "64-bit" : "reserved",
@@ -567,7 +773,23 @@ void __cdecl pre_frame(int mode)
         uint8_t replay_mode = *(volatile uint8_t *)ADDR_REPLAY_MODE;
         uint8_t scene = *(volatile uint8_t *)ADDR_SCENE;
         fprintf(log_frames, "%u %lu %d %04x %u %u", frame_no, (unsigned long)(GetTickCount() - t0), mode, cw, replay_mode, scene);
-        if (cfg_hash == 1 || (cfg_hash == 2 && replay_mode == 1) || (cfg_hash == 3 && replay_mode != 0)) {
+        for (int w = 0; w < watches_n; w++) {
+            uintptr_t a = watches[w].addr;
+            unsigned long v = watches[w].size == 4 ? *(volatile uint32_t *)a : watches[w].size == 2 ? *(volatile uint16_t *)a : *(volatile uint8_t *)a;
+            fprintf(log_frames, " %lu", v);
+        }
+        int hashing = cfg_hash == 1 || (cfg_hash == 2 && replay_mode == 1) || (cfg_hash == 3 && replay_mode != 0);
+        if (log_pages) {
+            fprintf(log_pages, "%u %lu %d %04x %u %u", frame_no, (unsigned long)(GetTickCount() - t0), mode, cw, replay_mode, scene);
+            if (hashing)
+                for (uint32_t a = DATA_START; a < DATA_END; a += cfg_pages) {
+                    uint32_t len = DATA_END - a < cfg_pages ? DATA_END - a : cfg_pages;
+                    fprintf(log_pages, " %016llx", (unsigned long long)hash_masked(a, len));
+                }
+            fputc('\n', log_pages);
+            if (frame_no % 60 == 0) fflush(log_pages);
+        }
+        if (hashing) {
             if (hash_ranges_n) {
                 for (int r = 0; r < hash_ranges_n; r++) {
                     uint32_t end = hash_ranges[r].start + hash_ranges[r].len;
@@ -595,6 +817,7 @@ void __cdecl pre_frame(int mode)
     if (cfg_exit_at && frame_no == cfg_exit_at) {
         logf_main("frame %u: MBPROBE_EXIT_AT reached, exiting", frame_no);
         if (log_frames) fflush(log_frames);
+        if (log_pages) fflush(log_pages);
         ExitProcess(0);
     }
 }
@@ -725,7 +948,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         snprintf(path, sizeof path, "%s\\frames.log", out_dir);
         log_frames = fopen(path, "w");
         if (log_frames) {
-            fprintf(log_frames, "# frame elapsed_ms limiter_mode fpu_cw replay_mode scene%s\n",
+            fprintf(log_frames, "# frame elapsed_ms limiter_mode fpu_cw replay_mode scene");
+            for (int w = 0; w < watches_n; w++) fprintf(log_frames, " w%lx", (unsigned long)watches[w].addr);
+            fprintf(log_frames, "%s\n",
                     !cfg_hash ? "" : hash_ranges_n ? " [hashes of MBPROBE_HASH_RANGES pieces]" : " [24 hashes of .data in 256 KB chunks, from 0x476000]");
             fprintf(log_frames, "# pieces:");
             if (hash_ranges_n) {
@@ -737,21 +962,41 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             }
             fputc('\n', log_frames);
         }
-        logf_main("mbprobe loaded: auto_ok=%d fullscreen=%d dump_every=%d dump_at=%d frames hash=%d exit_at=%u",
-                  cfg_auto_ok, cfg_fullscreen, cfg_dump_every, dump_at_n, cfg_hash, cfg_exit_at);
+        if (cfg_pages >= 0x100) {
+            snprintf(path, sizeof path, "%s\\pages.log", out_dir);
+            log_pages = fopen(path, "w");
+            if (log_pages) {
+                fprintf(log_pages, "# frame elapsed_ms limiter_mode fpu_cw replay_mode scene [hashes of .data in %#lx-byte pages, masks applied]\n# pieces:", (unsigned long)cfg_pages);
+                for (uint32_t a = DATA_START; a < DATA_END; a += cfg_pages) fprintf(log_pages, " %#lx", (unsigned long)a);
+                fputc('\n', log_pages);
+            }
+        }
+        logf_main("mbprobe loaded: auto_ok=%d fullscreen=%d dump_every=%d dump_at=%d frames hash=%d exit_at=%u fpu_pc=%d",
+                  cfg_auto_ok, cfg_fullscreen, cfg_dump_every, dump_at_n, cfg_hash, cfg_exit_at, cfg_fpu_pc);
+        logf_main("hash set: %d ranges, %d masks%s%s", hash_ranges_n, hash_masks_n,
+                  stateset_path[0] ? ", state-set file " : "", stateset_path);
         load_input_script();
         patch_limiter_calls();
         if (hook_iat("USER32.dll", "DialogBoxParamA", (void *)hook_DialogBoxParamA, (void **)&real_DialogBoxParamA))
             logf_main("DialogBoxParamA hooked");
         else
             logf_main("DialogBoxParamA import not found");
+        if (cfg_fpu_pc) {
+            if (hook_iat("DDRAW.dll", "DirectDrawCreateEx", (void *)hook_DirectDrawCreateEx, (void **)&real_DirectDrawCreateEx))
+                logf_main("DirectDrawCreateEx hooked (MBPROBE_FPU_PC=%d)", cfg_fpu_pc);
+            else
+                logf_main("DirectDrawCreateEx import not found: MBPROBE_FPU_PC has no effect");
+        }
         if (hook_iat("USER32.dll", "MessageBoxA", (void *)hook_MessageBoxA, (void **)&real_MessageBoxA))
             logf_main("MessageBoxA hooked");
         else
             logf_main("MessageBoxA import not found");
     } else if (reason == DLL_PROCESS_DETACH) {
+        if (cfg_fpu_pc)
+            logf_main("FPU: forced %04x on thread %lu; frames where it had been changed: %u", fpu_forced_cw, fpu_thread, fpu_reforced);
         logf_main("process detach after %u frames", frame_no);
         if (log_frames) fclose(log_frames);
+        if (log_pages) fclose(log_pages);
         if (log_main) fclose(log_main);
     }
     return TRUE;
