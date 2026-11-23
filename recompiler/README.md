@@ -4,11 +4,11 @@ Phase 2 of [`../BROWSER_PORT_PLAN.md`](../BROWSER_PORT_PLAN.md). It turns the us
 
 **Nothing generated here may be committed or shared.** The generated C, the build and the run output are derived from the game and live in `out/`, which `.gitignore` excludes (plan §9). Only this directory's source is tracked.
 
-Current milestone: the native build runs from the PE entry point through the CRT start-up and `WinMain` to the game's first `DirectDrawCreateEx` call, and its API call log matches a Wine relay trace of the same span (see [Status](#status)).
+Current milestone: the native build runs the game in a window: warning screen, title, menus, character select, VS COM matches and replay playback, through a DirectDraw 7 / Direct3D 7 replacement on OpenGL. Frames 60–900 of the start-up are pixel-identical to the Wine reference's screenshots, and the title at frame 1,200 differs in 2 pixels (see [Status](#status) and [`PROGRESS-graphics.md`](PROGRESS-graphics.md)). Milestone 1, start-up to the first `DirectDrawCreateEx` with a call log matching a Wine relay trace, still holds.
 
 ## Requirements
 
-- macOS with Xcode command-line tools (`clang`).
+- macOS with Xcode command-line tools (`clang`), and SDL2 (`brew install sdl2`; the Makefile uses `sdl2-config`). OpenGL and zlib come with macOS.
 - Python 3.11+ for the generator; `make venv` installs `iced-x86` into `.venv/`.
 - The user's `mbr.exe` and game folder. By default the Makefile uses the Phase 0 Wine install, `../port-work/prefix/drive_c/Games/MeltyBloodReACT` (it also finds it from a `.claude/worktrees/<name>` checkout). Override with `GAME_DIR=...`.
 - Optional: the Ghidra export in `../port-work/analysis/mbr_ft_decomp` (extra discovery seeds; `GHIDRA=` to override or disable).
@@ -29,12 +29,21 @@ make build -j10
 make run
 ```
 
-`make run` prints a summary and writes the full call log to `out/run/hle.log`:
+`make run` opens a 640x480 window paced at 60 fps and plays (keyboard: arrows, N M , . J K L, as the game's defaults). It runs until the window is closed or `MBR_EXIT_AT` is reached. It writes the call log to `out/run/hle.log` and `frames.log` plus any dumps to `out/run/frames/`, and prints a summary when it stops:
 
 ```
-stop: reached DDRAW.DLL.DirectDrawCreateEx (called from 0041837b)
-  HLE calls: 254, unknown-target traps: 0, unimplemented imports called: 0
+stop: exit: MBR_EXIT_AT reached at frame 1300
+  HLE calls: 62427, unknown-target traps: 0, unimplemented imports called: 0
+  frames: 1300; surfaces created 119, freed 12, live 107; locks 4144; draws 3571 (22906 triangles); texture uploads 317
 ```
+
+Unattended runs: `MBR_HEADLESS=1` hides the window and runs unpaced on a virtual clock (1/60 s per frame). `MBR_INPUT` plays a keyboard script in the Phase 0 probe's format, so the scripts in `../port-work/scripts/` drive both builds and frame numbers mean the same thing:
+
+```bash
+MBR_HEADLESS=1 MBR_INPUT=../port-work/scripts/menu_explore.txt make run
+```
+
+`make title` runs to frame 1,300 headless, dumps frames 60–1,200, and diffs them against the reference screenshots (`REF_SHOTS`, by default `../port-work/shots`). `out/mbr_native --imgdiff REF.png TEST.png [DIFF.png]` compares any two PNGs (mean and maximum channel difference, share of differing pixels, PSNR, and a diff image).
 
 `make build EXTRA_CFLAGS=-DRT_COVERAGE` also counts the distinct guest functions entered; `-DRT_TRACE` keeps the last 64 entered functions and prints them on any trap.
 
@@ -46,8 +55,11 @@ Capture the reference trace from the main checkout's `port-work/` (about 18 s an
 MBPROBE_EXIT_AT=2 WINEDEBUG="+relay,+seh,err+all,-coreaudio" ./run_reference.sh
 ```
 
-Then, from this directory:
+Then, from this directory, run the native build to the same point and compare:
 
+```bash
+MBR_STOP_AT=DirectDrawCreateEx make run
+```
 ```bash
 make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 ```
@@ -64,10 +76,22 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 | `MBR_GUEST_DIR` | `C:\Games\MeltyBloodReACT` | The game folder as the game sees it (`GetModuleFileNameA`) |
 | `MBR_OVERLAY` | `out/run/overlay` | Every file the game writes goes here; reads check it first. The game folder is never modified |
 | `MBR_LOG` | `out/run/hle.log` | Call log (`-` for stderr) |
-| `MBR_STOP_AT` | `DirectDrawCreateEx` | Import or GetProcAddress name whose first call ends the run (empty: never) |
+| `MBR_STOP_AT` | empty | Import or GetProcAddress name whose first call ends the run (`DirectDrawCreateEx` gives milestone 1's span) |
 | `MBR_SOUND` | unset | `1`: `DirectSoundCreate8` reports no driver instead of the reference's `E_INVALIDARG` (DirectSound itself is not emulated yet) |
 | `MBR_TRAP_CONTINUE` | unset | Log unknown indirect-call targets and continue as if they returned 0, instead of stopping |
 | `MBR_INITIAL_ESP` | `0012FF00` | Initial stack pointer (hex); the default puts stack buffers at the same addresses as under Wine |
+| `MBR_HEADLESS` | `0` | `1`: hidden window (GL still renders, dumps work); keyboard only from the script; unpaced by default |
+| `MBR_PACE` | `1`, `0` if headless | `1`: real time, 60 fps; `0`: as fast as possible on the virtual guest clock |
+| `MBR_SCALE` | `1` | Window size = 640x480 × scale (aspect-fit, nearest) |
+| `MBR_OUT` | `out/run/frames` | Folder for `frames.log`, `frame_NNNNNN.png` dumps and `mem_*.bin` memory dumps |
+| `MBR_EXIT_AT` | `0` | End the run cleanly (exit code 0) after this frame |
+| `MBR_DUMP_AT` / `MBR_DUMP_EVERY` | | Dump the render target at these frames (comma-separated) / every N frames |
+| `MBR_INPUT` | | Keyboard script, the probe's format (`press`/`down`/`up`/`dump`/`dumpmem`/`waitfor`/`exit`; see `port-work/tools/mbprobe/mbprobe.c`) |
+| `MBR_HASH`, `MBR_HASH_RANGES`, `MBR_HASH_MASK` | | Per-frame hashes in `frames.log`, same semantics and output as the probe's `MBPROBE_HASH*`, so `port-work/tools/compare_hashes.py` reads both |
+| `MBR_EPOCH` | | Pin the wall clock to this Unix time plus the guest clock. The game seeds its RNG from the date, so this, with a fresh `MBR_OVERLAY`, makes runs repeat exactly |
+| `MBR_LOG_FRAMES` | `3` | Log every HLE call until this frame, then each entry point only for its first `MBR_LOG_REPEAT` (20) calls |
+| `MBR_LOG_WINDOW` | | `A-B`: log frames A..B in full again, including every draw's state |
+| `MBR_WATCHDOG` | `20` if headless | Seconds without a frame before the run stops and prints every fiber's state |
 
 ## Layout
 
@@ -81,7 +105,11 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 | `seeds.txt` | Known entry points that are only reached through pointers (plan §2.5) |
 | `runtime/rt.h`, `rt.c` | CPU state, guest memory, dispatch, traps, x87 helpers, `main()` |
 | `runtime/layout.h` | Guest address-space layout |
-| `runtime/hle_*.c` | Win32/DirectX HLE: core (thunks, log, callbacks, COM), kernel32, user32/gdi32, the rest |
+| `runtime/hle_*.c` | Win32/DirectX HLE: core (thunks, log, callbacks, COM), kernel32, user32/gdi32, `hle_ddraw.c` (DirectDraw/Direct3D 7), `hle_frame.c` (limiter override, scripts, dumps), `hle_thread.c` (fibers, guest clock), the rest |
+| `runtime/gfx.h`, `gfx_gl.c` | Renderer, GLES 3.0 / WebGL2 feature level (one shader) |
+| `runtime/host.h`, `host_sdl.c` | Window, GL context, keyboard, clock (SDL2) |
+| `runtime/png.c` | PNG writer/reader for dumps and `--imgdiff` |
+| `PROGRESS-graphics.md` | What the graphics milestone did, how it was checked, plan corrections |
 | `tools/compare_trace.py` | HLE log vs Wine relay trace |
 | `out/` | Generated: `gen/` (C + `report.txt`), `build/`, `mbr_native`, `run/` (log, overlay), `compare.txt` |
 
@@ -106,22 +134,32 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 - **Call log:** relay-shaped, `Call KERNEL32.CreateFileA(0047d03c "_Path.dat",…) ret=0042dd5d` and `Ret … retval=…`, with strings escaped like Wine's `debugstr_a`/`debugstr_w`. Window and dialog procedure calls are logged like Wine's (`Call window proc 0045D380 (hwnd=…,msg=WM_CREATE,…)`). COM calls are logged as `Call COM IDirectDraw::QueryInterface(…)`.
 - **Callbacks:** `guest_call` pushes arguments and a sentinel return address, runs the guest procedure, checks it returned to the sentinel and preserved `ebx/esi/edi/ebp`. Window creation sends the message sequence Wine sent (`WM_NCCREATE` … `WM_WINDOWPOSCHANGED`, minus IME and macOS-driver resize messages). `DialogBoxParamA` runs the guest dialog procedure: `WM_INITDIALOG`, then `IDOK` if the procedure has not ended the dialog, like the Phase 0 probe.
 - **Return values** follow the reference where the relay trace shows them: `GetVersion` 6.2.9200, code page 1252, standard handles 8/C/10, window handle `0002004A`, and so on. `DirectSoundCreate8` fails with `E_INVALIDARG` as in the audio-less reference; the game then shows "Sound card not found.", which the HLE answers with OK.
-- **COM:** objects live in guest memory (vtable, refcount, class id). Interfaces are declared slot by slot with argument sizes; calling a slot without an implementation stops the run and names it. DirectInput8 (keyboard, mouse, no joysticks) and the DirectDraw objects that the DirectX version probe touches are implemented.
-- **Threads:** `CreateThread` logs the entry point and does not run it (none is created before `DirectDrawCreateEx`).
+- **COM:** objects live in guest memory (vtable, refcount, class id) and are recycled when released. Interfaces are declared slot by slot with argument sizes; calling a slot without an implementation stops the run and names it. Implemented: DirectInput8 (keyboard from the host and the script, mouse, no joysticks), DirectDraw 1/2/7, surfaces 1/3/4/7, clipper, palette, Direct3D 7 and its device. DirectMusic (probe only) is a stub object.
+- **Graphics:** surfaces are CPU buffers in the guest heap, uploaded as RGBA8 textures when dirty, or GL render targets when a device draws to them (read back on `Lock`). Every draw is pre-transformed (`XYZRHW`); positions get D3D's pixel-centre mapping (+0.5), depth is clamped rather than clipped (the fighters are drawn at z ≈ 500), and one shader does the two texture stages, specular add and alpha test. The enumerations answer what the Wine reference offered; the game picks the T&L HAL device, windowed `DDSCL_NORMAL`, and a 640x480 X8R8G8B8 back buffer.
+- **Frame limiter:** `FUN_0040f8a0` is replaced by an override (`RT_IS_OVERRIDE` in `rt.h`, zero cost elsewhere). Per call: frame counter, `frames.log`, script, dumps, message pump, fibers, pacing, present of the back buffer (`0x64837c`), last HRESULT `0x647dd4` = 0.
+- **Threads:** each `CreateThread` becomes a cooperative fiber with its own host stack, guest stack, CPU state and TEB. Fibers switch at `Sleep`, waits, `ExitThread` and the limiter. The guest clock (QPC, `GetTickCount`, `timeGetTime`, `rdtsc`, `Sleep`) is real time when paced, and virtual (1/60 s per frame) when not.
 
 ## Status
 
-Measured on 2026-11-22 against the English v2.0 exe:
+Measured on 2026-11-22 against the English v2.0 exe (details in [`PROGRESS-graphics.md`](PROGRESS-graphics.md)):
 
 - **Discovery:** 1,213 functions with the Ghidra seeds (1,194 and 93.93 % without them). Instruction bytes cover 94.11 % of `.text`. The other 27.5 KB are 7.3 KB alignment padding, 8.8 KB jump-table dwords and index bytes, and 11.4 KB of other bytes. The largest of those are a ~6 KB data block inside `.text` (`0x45db10`–`0x45f5xx`, referenced only from data) and ~3 KB of CRT x87 helper code nothing references (around `0x470627`).
 - **Lifting:** every discovered function is lifted. One instruction is refused: `out 0x12, eax` at `0x463500` in `0x4634d0`. That function is reached only through the function table at `0x473e20`, and its bytes `E7 12 A6 00 00` sit where a `call` (`E8`) would be expected after three pushes; it traps if it ever runs. 26 jump tables are bounded by the scan (all in CRT `memcpy`/`memmove` plus two game tables), and one benign warning: `0x416e60` reads flags at entry (`pushfd` for the CPUID check). The generator output is byte-identical across runs.
-- **Run:** CRT start-up, `WinMain`, window creation, the message pump, `_Path.dat`/cfg/archive table reads, DirectInput set-up, the failed DirectSound start-up and its message box, then the launcher dialog. Its `WM_INITDIALOG` runs the DirectX version probe, which calls `DirectDrawCreateEx` through `GetProcAddress` at `0x41837b`, where the run stops. That takes 254 HLE calls (235 Win32 API calls and 19 COM method calls) through 120 distinct guest functions, with no unknown-target trap and no unimplemented import. `Debug.txt` matches the reference's byte for byte up to that point, except the timestamp.
-- **Against the Wine trace:** the comparator sees 389 Wine events and 254 recompiled ones. Each side counts API calls from the game's code plus window- and dialog-procedure calls; the recompiled side has 235 API calls and 19 procedure calls. 249 align by name, with `HeapAlloc` also matched by size, and all 231 aligned API calls come from the same call sites. Every value difference falls into a known class, and the comparator prints any that does not; there are none. The classes are the environment and time zone, Wine-internal messages, Wine's deeper call stacks, handle and heap numbering, and calls the probe DLL intercepts. The plan's Phase 2 note lists them.
+- **Start-up (milestone 1):** 254 HLE calls from the entry point to the first `DirectDrawCreateEx`, matching the Wine relay trace (all value differences classed; see the plan's Phase 2 note).
+- **Graphics milestone:**
+  - **Title:** reached with 0 unknown-target traps and 0 unimplemented imports or COM slots. Frames 60, 180, 300 (warning screen), 600 and 900 are pixel-identical to the reference screenshots. Frame 1,200 (title) differs in 2 of 307,200 pixels, by 1 level. 351 distinct guest functions are entered by frame 1,300.
+  - **Scripts:** the reference's `menu_explore.txt` and `vs_com_record5.txt` run unchanged: menus, replay browser, character select, a full VS COM match, the win screen and SAVE REPLAY (697 functions entered).
+  - **Scene lengths** match the reference recording for the title (962 frames), menus (508), character select (459) and win screen (522). Loading takes 27 frames against 51.
+  - **Battle state:** battle frame 0 is byte-identical to the reference in the player structures, outside the masked ID fields.
+  - **Replay playback:** a reference-recorded replay plays back frame for frame for 166 battle frames, then diverges (open; Phase 6).
+  - **Pacing:** 59.98 fps paced. Unpaced it runs about 680 fps, and repeats exactly with `MBR_EPOCH`.
+  - **Debug.txt** matches the reference in the DirectX, DirectDraw and Direct3D sections.
 
 ## Next steps
 
-- Run past `DirectDrawCreateEx`: DirectDraw 7 / Direct3D 7 HLE (Phase 3), then the main loop with `FUN_0040f8a0` as an HLE override.
-- Cooperative threads for the five `CreateThread` entries.
+- Find the replay-playback divergence at battle frame 166 (`PROGRESS-graphics.md`; x87 first).
+- DirectSound on host audio (Phase 4); the two BGM streaming fibers.
+- Emscripten build: a fiber backend for `hle_thread.c`, the `#version 300 es` shader path.
 - Instruction-level differential tests of the lifter (iced-x86 can encode test snippets) and x87 checks against the probe's FPU logging.
 - Performance: fewer register syncs around calls, a direct-mapped dispatch table.
 - wasm layout: the HLE data and stack sit below `0x400000`, where Emscripten puts its own data by default.
