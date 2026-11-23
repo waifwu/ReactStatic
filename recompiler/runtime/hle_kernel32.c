@@ -803,12 +803,34 @@ static void put_systemtime(uint32_t p, struct tm *tm, long ms)
     wr16(p + 14, (uint32_t)ms);
 }
 
+/* Wall clock. MBR_EPOCH=<unix seconds> pins it to that date plus the guest clock, so
+ * unattended runs repeat exactly (the game seeds its random numbers from the date);
+ * otherwise it is the host's real time. */
+static int wall_pinned;
+static int wall_now(struct timespec *ts)
+{
+    static int init;
+    static long long epoch = -1;
+    if (!init) {
+        const char *e = getenv("MBR_EPOCH");
+        if (e && *e) epoch = atoll(e);
+        wall_pinned = epoch >= 0;
+        init = 1;
+    }
+    if (epoch < 0) return clock_gettime(CLOCK_REALTIME, ts);
+    double t = hle_clock();
+    ts->tv_sec = (time_t)(epoch + (long long)t);
+    ts->tv_nsec = (long)((t - (double)(long long)t) * 1e9);
+    return 0;
+}
+
 static uint32_t k_GetLocalTime(HleCtx *c)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    wall_now(&ts);
     struct tm tm;
-    localtime_r(&ts.tv_sec, &tm);
+    if (wall_pinned) gmtime_r(&ts.tv_sec, &tm); /* pinned: UTC, independent of the host */
+    else localtime_r(&ts.tv_sec, &tm);
     put_systemtime(ARG(0), &tm, ts.tv_nsec / 1000000);
     return 0;
 }
@@ -816,7 +838,7 @@ static uint32_t k_GetLocalTime(HleCtx *c)
 static uint32_t k_GetSystemTime(HleCtx *c)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    wall_now(&ts);
     struct tm tm;
     gmtime_r(&ts.tv_sec, &tm);
     put_systemtime(ARG(0), &tm, ts.tv_nsec / 1000000);
