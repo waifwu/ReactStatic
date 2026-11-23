@@ -29,10 +29,12 @@ RT_OBJ  := $(patsubst runtime/%.c,$(BUILD)/rt/%.o,$(RT_SRC))
 
 # -ffp-contract=off: x87 never fuses multiply-add; arm64 clang would by default.
 # -fwrapv / -fno-strict-aliasing: guest integer and memory semantics.
+SDL_CFLAGS := $(shell sdl2-config --cflags 2>/dev/null)
+SDL_LIBS   := $(shell sdl2-config --libs 2>/dev/null)
 COMMON  := -std=c11 -g -fwrapv -fno-strict-aliasing -ffp-contract=off -Iruntime -I$(OUT)/gen $(EXTRA_CFLAGS)
 GENFLAGS := $(COMMON) -O1 -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable \
             -Wno-parentheses-equality -Wno-tautological-compare -Wno-unused-value
-RTFLAGS := $(COMMON) -O2 -Wall -Wextra -Wno-unused-parameter
+RTFLAGS := $(COMMON) -O2 -Wall -Wextra -Wno-unused-parameter $(SDL_CFLAGS)
 
 .PHONY: all venv gen build run compare clean
 
@@ -50,7 +52,7 @@ gen:
 build: $(OUT)/mbr_native
 
 $(OUT)/mbr_native: $(GEN_OBJ) $(RT_OBJ)
-	$(CC) -o $@ $^ -lm
+	$(CC) -o $@ $^ -lm -lz $(SDL_LIBS) -framework OpenGL
 
 $(BUILD)/gen/%.o: $(OUT)/gen/%.c runtime/rt.h $(OUT)/gen/gen.h
 	@mkdir -p $(dir $@)

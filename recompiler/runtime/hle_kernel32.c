@@ -3,6 +3,7 @@
 #define _DARWIN_C_SOURCE
 #include "hle.h"
 #include "hle_modules.h"
+#include "hle_thread.h"
 #include "layout.h"
 
 #include <dirent.h>
@@ -20,7 +21,7 @@ uint32_t g_last_error;
 
 /* ------------------------------------------------------------------ handles */
 enum { H_FREE, H_FILE, H_MUTEX, H_EVENT, H_THREAD, H_MAPPING };
-typedef struct { int kind; int fd; char path[1024]; } Handle;
+typedef struct { int kind; int fd; int thread; char path[1024]; } Handle;
 #define H_BASE 0xACu
 #define H_MAX 256
 static Handle handles[H_MAX];
@@ -298,6 +299,9 @@ static void heap_free(uint32_t p)
     freelist[cls] = p;
 }
 
+uint32_t hle_heap_alloc(uint32_t size, int zero) { return heap_alloc(size, zero); }
+void hle_heap_free(uint32_t p) { heap_free(p); }
+
 static uint32_t k_HeapCreate(HleCtx *c) { (void)c; static uint32_t next = 0x00E00000u; next += 0x10000; return next; }
 static uint32_t k_HeapDestroy(HleCtx *c) { (void)c; return 1; }
 static uint32_t k_HeapAlloc(HleCtx *c) { return heap_alloc(ARG(2), ARG(1) & 8); }
@@ -505,18 +509,63 @@ static uint32_t k_OutputDebugStringA(HleCtx *c) { (void)c; return 0; }
 static uint32_t k_CreateMutexA(HleCtx *c) { (void)c; SETERR(0); return handle_new(H_MUTEX); }
 static uint32_t k_ReleaseMutex(HleCtx *c) { (void)c; return 1; }
 static uint32_t k_CreateEventA(HleCtx *c) { (void)c; return handle_new(H_EVENT); }
-static uint32_t k_WaitForSingleObject(HleCtx *c) { (void)c; return 0; }
+static uint32_t wait_one(uint32_t h, uint32_t timeout)
+{
+    Handle *p = handle_get(h);
+    if (!p) { SETERR(6); return 0xFFFFFFFFu; }       /* WAIT_FAILED */
+    if (p->kind == H_THREAD) return thr_wait(p->thread, timeout);
+    if (p->kind == H_EVENT) {
+        /* only DirectSound notifications use events, and DirectSound is not emulated */
+        hle_log("  wait on event %08x: never signalled without DirectSound\n", h);
+        if (timeout == 0xFFFFFFFFu) hle_stop("infinite wait on an event that nothing signals");
+        thr_sleep(timeout);
+        return 0x102;
+    }
+    return 0; /* mutexes: one fiber runs at a time, so the caller owns it at once */
+}
+
+static uint32_t k_WaitForSingleObject(HleCtx *c) { return wait_one(ARG(0), ARG(1)); }
+
+static uint32_t k_WaitForMultipleObjects(HleCtx *c)
+{
+    uint32_t n = ARG(0), hs = ARG(1), all = ARG(2), timeout = ARG(3);
+    if (n == 1 || all) {
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t r = wait_one(rd32(hs + 4 * i), timeout);
+            if (r) return r;
+        }
+        return 0;
+    }
+    hle_log("  WaitForMultipleObjects(%u handles, any) is not implemented\n", n);
+    hle_stop("WaitForMultipleObjects for any of several objects");
+}
+
 static uint32_t k_SetThreadPriority(HleCtx *c) { (void)c; return 1; }
 
 static uint32_t k_CreateThread(HleCtx *c)
 {
+    uint32_t stack = ARG(1), entry = ARG(2), param = ARG(3), flags = ARG(4), tid = ARG(5);
+    if (flags & 4) hle_stop("CreateThread with CREATE_SUSPENDED (ResumeThread is not imported)");
     uint32_t h = handle_new(H_THREAD);
-    hle_log("  thread entry %08x param %08x NOT started (threads are not run in this milestone)\n", ARG(2), ARG(3));
-    if (ARG(5)) wr32(ARG(5), 0x100 + h);
+    if (!h) { SETERR(8); return 0; }
+    Handle *p = handle_get(h);
+    p->thread = thr_create(entry, param, stack);
+    if (tid) wr32(tid, 0x100u + (uint32_t)p->thread * 4u);
     return h;
 }
 
-static uint32_t k_Sleep(HleCtx *c) { (void)c; return 0; }
+static uint32_t k_ExitThread(HleCtx *c)
+{
+    thr_exit(ARG(0));
+    return 0;
+}
+
+static uint32_t k_Sleep(HleCtx *c)
+{
+    if (ARG(0) == 0) thr_yield();
+    else thr_sleep(ARG(0));
+    return 0;
+}
 
 static uint32_t k_GetSystemInfo(HleCtx *c)
 {
@@ -796,7 +845,8 @@ const HleDef hle_kernel32[] = {
     K(GetCurrentProcess, ""), K(ExitProcess, ""), K(TerminateProcess, ""), K(GetModuleFileNameA, ""),
     K(GetModuleHandleA, "s"), K(LoadLibraryA, "s"), K(FreeLibrary, ""), K(GetProcAddress, "xs"),
     K(OutputDebugStringA, "s"), K(CreateMutexA, "xxs"), K(ReleaseMutex, ""), K(CreateEventA, "xxxs"),
-    K(WaitForSingleObject, ""), K(SetThreadPriority, ""), K(CreateThread, ""), K(Sleep, ""),
+    K(WaitForSingleObject, ""), K(WaitForMultipleObjects, ""), K(SetThreadPriority, ""), K(CreateThread, ""),
+    K(ExitThread, ""), K(Sleep, ""),
     K(GetSystemInfo, ""), K(GlobalMemoryStatus, ""), K(GetDriveTypeA, "s"), K(GetSystemDefaultLangID, ""),
     K(GetTickCount, ""), K(QueryPerformanceFrequency, ""), K(QueryPerformanceCounter, ""),
     K(GetLocalTime, ""), K(GetSystemTime, ""), K(GetTimeZoneInformation, ""),

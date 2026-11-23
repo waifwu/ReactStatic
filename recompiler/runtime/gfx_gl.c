@@ -1,0 +1,407 @@
+/* GL backend of gfx.h. Uses only what OpenGL ES 3.0 / WebGL2 offer: one program,
+ * VAO + streamed VBO/IBO, RGBA8 textures, sampler objects, an FBO per render target,
+ * glBlitFramebuffer for present, glReadPixels for readback. */
+#include "gfx.h"
+#include "host.h"
+
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __EMSCRIPTEN__
+#include <GLES3/gl3.h>
+#define GLSL_VERSION "#version 300 es\n"
+#else
+#define GL_SILENCE_DEPRECATION
+#include <OpenGL/gl3.h>
+#define GLSL_VERSION "#version 330 core\n"
+#endif
+
+/* ------------------------------------------------------------------ shader */
+static const char *VS =
+    "precision highp float;\n"
+    "in vec4 a_pos;\n"           /* x, y, z, rhw in render-target pixels */
+    "in vec4 a_diffuse;\n"       /* D3DCOLOR bytes B,G,R,A */
+    "in vec4 a_specular;\n"
+    "in vec4 a_uv;\n"            /* u0 v0 u1 v1 */
+    "uniform vec2 u_rt;\n"
+    "out vec4 v_diffuse;\n"
+    "out vec4 v_specular;\n"
+    "out vec4 v_uv;\n"
+    "void main() {\n"
+    "  float w = a_pos.w > 0.0 ? 1.0 / a_pos.w : 1.0;\n"
+    "  vec2 ndc = (a_pos.xy + 0.5) / u_rt * 2.0 - 1.0;\n" /* D3D pixel centres; row 0 = top */
+    "  gl_Position = vec4(ndc, a_pos.z * 2.0 - 1.0, 1.0) * w;\n"
+    "  v_diffuse = a_diffuse.bgra;\n"
+    "  v_specular = a_specular.bgra;\n"
+    "  v_uv = a_uv;\n"
+    "}\n";
+
+static const char *FS =
+    "precision highp float;\n"
+    "precision highp int;\n"
+    "in vec4 v_diffuse;\n"
+    "in vec4 v_specular;\n"
+    "in vec4 v_uv;\n"
+    "uniform sampler2D u_tex0;\n"
+    "uniform sampler2D u_tex1;\n"
+    "uniform ivec4 u_s0a;\n"     /* colorop carg1 carg2 alphaop */
+    "uniform ivec4 u_s0b;\n"     /* aarg1 aarg2 has_texture texcoordindex */
+    "uniform ivec4 u_s1a;\n"
+    "uniform ivec4 u_s1b;\n"
+    "uniform ivec4 u_misc;\n"    /* specular_enable alphatest_enable alphafunc alpharef */
+    "uniform vec4 u_tfactor;\n"
+    "out vec4 o_color;\n"
+    "vec4 arg(int a, vec4 cur, vec4 tex) {\n"
+    "  int s = a & 15; vec4 r;\n"
+    "  if (s == 0) r = v_diffuse; else if (s == 1) r = cur; else if (s == 2) r = tex;\n"
+    "  else if (s == 3) r = u_tfactor; else r = v_specular;\n"
+    "  if ((a & 16) != 0) r = vec4(1.0) - r;\n"     /* D3DTA_COMPLEMENT */
+    "  if ((a & 32) != 0) r = vec4(r.a);\n"         /* D3DTA_ALPHAREPLICATE */
+    "  return r;\n"
+    "}\n"
+    "vec4 op(int o, vec4 a1, vec4 a2, vec4 cur, vec4 tex) {\n"
+    "  if (o == 2) return a1;\n"                                  /* SELECTARG1 */
+    "  if (o == 3) return a2;\n"                                  /* SELECTARG2 */
+    "  if (o == 4) return a1 * a2;\n"                             /* MODULATE */
+    "  if (o == 5) return clamp(a1 * a2 * 2.0, 0.0, 1.0);\n"      /* MODULATE2X */
+    "  if (o == 6) return clamp(a1 * a2 * 4.0, 0.0, 1.0);\n"      /* MODULATE4X */
+    "  if (o == 7) return clamp(a1 + a2, 0.0, 1.0);\n"            /* ADD */
+    "  if (o == 8) return clamp(a1 + a2 - 0.5, 0.0, 1.0);\n"      /* ADDSIGNED */
+    "  if (o == 9) return clamp((a1 + a2 - 0.5) * 2.0, 0.0, 1.0);\n"
+    "  if (o == 10) return clamp(a1 - a2, 0.0, 1.0);\n"           /* SUBTRACT */
+    "  if (o == 11) return clamp(a1 + a2 - a1 * a2, 0.0, 1.0);\n" /* ADDSMOOTH */
+    "  if (o == 12) return mix(a2, a1, v_diffuse.a);\n"           /* BLENDDIFFUSEALPHA */
+    "  if (o == 13) return mix(a2, a1, tex.a);\n"                 /* BLENDTEXTUREALPHA */
+    "  if (o == 14) return mix(a2, a1, u_tfactor.a);\n"           /* BLENDFACTORALPHA */
+    "  if (o == 15) return clamp(a1 + a2 * (1.0 - tex.a), 0.0, 1.0);\n"
+    "  if (o == 16) return mix(a2, a1, cur.a);\n"                 /* BLENDCURRENTALPHA */
+    "  return a1;\n"
+    "}\n"
+    "vec4 stage(ivec4 sa, ivec4 sb, vec4 cur, vec4 tex) {\n"
+    "  vec3 c = op(sa.x, arg(sa.y, cur, tex), arg(sa.z, cur, tex), cur, tex).rgb;\n"
+    "  float a = sa.w <= 1 ? cur.a : op(sa.w, arg(sb.x, cur, tex), arg(sb.y, cur, tex), cur, tex).a;\n"
+    "  return vec4(c, a);\n"
+    "}\n"
+    "void main() {\n"
+    "  vec4 cur = v_diffuse;\n"
+    "  if (u_s0a.x > 1) {\n"
+    "    vec4 t0 = u_s0b.z != 0 ? texture(u_tex0, u_s0b.w == 1 ? v_uv.zw : v_uv.xy) : vec4(1.0);\n"
+    "    cur = stage(u_s0a, u_s0b, cur, t0);\n"
+    "    if (u_s1a.x > 1) {\n"
+    "      vec4 t1 = u_s1b.z != 0 ? texture(u_tex1, u_s1b.w == 1 ? v_uv.zw : v_uv.xy) : vec4(1.0);\n"
+    "      cur = stage(u_s1a, u_s1b, cur, t1);\n"
+    "    }\n"
+    "  }\n"
+    "  if (u_misc.x != 0) cur.rgb = clamp(cur.rgb + v_specular.rgb, 0.0, 1.0);\n"
+    "  if (u_misc.y != 0) {\n"
+    "    float a = cur.a, r = float(u_misc.w) / 255.0; int f = u_misc.z; bool pass;\n"
+    "    if (f == 1) pass = false; else if (f == 2) pass = a < r; else if (f == 3) pass = a == r;\n"
+    "    else if (f == 4) pass = a <= r; else if (f == 5) pass = a > r; else if (f == 6) pass = a != r;\n"
+    "    else if (f == 7) pass = a >= r; else pass = true;\n"
+    "    if (!pass) discard;\n"
+    "  }\n"
+    "  o_color = cur;\n"
+    "}\n";
+
+static GLuint prog, vao, vbo, ibo;
+static GLint u_rt, u_s0a, u_s0b, u_s1a, u_s1b, u_misc, u_tfactor;
+static unsigned long n_draws, n_tris, n_uploads;
+static char renderer_name[256];
+
+static GLuint compile(GLenum type, const char *body)
+{
+    const char *src[2] = { GLSL_VERSION, body };
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 2, src, NULL);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[4096];
+        glGetShaderInfoLog(s, sizeof log, NULL, log);
+        fprintf(stderr, "shader compile failed:\n%s\n", log);
+        exit(1);
+    }
+    return s;
+}
+
+/* ------------------------------------------------------------------ objects */
+#define MAX_TEX 8192
+static GLuint textures[MAX_TEX];
+static uint8_t tex_used[MAX_TEX];
+
+typedef struct { GLuint fbo, color; int w, h; } Target;
+#define MAX_RT 16
+static Target rts[MAX_RT];
+static int n_rt = 1; /* handle 0 = none */
+
+typedef struct { int mag, min, u, v; GLuint s; } Sampler;
+static Sampler samplers[64];
+static int n_samplers;
+
+int gfx_init(void)
+{
+    snprintf(renderer_name, sizeof renderer_name, "%s / %s", (const char *)glGetString(GL_RENDERER),
+             (const char *)glGetString(GL_VERSION));
+    GLuint vs = compile(GL_VERTEX_SHADER, VS), fs = compile(GL_FRAGMENT_SHADER, FS);
+    prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glBindAttribLocation(prog, 0, "a_pos");
+    glBindAttribLocation(prog, 1, "a_diffuse");
+    glBindAttribLocation(prog, 2, "a_specular");
+    glBindAttribLocation(prog, 3, "a_uv");
+    glLinkProgram(prog);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[4096];
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        fprintf(stderr, "program link failed:\n%s\n", log);
+        return -1;
+    }
+    glUseProgram(prog);
+    u_rt = glGetUniformLocation(prog, "u_rt");
+    u_s0a = glGetUniformLocation(prog, "u_s0a");
+    u_s0b = glGetUniformLocation(prog, "u_s0b");
+    u_s1a = glGetUniformLocation(prog, "u_s1a");
+    u_s1b = glGetUniformLocation(prog, "u_s1b");
+    u_misc = glGetUniformLocation(prog, "u_misc");
+    u_tfactor = glGetUniformLocation(prog, "u_tfactor");
+    glUniform1i(glGetUniformLocation(prog, "u_tex0"), 0);
+    glUniform1i(glGetUniformLocation(prog, "u_tex1"), 1);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    GLsizei st = (GLsizei)sizeof(GfxVertex);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, st, (void *)offsetof(GfxVertex, x));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, (void *)offsetof(GfxVertex, diffuse));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, (void *)offsetof(GfxVertex, specular));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, st, (void *)offsetof(GfxVertex, u0));
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    GLenum err = glGetError();
+    if (err) fprintf(stderr, "gfx_init: GL error %04x\n", err);
+    return err ? -1 : 0;
+}
+
+const char *gfx_renderer_name(void) { return renderer_name; }
+
+int gfx_texture_new(void)
+{
+    for (int i = 1; i < MAX_TEX; i++)
+        if (!tex_used[i]) {
+            tex_used[i] = 1;
+            glGenTextures(1, &textures[i]);
+            return i;
+        }
+    fprintf(stderr, "gfx: out of textures\n");
+    exit(1);
+}
+
+void gfx_texture_upload(int t, int w, int h, const uint8_t *rgba)
+{
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, textures[t]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    n_uploads++;
+}
+
+void gfx_texture_free(int t)
+{
+    if (t <= 0 || t >= MAX_TEX || !tex_used[t]) return;
+    glDeleteTextures(1, &textures[t]);
+    tex_used[t] = 0;
+}
+
+int gfx_target_new(int w, int h)
+{
+    if (n_rt >= MAX_RT) { fprintf(stderr, "gfx: out of render targets\n"); exit(1); }
+    Target *t = &rts[n_rt];
+    t->w = w;
+    t->h = h;
+    glGenTextures(1, &t->color);
+    glBindTexture(GL_TEXTURE_2D, t->color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    glGenFramebuffers(1, &t->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->color, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "gfx: framebuffer incomplete\n");
+        exit(1);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    return n_rt++;
+}
+
+void gfx_target_clear(int rt, int x0, int y0, int x1, int y1, uint32_t argb)
+{
+    Target *t = &rts[rt];
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glViewport(0, 0, t->w, t->h);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > t->w) x1 = t->w;
+    if (y1 > t->h) y1 = t->h;
+    if (x1 <= x0 || y1 <= y0) return;
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x0, y0, x1 - x0, y1 - y0); /* rows are stored top-down, so D3D y == GL row */
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor((float)((argb >> 16) & 255) / 255.f, (float)((argb >> 8) & 255) / 255.f, (float)(argb & 255) / 255.f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+void gfx_target_read(int rt, uint8_t *rgba)
+{
+    Target *t = &rts[rt];
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+}
+
+void gfx_target_write(int rt, const uint8_t *rgba)
+{
+    Target *t = &rts[rt];
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, t->color);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    n_uploads++;
+}
+
+/* ------------------------------------------------------------------ draw */
+static GLenum blend_factor(int b, int is_src)
+{
+    switch (b) {
+    case 1: return GL_ZERO;
+    case 2: return GL_ONE;
+    case 3: return GL_SRC_COLOR;
+    case 4: return GL_ONE_MINUS_SRC_COLOR;
+    case 5: return GL_SRC_ALPHA;
+    case 6: return GL_ONE_MINUS_SRC_ALPHA;
+    case 7: return GL_DST_ALPHA;
+    case 8: return GL_ONE_MINUS_DST_ALPHA;
+    case 9: return GL_DST_COLOR;
+    case 10: return GL_ONE_MINUS_DST_COLOR;
+    case 11: return is_src ? GL_SRC_ALPHA_SATURATE : GL_ONE;
+    default: return is_src ? GL_ONE : GL_ZERO;
+    }
+}
+
+static GLuint sampler_for(const GfxStage *s)
+{
+    for (int i = 0; i < n_samplers; i++)
+        if (samplers[i].mag == s->magfilter && samplers[i].min == s->minfilter && samplers[i].u == s->addressu &&
+            samplers[i].v == s->addressv)
+            return samplers[i].s;
+    if (n_samplers == 64) return samplers[0].s;
+    Sampler *p = &samplers[n_samplers++];
+    p->mag = s->magfilter;
+    p->min = s->minfilter;
+    p->u = s->addressu;
+    p->v = s->addressv;
+    glGenSamplers(1, &p->s);
+    glSamplerParameteri(p->s, GL_TEXTURE_MAG_FILTER, s->magfilter == 2 ? GL_LINEAR : GL_NEAREST);
+    glSamplerParameteri(p->s, GL_TEXTURE_MIN_FILTER, s->minfilter == 2 ? GL_LINEAR : GL_NEAREST);
+    GLenum wrap[5] = { GL_REPEAT, GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
+    glSamplerParameteri(p->s, GL_TEXTURE_WRAP_S, wrap[s->addressu >= 0 && s->addressu <= 4 ? s->addressu : 0]);
+    glSamplerParameteri(p->s, GL_TEXTURE_WRAP_T, wrap[s->addressv >= 0 && s->addressv <= 4 ? s->addressv : 0]);
+    return p->s;
+}
+
+void gfx_draw(int rt, const GfxState *s, int prim, const GfxVertex *v, int nv, const uint16_t *idx, int ni)
+{
+    Target *t = &rts[rt];
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glViewport(0, 0, t->w, t->h);
+    glUseProgram(prog);
+    glBindVertexArray(vao);
+    glUniform2f(u_rt, (float)t->w, (float)t->h);
+    int stage_on[2] = { s->st[0].colorop > 1, s->st[0].colorop > 1 && s->st[1].colorop > 1 };
+    for (int i = 0; i < 2; i++) {
+        const GfxStage *g = &s->st[i];
+        int has = stage_on[i] && g->tex > 0 && tex_used[g->tex];
+        glUniform4i(i ? u_s1a : u_s0a, stage_on[i] ? g->colorop : 1, g->carg1, g->carg2, g->alphaop);
+        glUniform4i(i ? u_s1b : u_s0b, g->aarg1, g->aarg2, has, g->texcoord);
+        glActiveTexture(GL_TEXTURE0 + (GLenum)i);
+        glBindTexture(GL_TEXTURE_2D, has ? textures[g->tex] : 0);
+        glBindSampler((GLuint)i, has ? sampler_for(g) : 0);
+    }
+    glUniform4i(u_misc, s->specular_enable, s->alphatest_enable, s->alphafunc, s->alpharef);
+    glUniform4f(u_tfactor, (float)((s->tfactor >> 16) & 255) / 255.f, (float)((s->tfactor >> 8) & 255) / 255.f,
+                (float)(s->tfactor & 255) / 255.f, (float)(s->tfactor >> 24) / 255.f);
+    if (s->blend_enable) {
+        GLenum sf, df;
+        if (s->srcblend == 12) { sf = GL_SRC_ALPHA; df = GL_ONE_MINUS_SRC_ALPHA; }      /* BOTHSRCALPHA */
+        else if (s->srcblend == 13) { sf = GL_ONE_MINUS_SRC_ALPHA; df = GL_SRC_ALPHA; } /* BOTHINVSRCALPHA */
+        else { sf = blend_factor(s->srcblend, 1); df = blend_factor(s->destblend, 0); }
+        glEnable(GL_BLEND);
+        glBlendFunc(sf, df);
+    } else {
+        glDisable(GL_BLEND);
+    }
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE); /* X8R8G8B8 target: alpha stays 1 */
+    int x0 = s->vp_x, y0 = s->vp_y, x1 = s->vp_x + s->vp_w, y1 = s->vp_y + s->vp_h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > t->w) x1 = t->w;
+    if (y1 > t->h) y1 = t->h;
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(GfxVertex) * (size_t)nv), v, GL_STREAM_DRAW);
+    GLenum mode = prim == GFX_LINES ? GL_LINES : prim == GFX_POINTS ? GL_POINTS : prim == GFX_LINESTRIP ? GL_LINE_STRIP
+                : prim == GFX_TRIANGLESTRIP ? GL_TRIANGLE_STRIP : prim == GFX_TRIANGLEFAN ? GL_TRIANGLE_FAN : GL_TRIANGLES;
+    if (idx) {
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(2 * (size_t)ni), idx, GL_STREAM_DRAW);
+        glDrawElements(mode, ni, GL_UNSIGNED_SHORT, 0);
+    } else {
+        glDrawArrays(mode, 0, nv);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    n_draws++;
+    if (prim == GFX_TRIANGLES) n_tris += (unsigned long)(idx ? ni : nv) / 3;
+}
+
+void gfx_present(int rt)
+{
+    Target *t = &rts[rt];
+    int dw, dh;
+    host_drawable_size(&dw, &dh);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glViewport(0, 0, dw, dh);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    /* aspect-fit, flipped vertically (targets are stored top row first) */
+    int w = dw, h = dw * t->h / t->w;
+    if (h > dh) { h = dh; w = dh * t->w / t->h; }
+    int x = (dw - w) / 2, y = (dh - h) / 2;
+    glBlitFramebuffer(0, 0, t->w, t->h, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void gfx_stats(unsigned long *d, unsigned long *tr, unsigned long *u)
+{
+    *d = n_draws;
+    *tr = n_tris;
+    *u = n_uploads;
+}

@@ -3,6 +3,7 @@
 #include "rt.h"
 #include "hle.h"
 #include "layout.h"
+#include "png.h"
 
 #include <errno.h>
 #include <fenv.h>
@@ -426,8 +427,7 @@ void fpu_restore(uint32_t a)
 /* ------------------------------------------------------------------ main */
 int main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    if (argc > 1 && strcmp(argv[1], "--imgdiff") == 0) return imgdiff_main(argc, argv);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_fault;
@@ -439,6 +439,7 @@ int main(int argc, char **argv)
     mem_init();
     load_image(hle_config()->exe_path);
     hle_init();
+    hle_frame_init();
 
     /* TEB/PEB: only the fields start-up code reads */
     wr32(TEB_ADDR + 0x00, 0xFFFFFFFFu);      /* SEH chain end */

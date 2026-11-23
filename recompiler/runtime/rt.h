@@ -67,11 +67,20 @@ void guest_memset(uint32_t dst, uint32_t v, uint32_t n);
 #define SYNC_OUT() do { cpu.r[0] = eax; cpu.r[1] = ecx; cpu.r[2] = edx; cpu.r[3] = ebx; \
     cpu.r[4] = esp; cpu.r[5] = ebp; cpu.r[6] = esi; cpu.r[7] = edi; } while (0)
 
+/* Overrides: guest functions replaced wholesale by hand-written HLE code (plan §4.1
+ * step 5). Every generated function starts with ENTER_FN(<its constant address>), so
+ * RT_IS_OVERRIDE folds to 0 in all other functions and costs nothing there. The
+ * override runs with the guest stack as the caller left it ([esp] = return address)
+ * and must pop the return address into cpu.ret_addr itself, like a guest `ret`. */
+#define RT_IS_OVERRIDE(a) ((a) == 0x40f8a0u)
+void rt_override(uint32_t a);
+
 #if defined(RT_TRACE) || defined(RT_COVERAGE)
 void rt_trace_fn(uint32_t a);
-#define ENTER_FN(a) do { cpu.cur_fn = (a); rt_trace_fn(a); } while (0)
+#define ENTER_FN(a) do { cpu.cur_fn = (a); rt_trace_fn(a); \
+    if (RT_IS_OVERRIDE(a)) { rt_override(a); return; } } while (0)
 #else
-#define ENTER_FN(a) (cpu.cur_fn = (a))
+#define ENTER_FN(a) do { cpu.cur_fn = (a); if (RT_IS_OVERRIDE(a)) { rt_override(a); return; } } while (0)
 #endif
 
 /* After every call: the callee's `ret` must have popped the address the caller pushed. */

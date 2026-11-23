@@ -3,6 +3,7 @@
  * are the ones the Wine reference returned, so the call logs line up. */
 #include "hle.h"
 #include "layout.h"
+#include "hle_gfx.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -349,6 +350,25 @@ static uint32_t u_SendMessageA(HleCtx *c)
         return 0;
     }
     return send(ARG(0), ARG(1), ARG(2), ARG(3));
+}
+
+/* the frame limiter's message pump (FUN_0040f8a0 runs PeekMessage/GetMessage/Dispatch) */
+int hle_user32_pump(void)
+{
+    while (qlen) {
+        Msg m = queue[qhead];
+        qhead = (qhead + 1) % QMAX;
+        qlen--;
+        if (m.msg == WM_QUIT) return 0;
+        send(m.hwnd ? m.hwnd : HWND_MAIN, m.msg, m.wp, m.lp);
+    }
+    return 1;
+}
+
+void hle_user32_post_close(void)
+{
+    hle_log("host window closed: WM_CLOSE to the game window\n");
+    post(HWND_MAIN, WM_CLOSE, 0, 0);
 }
 
 static uint32_t u_PostQuitMessage(HleCtx *c) { post(0, WM_QUIT, ARG(0), 0); return 0; }
