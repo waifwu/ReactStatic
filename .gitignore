@@ -30,3 +30,6 @@ __pycache__/
 
 # Probe logs record local folder paths; frames.log, scripts and .rpd files are kept
 probe.log
+
+# Phase 1 web import page and file-access module (original code only; never add game files)
+!/web/

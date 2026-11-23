@@ -1,0 +1,682 @@
+// File-access module for the wasm host (BROWSER_PORT_PLAN.md §4.3 "Files").
+//
+// One object, `GameFs`, gives the HLE a virtual C:\ drive:
+//   - imported files (OPFS game/), read-only, through a block cache;
+//   - a writable user area (OPFS user/) for configs, replays and saves, held
+//     in memory and written behind to OPFS; it never touches game/.
+// Paths are Windows paths, matched case-insensitively (lib/paths.js).
+//
+// Threading: the host model is not decided yet (plan §4.4), so the module
+// works in both:
+//   mode 'async' (main thread, JSPI/Asyncify): imported files are read through
+//     File snapshots; `await fs.read(...)`. Cache hits are also available
+//     synchronously through `readSync`, which throws NeedsAsync on a miss.
+//   mode 'sync' (dedicated Worker): imported files are opened once with
+//     FileSystemSyncAccessHandle; every read is synchronous (`readSync`).
+// Everything except reads of imported files is synchronous in both modes,
+// because the user area lives in memory. Mounting and flushing are async.
+// See web/README.md "File-access module" for the full interface.
+
+import { BlockCache, blockSpan, blockBounds, DEFAULT_BLOCK_SIZE, DEFAULT_CACHE_BYTES } from './blockcache.js';
+import { resolveWinPath, matchWildcard, splitPattern, foldCase, DEFAULT_MOUNTS, DEFAULT_CWD } from './paths.js';
+import { GAME_DIR, USER_DIR, entryKey, MANIFEST } from './manifest.js';
+import { DEFAULT_ROOT, getRoot, getDir, readState, listTree, writeWholeFile, removeIfExists } from './opfs.js';
+import { writeZip, readZip, ZipError } from './zip.js';
+
+/** Win32 error numbers for each code, for the HLE's SetLastError. */
+export const WIN32_ERRORS = Object.freeze({
+  ENOENT: 2, // ERROR_FILE_NOT_FOUND
+  ENOTDIR: 3, // ERROR_PATH_NOT_FOUND (a parent is missing or not a folder)
+  EACCES: 5, // ERROR_ACCESS_DENIED (imported files are read-only)
+  EBADF: 6, // ERROR_INVALID_HANDLE
+  EISDIR: 5,
+  EINVAL: 87, // ERROR_INVALID_PARAMETER
+  EEXIST: 80, // ERROR_FILE_EXISTS
+  EBUSY: 32, // ERROR_SHARING_VIOLATION
+  EIO: 1117, // ERROR_IO_DEVICE
+});
+
+export class VfsError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'VfsError';
+    this.code = code;
+    this.win32 = WIN32_ERRORS[code] ?? 31; // ERROR_GEN_FAILURE
+  }
+}
+
+/** Thrown by readSync in async mode when a needed block is not cached yet. */
+export class NeedsAsync extends Error {
+  constructor() { super('read needs I/O; call the async read() or prefetch()'); this.name = 'NeedsAsync'; }
+}
+
+const USER_LIMIT_WARN = 64 << 20;
+
+/**
+ * Mount the virtual drive.
+ * options:
+ *   mode: 'async' | 'sync'          (default 'async'; 'sync' needs a dedicated Worker)
+ *   root: OPFS directory name       (default 'mbr'), or rootHandle: a FileSystemDirectoryHandle
+ *   mounts, cwd                     (lib/paths.js DEFAULT_MOUNTS / DEFAULT_CWD)
+ *   blockSize, cacheBytes           (default 1 MiB / 64 MiB; cacheBytes 0 disables the cache)
+ *   manifest                        (entries that must be present; default the real manifest)
+ *   requireComplete                 (default true: throw if a manifest file is not imported)
+ *   autoFlushMs                     (default 250; write-behind delay for the user area, null = manual)
+ */
+export async function mountGameFs(options = {}) {
+  const fs = new GameFs(options);
+  await fs._mount(options);
+  return fs;
+}
+
+export class GameFs {
+  constructor({ mode = 'async', mounts = DEFAULT_MOUNTS, cwd = DEFAULT_CWD, blockSize = DEFAULT_BLOCK_SIZE,
+    cacheBytes = DEFAULT_CACHE_BYTES, autoFlushMs = 250 } = {}) {
+    if (mode !== 'async' && mode !== 'sync') throw new TypeError(`mode must be 'async' or 'sync'`);
+    this.mode = mode;
+    this.mounts = mounts;
+    this.cwd = cwd;
+    this.cache = cacheBytes > 0 ? new BlockCache({ blockSize, maxBytes: cacheBytes }) : null;
+    this.blockSize = blockSize;
+    this.autoFlushMs = autoFlushMs;
+    this.game = new Map(); // folded key -> { id, key, name, size, file?, ah? }
+    this.gameDirs = new Map(); // folded dir key -> Map(foldedName -> { name, isDir })
+    this.user = new Map(); // folded key -> node { name, isDir, data, length, mtime }
+    this.dirty = new Set(); // folded keys to write
+    this.deleted = new Map(); // folded key -> original-case path parts, to remove from OPFS
+    this.fds = new Map();
+    this.nextFd = 3;
+    this.info = { handleMode: null, sharedReaders: null, userWriteMethod: null, warnings: [] };
+    this._flushChain = Promise.resolve();
+    this._flushTimer = null;
+    this.closed = false;
+  }
+
+  // ------------------------------------------------------------ mounting
+
+  async _mount({ root = DEFAULT_ROOT, rootHandle, manifest = MANIFEST, requireComplete = true }) {
+    this.root = rootHandle || (await getRoot(root));
+    const state = await readState(this.root);
+    // Imported files: only those with a completion record count.
+    const gameRoot = await getDir(this.root, [GAME_DIR]);
+    const stored = gameRoot ? await listTree(gameRoot) : [];
+    let id = 0;
+    for (const mt of this.mounts) this._gameDir(foldCase(mt.dir));
+    for (const s of stored) {
+      const relKey = [...s.parts, s.name].join('/');
+      if (!state.files[relKey] || state.files[relKey].size !== s.size) continue; // partial or stale
+      const key = foldCase(relKey);
+      const rec = { id: id++, key, name: s.name, size: s.size, handle: s.handle };
+      this.game.set(key, rec);
+      for (let i = 1; i <= s.parts.length; i++) {
+        const dkey = foldCase(s.parts.slice(0, i).join('/'));
+        if (i < s.parts.length) this._gameDir(dkey).set(foldCase(s.parts[i]), { name: s.parts[i], isDir: true });
+      }
+      this._gameDir(foldCase(s.parts.join('/'))).set(foldCase(s.name), { name: s.name, isDir: false });
+    }
+    if (requireComplete) {
+      const missing = manifest.filter((e) => !this.game.has(foldCase(entryKey(e))));
+      if (missing.length) {
+        throw new VfsError('ENOENT', `not imported: ${missing.map(entryKey).join(', ')} (open the import page first)`);
+      }
+    }
+    if (this.mode === 'async') {
+      for (const g of this.game.values()) g.file = await g.handle.getFile();
+    } else {
+      await this._openSyncHandles();
+    }
+    await this._loadUser();
+    // The game cannot create folders (no CreateDirectory import) and needs replay\ (plan §2.6).
+    for (const mt of this.mounts) if (foldCase(mt.dir) === 'react') this._mkdirUser([mt.dir, 'replay']);
+    this._scheduleFlush();
+  }
+
+  _gameDir(dkey) {
+    let m = this.gameDirs.get(dkey);
+    if (!m) { m = new Map(); this.gameDirs.set(dkey, m); }
+    return m;
+  }
+
+  async _openSyncHandles() {
+    // Prefer shared read-only handles so several readers (a second tab, the
+    // import page's verify) can coexist; browsers without the `mode` option
+    // ignore it and give an exclusive lock.
+    const open = async (h) => {
+      try { return await h.createSyncAccessHandle({ mode: 'read-only' }); }
+      catch (e) { if (e.name === 'TypeError') return h.createSyncAccessHandle(); throw e; }
+    };
+    const opened = [];
+    try {
+      for (const g of this.game.values()) { g.ah = await open(g.handle); opened.push(g); }
+    } catch (e) {
+      for (const g of opened) try { g.ah.close(); } catch {}
+      throw new VfsError('EBUSY', `cannot open imported files for reading (${e.name}: ${e.message}); another tab or the import page may hold them`);
+    }
+    // Probe whether a second reader can open the same file.
+    const first = this.game.values().next().value;
+    if (first) {
+      try { const again = await open(first.handle); again.close(); this.info.sharedReaders = true; }
+      catch { this.info.sharedReaders = false; }
+    }
+    this.info.handleMode = this.info.sharedReaders ? 'read-only (shared)' : 'exclusive';
+  }
+
+  async _loadUser() {
+    const userRoot = await getDir(this.root, [USER_DIR], { create: true });
+    const files = await listTreeWithDirs(userRoot);
+    let total = 0;
+    for (const f of files) {
+      if (f.isDir) { this._mkdirUser(f.parts); continue; }
+      this._mkdirUser(f.parts.slice(0, -1));
+      const data = new Uint8Array(await (await f.handle.getFile()).arrayBuffer());
+      total += data.length;
+      this.user.set(foldCase(f.parts.join('/')), { name: f.parts[f.parts.length - 1], isDir: false, data, length: data.length, mtime: Date.now() });
+    }
+    if (total > USER_LIMIT_WARN) this.info.warnings.push(`user area holds ${total} bytes in memory`);
+  }
+
+  // ------------------------------------------------------------ lookup
+
+  _resolve(path, opts) {
+    let r;
+    try { r = resolveWinPath(path, { mounts: this.mounts, cwd: this.cwd, ...opts }); }
+    catch (e) { throw new VfsError('EINVAL', e.message); }
+    if (!r) throw new VfsError('ENOTDIR', `path is outside the virtual drive: ${path}`);
+    return r;
+  }
+
+  /** Where a path lands: { area: 'user'|'game'|null, key, isDir } (diagnostics and tests). */
+  resolve(path) {
+    const r = this._resolve(path);
+    const u = this.user.get(r.key);
+    if (u) return { area: 'user', key: r.key, isDir: u.isDir };
+    if (this.game.has(r.key)) return { area: 'game', key: r.key, isDir: false };
+    if (this.gameDirs.has(r.key)) return { area: 'game', key: r.key, isDir: true };
+    return { area: null, key: r.key, isDir: false };
+  }
+
+  _isDirKey(key) {
+    const u = this.user.get(key);
+    if (u) return u.isDir;
+    return this.gameDirs.has(key);
+  }
+
+  _parentKey(key) {
+    const i = key.lastIndexOf('/');
+    return i < 0 ? null : key.slice(0, i);
+  }
+
+  /** { name, size, isDir, area } or null. */
+  stat(path) {
+    const r = this._resolve(path);
+    const u = this.user.get(r.key);
+    if (u) return { name: u.name, size: u.isDir ? 0 : u.length, isDir: u.isDir, area: 'user' };
+    const g = this.game.get(r.key);
+    if (g) return { name: g.name, size: g.size, isDir: false, area: 'game' };
+    if (this.gameDirs.has(r.key)) return { name: r.rel.length ? r.rel[r.rel.length - 1] : r.mount.dir, size: 0, isDir: true, area: 'game' };
+    return null;
+  }
+
+  exists(path) { return this.stat(path) !== null; }
+
+  /** File size in bytes; throws ENOENT. */
+  size(path) {
+    const s = this.stat(path);
+    if (!s) throw new VfsError('ENOENT', `no such file: ${path}`);
+    if (s.isDir) throw new VfsError('EISDIR', `is a folder: ${path}`);
+    return s.size;
+  }
+
+  /**
+   * Directory listing, FindFirstFile style. `pathOrPattern` is either a folder
+   * ("C:\ReACT\replay") or a folder plus wildcard ("C:\ReACT\replay\*.RPD").
+   * Returns [{ name, size, isDir, area }] sorted case-insensitively, user area
+   * first when both areas have a name. "." and ".." are not included.
+   */
+  list(pathOrPattern, pattern) {
+    let dirPath = pathOrPattern;
+    if (pattern === undefined) {
+      if (/[*?]/.test(pathOrPattern)) ({ dir: dirPath, pattern } = splitPattern(pathOrPattern));
+      else pattern = '*';
+    }
+    const r = this._resolve(dirPath);
+    if (!this._isDirKey(r.key)) {
+      if (this.stat(dirPath)) throw new VfsError('ENOTDIR', `not a folder: ${dirPath}`);
+      throw new VfsError('ENOTDIR', `no such folder: ${dirPath}`);
+    }
+    const out = new Map();
+    const prefix = r.key + '/';
+    for (const [k, n] of this.user) {
+      if (!k.startsWith(prefix) || k.indexOf('/', prefix.length) >= 0) continue;
+      if (matchWildcard(pattern, n.name)) out.set(foldCase(n.name), { name: n.name, size: n.isDir ? 0 : n.length, isDir: n.isDir, area: 'user' });
+    }
+    const gd = this.gameDirs.get(r.key);
+    if (gd) {
+      for (const [fk, e] of gd) {
+        if (out.has(fk) || !matchWildcard(pattern, e.name)) continue;
+        const g = e.isDir ? null : this.game.get(`${r.key}/${fk}`);
+        out.set(fk, { name: e.name, size: g ? g.size : 0, isDir: e.isDir, area: 'game' });
+      }
+    }
+    return [...out.values()].sort((a, b) => (foldCase(a.name) < foldCase(b.name) ? -1 : foldCase(a.name) > foldCase(b.name) ? 1 : 0));
+  }
+
+  // ------------------------------------------------------------ open / close
+
+  /**
+   * Open a file. Flags (CreateFileA dispositions in brackets):
+   *   write: request write access
+   *   create: create when missing            [OPEN_ALWAYS, CREATE_ALWAYS]
+   *   exclusive: fail with EEXIST if present  [CREATE_NEW]
+   *   truncate: empty an existing file        [CREATE_ALWAYS, TRUNCATE_EXISTING]
+   * Imported files can be opened with write access (some games ask for it
+   * out of habit) but every write, truncate or delete on them fails with
+   * EACCES; they are never modified. Returns a numeric fd.
+   */
+  open(path, { write = false, create = false, exclusive = false, truncate = false } = {}) {
+    const r = this._resolve(path);
+    let node = this.user.get(r.key);
+    const game = node ? null : this.game.get(r.key);
+    if ((node && node.isDir) || (!node && !game && this.gameDirs.has(r.key))) throw new VfsError('EISDIR', `is a folder: ${path}`);
+    if ((node || game) && exclusive) throw new VfsError('EEXIST', `already exists: ${path}`);
+    if (game) {
+      if (truncate) throw new VfsError('EACCES', `imported files are read-only: ${path}`);
+      const fd = this.nextFd++;
+      this.fds.set(fd, { kind: 'game', g: game, write: false });
+      return fd;
+    }
+    if (!node) {
+      if (!create) throw new VfsError('ENOENT', `no such file: ${path}`);
+      const pkey = this._parentKey(r.key);
+      if (pkey === null || !this._isDirKey(pkey)) throw new VfsError('ENOTDIR', `folder does not exist for ${path}`);
+      this._mirrorDir(pkey, r);
+      node = { name: r.rel[r.rel.length - 1], isDir: false, data: new Uint8Array(0), length: 0, mtime: Date.now() };
+      this.user.set(r.key, node);
+      this.deleted.delete(r.key);
+      this._markDirty(r.key);
+    } else if (truncate) {
+      node.length = 0;
+      node.mtime = Date.now();
+      this._markDirty(r.key);
+    }
+    const fd = this.nextFd++;
+    this.fds.set(fd, { kind: 'user', node, key: r.key, write });
+    return fd;
+  }
+
+  close(fd) {
+    if (!this.fds.delete(fd)) throw new VfsError('EBADF', `bad fd ${fd}`);
+  }
+
+  _fd(fd) {
+    const f = this.fds.get(fd);
+    if (!f) throw new VfsError('EBADF', `bad fd ${fd}`);
+    return f;
+  }
+
+  fstat(fd) {
+    const f = this._fd(fd);
+    return f.kind === 'game' ? { name: f.g.name, size: f.g.size, area: 'game' } : { name: f.node.name, size: f.node.length, area: 'user' };
+  }
+
+  // ------------------------------------------------------------ reads
+
+  /**
+   * Read up to dst.length bytes at `position` into dst. Returns the count
+   * (short at end of file, 0 at or past it). Sync in 'sync' mode; in 'async'
+   * mode it works only when the blocks are cached, else throws NeedsAsync.
+   */
+  readSync(fd, dst, position) {
+    const f = this._fd(fd);
+    if (f.kind === 'user') return readUser(f.node, dst, position);
+    return this._readGameSync(f.g, dst, position);
+  }
+
+  /** Async read; works in both modes. Same contract as readSync. */
+  async read(fd, dst, position) {
+    const f = this._fd(fd);
+    if (f.kind === 'user') return readUser(f.node, dst, position);
+    if (this.mode === 'sync') return this._readGameSync(f.g, dst, position);
+    return this._readGameAsync(f.g, dst, position);
+  }
+
+  /** Convenience: read(path, offset, length) -> Uint8Array (shorter at EOF). */
+  async readAt(path, offset, length) {
+    const fd = this.open(path);
+    try {
+      const buf = new Uint8Array(Math.max(0, Math.min(length, this.fstat(fd).size - offset)));
+      const n = await this.read(fd, buf, offset);
+      return buf.subarray(0, n);
+    } finally { this.close(fd); }
+  }
+
+  /** Sync twin of readAt (sync mode, or cached data in async mode). */
+  readAtSync(path, offset, length) {
+    const fd = this.open(path);
+    try {
+      const buf = new Uint8Array(Math.max(0, Math.min(length, this.fstat(fd).size - offset)));
+      const n = this.readSync(fd, buf, offset);
+      return buf.subarray(0, n);
+    } finally { this.close(fd); }
+  }
+
+  /** Load the blocks of a range into the cache (async mode), so later readSync calls hit. */
+  async prefetch(path, offset, length) {
+    const r = this._resolve(path);
+    const g = this.game.get(r.key);
+    if (!g || !this.cache) return;
+    const span = blockSpan(offset, length, g.size, this.blockSize);
+    await this._fillAsync(g, this.cache.missing(g.id, span));
+  }
+
+  _readGameSync(g, dst, position) {
+    const span = blockSpan(position, dst.length, g.size, this.blockSize);
+    if (!span) return 0;
+    if (!this.cache || this.cache.shouldBypass(span)) {
+      if (this.mode !== 'sync') throw new NeedsAsync();
+      if (this.cache) this.cache.stats.bypass++;
+      return syncReadFull(g, dst.subarray(0, span.end - span.start), span.start);
+    }
+    const missing = this.cache.missing(g.id, span);
+    if (missing.length) {
+      if (this.mode !== 'sync') throw new NeedsAsync();
+      this.cache.stats.misses += missing.length;
+      for (const i of missing) {
+        const { start, end } = blockBounds(i, g.size, this.blockSize);
+        const b = new Uint8Array(end - start);
+        syncReadFull(g, b, start);
+        this.cache.put(g.id, i, b);
+      }
+    } else this.cache.stats.hits++;
+    return this.cache.copyOut(g.id, span, dst);
+  }
+
+  async _readGameAsync(g, dst, position) {
+    const span = blockSpan(position, dst.length, g.size, this.blockSize);
+    if (!span) return 0;
+    if (!this.cache || this.cache.shouldBypass(span)) {
+      if (this.cache) this.cache.stats.bypass++;
+      const b = new Uint8Array(await g.file.slice(span.start, span.end).arrayBuffer());
+      dst.set(b);
+      return b.length;
+    }
+    const missing = this.cache.missing(g.id, span);
+    if (missing.length) await this._fillAsync(g, missing);
+    else this.cache.stats.hits++;
+    return this.cache.copyOut(g.id, span, dst);
+  }
+
+  async _fillAsync(g, missing) {
+    if (!missing.length) return;
+    this.cache.stats.misses += missing.length;
+    // Fetch runs of adjacent missing blocks with one slice each.
+    let i = 0;
+    while (i < missing.length) {
+      let j = i;
+      while (j + 1 < missing.length && missing[j + 1] === missing[j] + 1) j++;
+      const start = blockBounds(missing[i], g.size, this.blockSize).start;
+      const end = blockBounds(missing[j], g.size, this.blockSize).end;
+      const buf = new Uint8Array(await g.file.slice(start, end).arrayBuffer());
+      for (let k = i; k <= j; k++) {
+        const b = blockBounds(missing[k], g.size, this.blockSize);
+        this.cache.put(g.id, missing[k], buf.slice(b.start - start, b.end - start));
+      }
+      i = j + 1;
+    }
+  }
+
+  // ------------------------------------------------------------ writes (user area only)
+
+  writeSync(fd, src, position) {
+    const f = this._fd(fd);
+    if (f.kind === 'game') throw new VfsError('EACCES', `imported files are read-only: ${f.g.name}`);
+    if (!f.write) throw new VfsError('EACCES', `fd ${fd} was opened without write access`);
+    const n = f.node;
+    const end = position + src.length;
+    ensureCapacity(n, end);
+    if (position > n.length) n.data.fill(0, n.length, position);
+    n.data.set(src, position);
+    if (end > n.length) n.length = end;
+    n.mtime = Date.now();
+    this._markDirty(f.key);
+    return src.length;
+  }
+
+  /** Async alias, for symmetry with read(). */
+  async write(fd, src, position) { return this.writeSync(fd, src, position); }
+
+  /** SetEndOfFile. */
+  truncate(fd, size) {
+    const f = this._fd(fd);
+    if (f.kind === 'game') throw new VfsError('EACCES', `imported files are read-only: ${f.g.name}`);
+    if (!f.write) throw new VfsError('EACCES', `fd ${fd} was opened without write access`);
+    ensureCapacity(f.node, size);
+    if (size > f.node.length) f.node.data.fill(0, f.node.length, size);
+    f.node.length = size;
+    this._markDirty(f.key);
+  }
+
+  /** Whole-file convenience for the HLE and the settings page. */
+  writeFile(path, bytes) {
+    const fd = this.open(path, { write: true, create: true, truncate: true });
+    try { this.writeSync(fd, bytes, 0); } finally { this.close(fd); }
+  }
+
+  /** DeleteFileA. Only user-area files; imported ones give EACCES. */
+  unlink(path) {
+    const r = this._resolve(path);
+    const node = this.user.get(r.key);
+    if (!node) {
+      if (this.game.has(r.key)) throw new VfsError('EACCES', `imported files are read-only: ${path}`);
+      throw new VfsError('ENOENT', `no such file: ${path}`);
+    }
+    if (node.isDir) throw new VfsError('EISDIR', `is a folder: ${path}`);
+    this.user.delete(r.key);
+    this.dirty.delete(r.key);
+    this.deleted.set(r.key, this._userParts(r.key, node.name));
+    this._scheduleFlush();
+  }
+
+  /** MoveFileA within the user area. */
+  rename(from, to, { replace = false } = {}) {
+    const a = this._resolve(from);
+    const b = this._resolve(to);
+    const node = this.user.get(a.key);
+    if (!node) throw new VfsError(this.game.has(a.key) ? 'EACCES' : 'ENOENT', `cannot move ${from}`);
+    if (node.isDir) throw new VfsError('EACCES', 'moving folders is not supported');
+    if (this.game.has(b.key)) throw new VfsError('EACCES', `imported files are read-only: ${to}`);
+    if (this.user.has(b.key) && !replace) throw new VfsError('EEXIST', `already exists: ${to}`);
+    const pkey = this._parentKey(b.key);
+    if (pkey === null || !this._isDirKey(pkey)) throw new VfsError('ENOTDIR', `folder does not exist for ${to}`);
+    this._mirrorDir(pkey, b);
+    const oldParts = this._userParts(a.key, node.name);
+    this.user.delete(a.key);
+    this.dirty.delete(a.key);
+    this.deleted.set(a.key, oldParts);
+    node.name = b.rel[b.rel.length - 1];
+    this.user.set(b.key, node);
+    this.deleted.delete(b.key);
+    this._markDirty(b.key);
+  }
+
+  /** CreateDirectoryA (the game itself never calls it; the HLE may). */
+  mkdir(path) {
+    const r = this._resolve(path);
+    if (this.stat(path)) throw new VfsError('EEXIST', `already exists: ${path}`);
+    const pkey = this._parentKey(r.key);
+    if (pkey === null || !this._isDirKey(pkey)) throw new VfsError('ENOTDIR', `parent folder missing: ${path}`);
+    this._mkdirUser([r.mount.dir, ...r.rel]);
+  }
+
+  _mkdirUser(parts) {
+    for (let i = 1; i <= parts.length; i++) {
+      const key = foldCase(parts.slice(0, i).join('/'));
+      if (!this.user.has(key)) {
+        this.user.set(key, { name: parts[i - 1], isDir: true, data: null, length: 0, mtime: Date.now() });
+        this.deleted.delete(key);
+        this._markDirty(key);
+      }
+    }
+  }
+
+  /** Make sure a folder that exists only in the imported tree also exists in the user area. */
+  _mirrorDir(pkey, r) {
+    if (this.user.has(pkey)) return;
+    // Recover original-case names for the parent chain.
+    const parts = [r.mount.dir, ...r.rel.slice(0, -1)];
+    this._mkdirUser(parts);
+  }
+
+  _userParts(key, name) {
+    // Original-case path for a user key: rebuild from the parent nodes.
+    const segs = key.split('/');
+    const out = [];
+    for (let i = 1; i < segs.length; i++) {
+      const n = this.user.get(segs.slice(0, i).join('/'));
+      out.push(n ? n.name : segs[i - 1]);
+    }
+    out.push(name);
+    return out;
+  }
+
+  // ------------------------------------------------------------ persistence
+
+  _markDirty(key) { this.dirty.add(key); this._scheduleFlush(); }
+
+  _scheduleFlush() {
+    if (this.autoFlushMs === null || this.closed || this._flushTimer) return;
+    if (this.dirty.size === 0 && this.deleted.size === 0) return;
+    this._flushTimer = setTimeout(() => { this._flushTimer = null; this.flush().catch((e) => this.info.warnings.push(`flush failed: ${e.message}`)); }, this.autoFlushMs);
+  }
+
+  /**
+   * Write the user area's changes to OPFS. Safe to call at any time; calls
+   * are serialised. Hosts that never return to the event loop (a busy sync
+   * Worker) must call this themselves at yield points (frame boundaries).
+   */
+  flush() {
+    this._flushChain = this._flushChain.then(() => this._flushNow());
+    return this._flushChain;
+  }
+
+  async _flushNow() {
+    if (this.dirty.size === 0 && this.deleted.size === 0) return;
+    const userRoot = await getDir(this.root, [USER_DIR], { create: true });
+    const deleted = [...this.deleted.values()];
+    this.deleted.clear();
+    for (const parts of deleted) {
+      const dir = await getDir(userRoot, parts.slice(0, -1));
+      if (dir) await removeIfExists(dir, parts[parts.length - 1], { recursive: true });
+    }
+    const keys = [...this.dirty].sort((a, b) => a.split('/').length - b.split('/').length);
+    this.dirty.clear();
+    for (const key of keys) {
+      const node = this.user.get(key);
+      if (!node) continue;
+      const parts = this._userParts(key, node.name);
+      if (node.isDir) { await getDir(userRoot, parts, { create: true }); continue; }
+      const dir = await getDir(userRoot, parts.slice(0, -1), { create: true });
+      try {
+        this.info.userWriteMethod = await writeWholeFile(dir, node.name, node.data.subarray(0, node.length));
+      } catch (e) {
+        this.dirty.add(key); // retry next time
+        throw e;
+      }
+    }
+  }
+
+  /** Export the user area as a zip (Uint8Array). Paths look like "ReACT/replay/vs00_0.rpd". */
+  exportUserZip() {
+    const files = [];
+    for (const [key, n] of [...this.user].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+      const path = this._userParts(key, n.name).join('/');
+      files.push(n.isDir ? { path: path + '/', data: null, mtime: new Date(n.mtime) } : { path, data: n.data.subarray(0, n.length), mtime: new Date(n.mtime) });
+    }
+    return writeZip(files);
+  }
+
+  /**
+   * Import a zip into the user area (async: deflate needs DecompressionStream).
+   * Every entry must sit under a mount folder (ReACT/ or MeltyBlood/); the
+   * whole zip is rejected otherwise, before anything is written. With
+   * replace=true the user area is emptied first. Returns the imported paths.
+   */
+  async importUserZip(bytes, { replace = false } = {}) {
+    const entries = await readZip(bytes);
+    const mountDirs = new Map(this.mounts.map((m) => [foldCase(m.dir), m.dir]));
+    const bad = entries.filter((e) => !mountDirs.has(foldCase(e.path.split('/')[0])));
+    if (bad.length) throw new ZipError(`zip entries outside ${[...mountDirs.values()].join('/, ')}/: ${bad.slice(0, 5).map((e) => e.path).join(', ')}`);
+    for (const e of entries) {
+      const parts = e.path.replace(/\/$/, '').split('/');
+      const key = foldCase(parts.join('/'));
+      if (this.game.has(key)) throw new ZipError(`zip would replace an imported file: ${e.path}`);
+    }
+    if (replace) {
+      for (const [key, n] of this.user) this.deleted.set(key, this._userParts(key, n.name));
+      this.user.clear();
+      this.dirty.clear();
+    }
+    const done = [];
+    for (const e of entries) {
+      const parts = e.path.replace(/\/$/, '').split('/');
+      parts[0] = mountDirs.get(foldCase(parts[0]));
+      if (e.isDir) { this._mkdirUser(parts); continue; }
+      this._mkdirUser(parts.slice(0, -1));
+      const key = foldCase(parts.join('/'));
+      const existing = this.user.get(key);
+      if (existing && existing.isDir) throw new ZipError(`zip file collides with a folder: ${e.path}`);
+      this.user.set(key, { name: existing ? existing.name : parts[parts.length - 1], isDir: false, data: e.data, length: e.data.length, mtime: Date.now() });
+      this.deleted.delete(key);
+      this._markDirty(key);
+      done.push(parts.join('/'));
+    }
+    for (const mt of this.mounts) if (foldCase(mt.dir) === 'react') this._mkdirUser([mt.dir, 'replay']);
+    await this.flush();
+    return done;
+  }
+
+  /** Flush and release the sync access handles. */
+  async unmount() {
+    if (this._flushTimer) { clearTimeout(this._flushTimer); this._flushTimer = null; }
+    await this.flush();
+    this.closed = true;
+    for (const g of this.game.values()) if (g.ah) { try { g.ah.close(); } catch {} g.ah = null; }
+    this.fds.clear();
+    if (this.cache) this.cache.clear();
+  }
+}
+
+function readUser(node, dst, position) {
+  if (position >= node.length) return 0;
+  const n = Math.min(dst.length, node.length - position);
+  dst.set(node.data.subarray(position, position + n));
+  return n;
+}
+
+function ensureCapacity(node, size) {
+  if (node.data.length >= size) return;
+  const cap = Math.max(size, Math.min(node.data.length * 2 || 4096, size + (16 << 20)));
+  const d = new Uint8Array(cap);
+  d.set(node.data.subarray(0, node.length));
+  node.data = d;
+}
+
+function syncReadFull(g, dst, at) {
+  let done = 0;
+  while (done < dst.length) {
+    const n = g.ah.read(dst.subarray(done), { at: at + done });
+    if (n <= 0) break;
+    done += n;
+  }
+  return done;
+}
+
+async function listTreeWithDirs(dir, parts = []) {
+  const out = [];
+  for await (const [name, h] of dir.entries()) {
+    const p = [...parts, name];
+    if (h.kind === 'directory') { out.push({ parts: p, isDir: true }); out.push(...(await listTreeWithDirs(h, p))); }
+    else out.push({ parts: p, isDir: false, handle: h });
+  }
+  return out;
+}
