@@ -263,7 +263,7 @@ They cover:
 
 **Browser tests** run on real OPFS with synthetic fixtures. They cover:
 
-- the import, resume, cancel, a killed worker, corrupt and mismatching files;
+- the import from `File`s and from directory handles, resume, cancel, a killed worker, corrupt and mismatching files;
 - the page driven through its test hook;
 - both VFS modes and lock behaviour;
 - the re-hash;
