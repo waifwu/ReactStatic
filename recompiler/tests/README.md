@@ -41,8 +41,21 @@ A test is a **snippet**: a few x86 instructions in Intel syntax, run for many **
 Both sides read the same case file on stdin and write results in the same format (`harness/layout.h`). The snippet's checker compares the two:
 
 - Registers and the data block must be equal.
-- **Flags:** most snippets are wrapped in `push [FLAGS_IN]; popfd … pushfd; pop [FLAGS_OUT]`, so the input flags are random and all six arithmetic flags are live at the end. Only the flags the SDM defines for that instruction and those inputs are compared (for example not AF after `and`, OF after a shift by more than 1, or any flag after `div`). Snippets without the wrapper leave no flag live, which exercises the liveness pass.
+- **Flags:** most snippets are wrapped in `push [FLAGS_IN]; popfd … pushfd; pop [FLAGS_OUT]`, so the input flags are random and all six arithmetic flags are live at the end. Only the flags the SDM defines for that instruction and those inputs are compared (table below). Snippets without the wrapper leave no flag live, which exercises the liveness pass.
 - **x87:** the snippet takes `fnstsw` right after the instruction, stores the result as m32 and m64, then saves the whole state with `fnsave`. Compared are the stores, the control word, TOP, the condition codes the SDM defines for that instruction, and each ST(i) the oracle's tag word marks valid, as 80 bits. A difference is put into a named class (`cases/x87.py`). At 24- and 53-bit precision with round-to-nearest, any difference outside the universal classes (NaN sign, exponent range) is a failure.
+
+Flags not compared because the SDM leaves them undefined (`cases/int_ops.py`, `cases/flags_opt.py`):
+
+| Instruction | Undefined |
+|---|---|
+| `and`, `or`, `xor`, `test` | AF |
+| `mul`, `imul` | SF, ZF, AF, PF |
+| `div`, `idiv` | all six |
+| `shl`, `sal`, `shr`, `sar` | none if the masked count is 0; otherwise AF, OF unless the count is 1, CF of `shl`/`shr` when the count ≥ the operand size |
+| `rol`, `ror`, `rcl`, `rcr` | OF unless the masked count is 1 |
+| `shld`, `shrd` | AF, OF unless the count is 1 |
+
+Condition-code tests skip conditions that read a flag the setter leaves undefined (for example `jl` after `shr eax,3`).
 
 ### Groups (`cases/`)
 
@@ -53,11 +66,13 @@ Both sides read the same case file on stdin and write results in the same format
 | `flags_opt` | Fused jcc/setcc for every setter form and all 16 conditions, with flags live or dead; consumers reading flag locals or at join points; two consumers of one setter; inc/dec mixing a new ZF with an old CF; zero-count shifts; flags handed back through `ret` (including through a tail call); multi-word idioms; loop counters set dozens of x87 instructions before their branch |
 | `strings` | movs/stos/lods/scas/cmps at all sizes; no prefix, rep, repe or repne; DF clear or set; counts from 0; overlapping copies; strlen/memcpy/memmove/memset/memcmp shapes |
 | `control` | Direct and indirect calls, `ret imm16`, jump tables (cmp/ja, and-mask, byte index), jecxz, tail jumps, recursion, fs-relative forms |
-| `x87` | Every x87 form under all 12 control words; comparison idioms (`fnstsw ax; test ah,…`, `sahf`); state instructions; regression tests for the fixed bugs; sweeps of the transcendentals over game-range inputs (128 per execution), measured at m80, m64 and m32 |
+| `x87` | Every x87 form under all 12 control words; comparison idioms (`fnstsw ax; test ah,…`, `sahf`); state instructions; regression tests for the fixed bugs; sweeps of the transcendentals over game-range inputs (128 per execution), measured at m80, m64 and m32, plus how often a truncating (`_ftol`), rounding or sign-testing consumer would see a different value. With `mbr.exe` present it also sweeps `int(A*sin(k*step))` exactly as the game's nine `fsin`→`_ftol` sites compute it, for every k in [−65536, 65536); the step and amplitudes are read from the exe at run time and are not stored in the tests |
 
 ### Coverage
 
 The runner regenerates `out/inventory/` with `tools/inventory.py`, which counts the operand form (`mbrecomp/forms.py`) of every instruction in every lifted function of `mbr.exe`. It then compares those forms with the forms in the test image. A form that is neither tested nor listed in `untested.txt` (with a reason) fails the run. Today: 341 forms, 338 tested, 3 listed (`cpuid`, `rdtsc`, `out`).
+
+The run also compares how the lifter evaluates each condition (`mbrecomp/forms.py` `flag_consumer_keys`). Every *fused* kind in the exe (setter form × jcc/setcc × condition, 273 today) must occur in the tests, or the run fails. For conditions that read flag locals, it only reports how many have the same nearest writer in the tests; the writers' flags are computed through the general path that `int_ops` checks for every form.
 
 The suite does not cover these paths: calls through the IAT (`CALL_IMPORT`, `call/jmp dword ptr [IAT]`; the form `call m32` is tested via a non-IAT pointer), `jump_indirect`/`call_indirect` into HLE thunks, and threads. The start-up run (`make run`) and its trace comparison exercise them.
 

@@ -164,3 +164,37 @@ class FSave:
 
     def depth(self):
         return sum(1 for i in range(8) if self.valid(i))
+
+
+def f80_trunc(v):
+    """Integer part toward zero of a finite extended value (None if not finite)."""
+    if not v.is_finite:
+        return None
+    sh = (v.exp if v.exp else 1) - 16383 - 63
+    n = v.man << sh if sh >= 0 else v.man >> -sh
+    return -n if v.sign else n
+
+
+def f80_round(v):
+    """Nearest integer, ties to even (None if not finite)."""
+    if not v.is_finite:
+        return None
+    sh = (v.exp if v.exp else 1) - 16383 - 63
+    if sh >= 0:
+        n = v.man << sh
+    else:
+        k = -sh
+        n = v.man >> k
+        rem = v.man & ((1 << k) - 1) if k < 200 else v.man
+        half = 1 << (k - 1) if k < 200 else None
+        if half is not None and (rem > half or (rem == half and n & 1)):
+            n += 1
+    return -n if v.sign else n
+
+
+def f80_sign(v):
+    if v.is_nan:
+        return 2
+    if v.exp == 0 and v.man == 0:
+        return 0
+    return -1 if v.sign else 1

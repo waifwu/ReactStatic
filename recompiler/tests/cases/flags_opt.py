@@ -48,6 +48,7 @@ SETTERS = [
     ('test r16,imm16', 'test ax, 0x8001', NOAF), ('test r8,same', 'test al, al', NOAF),
     ('test r8,imm8', 'test al, 0x81', NOAF), ('test r8h,imm8', 'test ah, 0x41', NOAF),
     ('test r8h,same', 'test ah, ah', NOAF), ('test r8,r8', 'test al, bl', NOAF), ('test r8,r8h', 'test al, bh', NOAF),
+    ('test r8h,r8', 'test ah, bl', NOAF),
     ('test m8,imm8', 'test %s, 0x80' % M8, NOAF), ('test m8,r8', 'test %s, bl' % M8, NOAF),
     ('test m16,imm16', 'test %s, 0x8000' % M16, NOAF), ('test m32,r32', 'test %s, ebx' % M32, NOAF),
     ('test m32,imm32', 'test %s, 0x80000000' % M32, NOAF),

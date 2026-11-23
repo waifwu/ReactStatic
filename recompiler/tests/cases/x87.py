@@ -18,7 +18,7 @@ import struct
 
 from lib.harness import Snippet, DATA, XOUT, FPU_OUT, FLAGS_IN, ARITH, check_int
 from lib.fp import (F80, FSave, cw, ulp80, ulp_double, ulp_float, is_nan64, is_nan32, double_bits, f32_bits,
-                    bits_double)
+                    bits_double, f80_trunc, f80_round, f80_sign)
 
 CWA = DATA + 0x08
 A, B, C = DATA + 0x10, DATA + 0x18, DATA + 0x20
@@ -259,9 +259,26 @@ def sweep_check(snip, inp, o, l):
     if o.status != l.status:
         return ('fail', 'status oracle=%d lifted=%d' % (o.status, l.status))
     st = SWEEP_STATS.setdefault(snip.meta['key'], {'n': 0, 'f80': 0, 'f64': 0, 'f32': 0, 'u64': 0, 'u32': 0,
-                                                    'u80': 0.0, 'u80sum': 0.0, 'ex': None})
+                                                    'u80': 0.0, 'u80sum': 0.0, 'ex': None, 'trunc': 0, 'round': 0,
+                                                    'sign': 0, 'flip_ex': None})
     base = SW_OUT - DATA
     bad = 0
+    if snip.meta.get('ftol'):
+        st['ftol'] = True
+        for k in range(SWEEP_N):
+            p = base + 24 * k
+            st['n'] += 1
+            ob, lb = o.mem[p:p + 18], l.mem[p:p + 18]
+            if ob[0:10] != lb[0:10]:
+                st['f80'] += 1
+            if ob[10:18] != lb[10:18]:
+                bad += 1
+                st['trunc'] += 1
+                if st['flip_ex'] is None:
+                    kk = struct.unpack_from('<i', o.mem, SW_IN - DATA + 16 * k)[0]
+                    st['flip_ex'] = 'k=%d: x87 %r -> %d, lifted %r -> %d' % (
+                        kk, F80(ob[0:10]), struct.unpack('<q', ob[10:18])[0], F80(lb[0:10]), struct.unpack('<q', lb[10:18])[0])
+        return ('known', snip.meta['cls'], '%d of %d truncations differ' % (bad, SWEEP_N)) if bad else None
     for k in range(SWEEP_N):
         p = base + 24 * k
         ob, lb = o.mem[p:p + 22], l.mem[p:p + 22]
@@ -276,6 +293,13 @@ def sweep_check(snip, inp, o, l):
             if u is not None:
                 st['u80'] = max(st['u80'], u)
                 st['u80sum'] += u
+            # what a truncating (_ftol), rounding (fistp) or sign-testing consumer would see
+            ft, fr, fs = f80_trunc(a80) != f80_trunc(b80), f80_round(a80) != f80_round(b80), f80_sign(a80) != f80_sign(b80)
+            st['trunc'] += ft
+            st['round'] += fr
+            st['sign'] += fs
+            if (ft or fr or fs) and st['flip_ex'] is None:
+                st['flip_ex'] = 'input %s: %r / %r' % (o.mem[SW_IN - DATA + 16 * k:SW_IN - DATA + 16 * k + 16].hex(), a80, b80)
         a64, b64 = struct.unpack('<Q', ob[10:18])[0], struct.unpack('<Q', lb[10:18])[0]
         if a64 != b64 and not (is_nan64(a64) and is_nan64(b64)):
             st['f64'] += 1
@@ -600,7 +624,67 @@ def make(rng):
         S.append(sweep('pow x^y (fyl2x f2xm1 fscale)', ['fld qword ptr [esi+8]', 'fld qword ptr [esi]'],
                        ['fyl2x', 'fld st(0)', 'frndint', 'fsub st(1), st', 'fxch st(1)', 'f2xm1', 'fld1', 'faddp st(1), st',
                         'fscale', 'fstp st(1)'], g_2f64(pow_pair), pc, rng, n_sw))
+        # structured angles where exact-integer results arise: degrees and 2*pi*k/2^n, computed in a
+        # register (fild k; fmul m64 step) or loaded as m32, times integer radii (fimul)
+        def deg(r):
+            if r.random() < 0.5:
+                k, step = r.randint(-720, 720), math.pi / 180
+            else:
+                n = r.choice((6, 8, 10, 12, 16))
+                k, step = r.randrange(0, 1 << n), 2 * math.pi / (1 << n)
+            return struct.pack('<iid', k, r.randint(1, 1000), step)
+
+        def deg32(r):
+            k, rad, step = struct.unpack('<iid', deg(r))
+            return fbytes(k * step) + struct.pack('<i', rad) + b'\0' * 8
+        for opn in ('fsin', 'fcos'):
+            S.append(sweep('%s(k*step) * int r' % opn, ['fild dword ptr [esi]', 'fmul qword ptr [esi+8]'],
+                           [opn, 'fimul dword ptr [esi+4]'], deg, pc, rng, nt))
+            S.append(sweep('%s(m32 angle) * int r' % opn, ['fld dword ptr [esi]'], [opn, 'fimul dword ptr [esi+4]'],
+                           deg32, pc, rng, nt))
+    S += game_shape_sweeps(rng)
     return S
+
+
+def game_shape_sweeps(rng):
+    """int(A * sin(k * step)) exactly as mbr.exe computes it at its nine fsin -> _ftol sites
+    (fild k; fmul m32 step; fsin; fmul m64 A; _ftol), for every k in [-65536, 65536). The step
+    (0x473348) and amplitudes (0x473350/58/70, 0x473408/10) are read from the user's exe at run
+    time, so nothing derived from the game is stored in the tests; skipped without the exe."""
+    from lib.harness import game_exe, Input
+    exe = game_exe()
+    if not exe:
+        return []
+    sys_path_added = False
+    from mbrecomp.pe import load_pe
+    pe = load_pe(exe)
+    step = pe.bytes_at(0x473348, 4)
+    amps = [(a, pe.bytes_at(a, 8)) for a in (0x473350, 0x473358, 0x473370, 0x473408, 0x473410)]
+    out = []
+    for pc in (53, 24):
+        for addr, amp in amps:
+            lines = ['fninit', 'fldcw word ptr ds:[%#x]' % CWA, 'mov esi, %#x' % SW_IN, 'mov edi, %#x' % SW_OUT,
+                     'mov ecx, %d' % SWEEP_N, '{L}l:', 'fild dword ptr [esi]', 'fmul dword ptr ds:[%#x]' % (DATA + 0x10),
+                     'fsin', 'fmul qword ptr ds:[%#x]' % (DATA + 0x18), 'fld st(0)', 'fstp tbyte ptr [edi]',
+                     # _ftol: truncate through fistp under round-toward-zero
+                     'fnstcw word ptr ds:[%#x]' % (DATA + 0x20), 'mov ax, word ptr ds:[%#x]' % (DATA + 0x20), 'or ah, 0xc',
+                     'mov word ptr ds:[%#x], ax' % (DATA + 0x22), 'fldcw word ptr ds:[%#x]' % (DATA + 0x22),
+                     'fistp qword ptr [edi+10]', 'fldcw word ptr ds:[%#x]' % (DATA + 0x20),
+                     'add esi, 16', 'add edi, 24', 'dec ecx', 'jnz {L}l', 'ret']
+            ins = []
+            for base in range(-65536, 65536, SWEEP_N):
+                m = bytearray(SW_MEM)
+                m[0:4] = struct.pack('<I', 0x202)
+                m[8:10] = struct.pack('<H', cw(pc, 0))
+                m[0x10:0x14] = step
+                m[0x18:0x20] = amp
+                for j in range(SWEEP_N):
+                    m[0x100 + 16 * j:0x104 + 16 * j] = struct.pack('<i', base + j)
+                ins.append(Input([0] * 8, m, {'pc': pc, 'rc': 0}))
+            key = 'game int(A*sin(k*step)) A@%#x PC%d' % (addr, pc)
+            out.append(Snippet('x87/sweep %s' % key, 'x87', lines, ins, SW_MEM, wrap=False, check=sweep_check,
+                               meta={'key': key, 'exact': False, 'cls': TRANS, 'ftol': True}))
+    return out
 
 
 def summarize(sel):
@@ -616,20 +700,28 @@ def summarize(sel):
         out.append('')
     if not SWEEP_STATS:
         return out
-    out += ['  %-34s %8s %9s %24s %30s' % ('sweep (instruction, precision)', 'values', 'm80 diff', 'm64 diff: rate, max ulp',
-                                          'm32 diff: rate, max ulp, 95% bound')]
+    out += ['  %-34s %8s %9s %24s %30s  %s' % ('sweep (instruction, precision)', 'values', 'm80 diff', 'm64 diff: rate, max ulp',
+                                              'm32 diff: rate, max ulp, 95% bound', 'flips: trunc round sign')]
     for key in sorted(SWEEP_STATS):
         st = SWEEP_STATS[key]
         n = st['n']
         if not n:
             continue
         b32 = (3.0 / n) if st['f32'] == 0 else None
-        out.append('  %-34s %8d %8.2f%% %15.4f%% %6d %15.5f%% %3d %s' % (
+        if st.get('ftol'):
+            out.append('  %-34s %8d %8.2f%% %24s %30s  %5d   (truncated results that differ; 95%% bound %s)' % (
+                key, n, 100.0 * st['f80'] / n, 'n/a', 'n/a', st['trunc'],
+                '< %.4f%%' % (300.0 / n) if st['trunc'] == 0 else '%.4f%%' % (100.0 * st['trunc'] / n)))
+            continue
+        out.append('  %-34s %8d %8.2f%% %15.4f%% %6d %15.5f%% %3d %-9s  %5d %5d %5d' % (
             key, n, 100.0 * st['f80'] / n, 100.0 * st['f64'] / n, st['u64'], 100.0 * st['f32'] / n, st['u32'],
-            ('< %.4f%%' % (100 * b32)) if b32 is not None else ''))
+            ('< %.4f%%' % (100 * b32)) if b32 is not None else '', st['trunc'], st['round'], st['sign']))
     out.append('  (m80 diff: lifted 80-bit result != oracle; max m80 distance in 64-bit-mantissa ulps:')
     out.append('   ' + ', '.join('%s %.3g' % (k, SWEEP_STATS[k]['u80']) for k in sorted(SWEEP_STATS)) + ')')
     ex = [(k, SWEEP_STATS[k]['ex']) for k in sorted(SWEEP_STATS) if SWEEP_STATS[k]['ex']]
     for k, e in ex[:12]:
         out.append('  first m32 difference, %s: %s' % (k, e))
+    for k in sorted(SWEEP_STATS):
+        if SWEEP_STATS[k]['flip_ex']:
+            out.append('  first integer/sign flip, %s: %s' % (k, SWEEP_STATS[k]['flip_ex']))
     return out

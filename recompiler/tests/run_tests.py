@@ -91,7 +91,20 @@ def coverage(prog, out_dir, log):
         log('  untested: %-28s %5d sites  %s' % (form, n, why))
     for form, n in missing:
         log('  MISSING:  %-28s %5d sites' % (form, n))
-    return len(missing)
+    # how the lifter evaluates each condition: fused (setter form x condition) must all be tested
+    inv_c = json.load(open(inv_path)).get('consumers', {})
+    tc = prog['consumers']
+    fused = [k for k in inv_c if k.startswith('fused')]
+    miss_f = sorted(k for k in fused if k not in tc)
+    loc = [k for k in inv_c if k.startswith('locals')]
+    miss_l = sorted(k for k in loc if k not in tc)
+    log('coverage: %d fused condition kinds (setter form x jcc/setcc x cc) in the exe: %d tested, %d MISSING' %
+        (len(fused), len(fused) - len(miss_f), len(miss_f)))
+    for k in miss_f:
+        log('  MISSING:  %s  (%d sites)' % (k, inv_c[k]['sites']))
+    log('coverage: %d flag-local condition kinds in the exe, %d with the same nearest writer in the tests (informational;'
+        ' every writer form computes its flags through the general path that int_ops checks)' % (len(loc), len(loc) - len(miss_l)))
+    return len(missing) + len(miss_f)
 
 
 def main(argv=None):

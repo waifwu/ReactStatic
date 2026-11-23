@@ -32,7 +32,7 @@ import iced_x86 as X  # noqa: E402
 from mbrecomp.pe import load_pe  # noqa: E402
 from mbrecomp.__main__ import LiftContext, discover_program, compute_ret_flags  # noqa: E402
 from mbrecomp.lift import FuncLifter, CC_OF, CC_FLAGS, ARITH, Unsupported  # noqa: E402
-from mbrecomp.forms import form_key, mnem, is_x87  # noqa: E402
+from mbrecomp.forms import form_key, mnem, is_x87, flag_consumer_keys  # noqa: E402
 
 M = X.Mnemonic
 FC = X.FlowControl
@@ -49,6 +49,27 @@ X87_CATEGORIES = {
     'state save/restore': {M.FNSAVE, M.FSAVE, M.FRSTOR, M.FNSTENV, M.FLDENV, M.FNINIT, M.FINIT},
     'stack pointer': {M.FINCSTP, M.FDECSTP, M.FFREE},
 }
+
+
+def first_consumer(seq):
+    """Coarse class of the first instruction after a transcendental that turns x87 values into
+    something observable: a store (m32/m64/m80), an integer conversion (fist*, call to _ftol),
+    a comparison, a return, a call, or a branch."""
+    for ins in seq:
+        m = ins.mnemonic
+        if m in (M.FST, M.FSTP) and ins.op0_kind == X.OpKind.MEMORY:
+            return {MS.FLOAT32: 'store m32', MS.FLOAT64: 'store m64', MS.FLOAT80: 'store m80'}.get(ins.memory_size, 'store ?')
+        if m in (M.FIST, M.FISTP):
+            return 'fist/fistp'
+        if m in (M.FCOM, M.FCOMP, M.FCOMPP, M.FUCOM, M.FUCOMP, M.FUCOMPP, M.FTST, M.FICOM, M.FICOMP):
+            return 'compare'
+        if ins.flow_control == FC.CALL:
+            return 'call _ftol (truncate)' if ins.near_branch_target == 0x468810 else 'call %#x' % ins.near_branch_target
+        if ins.flow_control == FC.RETURN:
+            return 'return in ST0'
+        if ins.flow_control in (FC.CONDITIONAL_BRANCH, FC.UNCONDITIONAL_BRANCH, FC.INDIRECT_BRANCH, FC.INDIRECT_CALL):
+            return 'branch (not followed)'
+    return 'none within 15 instructions'
 
 
 def main(argv=None):
@@ -74,6 +95,8 @@ def main(argv=None):
     x87_fns = set()
     std_sites = []
     ctx_lines = []
+    trans_use = collections.Counter()
+    trans_use_sites = []
     flags_after_call = []
 
     for e in entries:
@@ -104,36 +127,6 @@ def main(argv=None):
                     shift_counts[k][ins.immediate(last)] += 1
             if m == M.STD:
                 std_sites.append((e, a))
-            # flag consumers
-            if m in CC_OF:
-                cc = CC_OF[m]
-                kind = 'jcc' if ins.flow_control == FC.CONDITIONAL_BRANCH else 'setcc'
-                fs = fl.fused_setter.get(a)
-                if fs is not None:
-                    sa, skind = fs
-                    key = 'fused  %-22s -> %s %s' % (form_key(fn.insns[sa]), kind, cc)
-                else:
-                    need = CC_FLAGS[cc]
-                    w = None
-                    cur = a
-                    crossed = False
-                    for _ in range(400):
-                        p = prev.get(cur)
-                        if p is None:
-                            break
-                        if cur in fn.labels:
-                            crossed = True
-                        pi = fn.insns[p]
-                        if pi.flow_control in (FC.CALL, FC.INDIRECT_CALL):
-                            w = 'call'
-                            break
-                        if pi.rflags_modified & need:
-                            w = form_key(pi)
-                            break
-                        cur = p
-                    key = 'locals %-22s -> %s %s%s' % (w or '?', kind, cc, ' (across a label)' if crossed else '')
-                consumers[key][0].add(a)
-                consumers[key][1].add(e)
             # setters whose flags are materialized
             if ins.rflags_modified & ARITH and ins.flow_control == FC.NEXT:
                 need = fl.need_flags(a) & ins.rflags_modified & ARITH
@@ -150,6 +143,9 @@ def main(argv=None):
                     x87['80-bit or int64 memory'][e].add(k)
         for a, (t, bits) in fl.flags_after_call.items():
             flags_after_call.append((e, a, t, fl.flagstr(bits)))
+        for a, key in flag_consumer_keys(fl):
+            consumers[key][0].add(a)
+            consumers[key][1].add(e)
         # x87 contexts: what feeds each fldcw, what follows each fnstsw, what precedes fild m64
         order = fl.addrs
         for i, a in enumerate(order):
@@ -159,6 +155,11 @@ def main(argv=None):
                 ctx_lines.append((e, a, mnem(ins), [ctx.fmt(fn.insns[b]) for b in order[max(0, i - 6):i + 1]]))
             elif m in (M.FNSTSW, M.FSTSW):
                 ctx_lines.append((e, a, mnem(ins), [ctx.fmt(fn.insns[b]) for b in order[i:i + 4]]))
+            elif m in (M.FSIN, M.FCOS, M.FPTAN, M.FPATAN, M.FSINCOS):
+                nxt = order[i:i + 16]
+                ctx_lines.append((e, a, mnem(ins), [ctx.fmt(fn.insns[b]) for b in nxt]))
+                trans_use[first_consumer([fn.insns[b] for b in nxt[1:]])] += 1
+                trans_use_sites.append((e, a, mnem(ins), first_consumer([fn.insns[b] for b in nxt[1:]])))
 
     os.makedirs(args.out, exist_ok=True)
     out = []
@@ -223,6 +224,12 @@ def main(argv=None):
             chain.append(' '.join('%x' % c for c in sorted(nxt)) or '-')
             lvl = nxt
         out.append('  %#x [%s]  callers: %s' % (e, ','.join(sorted(sources[e])), ' | '.join(chain)))
+    out.append('')
+    out.append('== first consumer after each fsin/fcos/fptan/fpatan (straight-line, up to 15 instructions) ==')
+    for k, v in trans_use.most_common():
+        out.append('%6d  %s' % (v, k))
+    for e, a, m, k in trans_use_sites:
+        out.append('  %#x in %#x: %s -> %s' % (a, e, m, k))
     out.append('')
     out.append('x87-using functions: ' + ' '.join('%x' % e for e in sorted(x87_fns)))
     open(os.path.join(args.out, 'inventory.txt'), 'w').write('\n'.join(out) + '\n')

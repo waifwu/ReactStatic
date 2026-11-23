@@ -115,3 +115,43 @@ def form_key(ins):
     ops = [operand_desc(ins, i) for i in range(ins.op_count)]
     ops = [o for o in ops if o is not None]
     return pre + name + ((' ' + ','.join(ops)) if ops else '')
+
+
+def flag_consumer_keys(fl):
+    """(address, key) for every jcc/setcc of a function, given a FuncLifter on which
+    liveness(), setter sizes and find_fusions() have run (as after lift()). The key says
+    how the lifter evaluates the condition: 'fused  <setter form> -> jcc|setcc <cc>' when
+    it compares the setter's operands directly, or 'locals <nearest writer> -> ...' when it
+    reads flag locals (with ' (across a label)' if a jump target lies in between)."""
+    from .lift import CC_OF, CC_FLAGS
+    fn = fl.fn
+    prev = {a + fn.insns[a].len: a for a in fl.addrs}
+    out = []
+    for a in fl.addrs:
+        ins = fn.insns[a]
+        if ins.mnemonic not in CC_OF:
+            continue
+        cc = CC_OF[ins.mnemonic]
+        kind = 'jcc' if ins.flow_control == X.FlowControl.CONDITIONAL_BRANCH else 'setcc'
+        fs = fl.fused_setter.get(a)
+        if fs is not None:
+            out.append((a, 'fused  %-22s -> %s %s' % (form_key(fn.insns[fs[0]]), kind, cc)))
+            continue
+        need = CC_FLAGS[cc]
+        w, cur, crossed = None, a, False
+        for _ in range(400):
+            p = prev.get(cur)
+            if p is None:
+                break
+            if cur in fn.labels:
+                crossed = True
+            pi = fn.insns[p]
+            if pi.flow_control in (X.FlowControl.CALL, X.FlowControl.INDIRECT_CALL):
+                w = 'call'
+                break
+            if pi.rflags_modified & need:
+                w = form_key(pi)
+                break
+            cur = p
+        out.append((a, 'locals %-22s -> %s %s%s' % (w or '?', kind, cc, ' (across a label)' if crossed else '')))
+    return out
