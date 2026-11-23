@@ -344,7 +344,7 @@ def makefile_flags():
     def expand(s):
         s = s.replace('$(COMMON)', v['COMMON']).replace('$(EXTRA_CFLAGS)', os.environ.get('EXTRA_CFLAGS', ''))
         s = s.replace('-I$(OUT)/gen', '').replace('-Iruntime', '')
-        return s.split()
+        return [t for t in s.split() if '$(' not in t]    # e.g. $(SDL_CFLAGS): not needed for rt.c
     return expand(v['GENFLAGS']), expand(v['RTFLAGS'])
 
 

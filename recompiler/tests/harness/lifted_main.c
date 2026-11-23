@@ -143,6 +143,13 @@ int main(int argc, char **argv)
     return 0;
 }
 
+/* Symbols rt.c may reference on other branches (graphics-hle: guest clock, image
+ * diff, frame hooks, overrides). Weak, so the real ones win if they are linked. */
+__attribute__((weak)) double hle_clock(void) { return 0.0; }
+__attribute__((weak)) int imgdiff_main(int argc, char **argv) { (void)argc; (void)argv; return 1; }
+__attribute__((weak)) void hle_frame_init(void) {}
+__attribute__((weak)) void rt_override(uint32_t a) { (void)a; hle_stop("override called from a test"); }
+
 /* tables.c of the test program provides g_guest_funcs etc.; these satisfy rt.c */
 const ImportDesc g_imports[] = {{0, "", "", 0}};
 const size_t g_import_count = 0;

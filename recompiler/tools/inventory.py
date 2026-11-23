@@ -73,6 +73,7 @@ def main(argv=None):
     x87 = collections.defaultdict(lambda: collections.defaultdict(set))   # category -> fn -> mnemonics
     x87_fns = set()
     std_sites = []
+    ctx_lines = []
     flags_after_call = []
 
     for e in entries:
@@ -149,6 +150,15 @@ def main(argv=None):
                     x87['80-bit or int64 memory'][e].add(k)
         for a, (t, bits) in fl.flags_after_call.items():
             flags_after_call.append((e, a, t, fl.flagstr(bits)))
+        # x87 contexts: what feeds each fldcw, what follows each fnstsw, what precedes fild m64
+        order = fl.addrs
+        for i, a in enumerate(order):
+            ins = fn.insns[a]
+            m = ins.mnemonic
+            if m == M.FLDCW or (m == M.FILD and ins.memory_size == MS.INT64):
+                ctx_lines.append((e, a, mnem(ins), [ctx.fmt(fn.insns[b]) for b in order[max(0, i - 6):i + 1]]))
+            elif m in (M.FNSTSW, M.FSTSW):
+                ctx_lines.append((e, a, mnem(ins), [ctx.fmt(fn.insns[b]) for b in order[i:i + 4]]))
 
     os.makedirs(args.out, exist_ok=True)
     out = []
@@ -200,6 +210,10 @@ def main(argv=None):
         'shift_counts': {k: dict(v) for k, v in shift_counts.items()},
     }
     json.dump(js, open(os.path.join(args.out, 'inventory.json'), 'w'), indent=1, sort_keys=True)
+    with open(os.path.join(args.out, 'x87_contexts.txt'), 'w') as f:
+        f.write('# Instruction context around fldcw, fnstsw and fild m64int (derived from the exe: do not commit)\n')
+        for e, a, m, lines in ctx_lines:
+            f.write('%s at %#x in %#x:\n    %s\n' % (m, a, e, '\n    '.join(lines)))
     print('%d forms, %d consumer contexts; wrote %s' % (len(forms), len(consumers), args.out))
     return 0
 
