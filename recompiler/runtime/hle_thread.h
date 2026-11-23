@@ -10,6 +10,7 @@ uint32_t thr_wait(int target, uint32_t ms);   /* wait for a thread to finish: 0 
 void thr_yield(void);                         /* let ready threads run (frame limiter, Sleep(0)) */
 int thr_current(void);
 int thr_done(int target);
+uint32_t thr_gen(int target);                 /* slot generation (see Thr.gen) */
 uint32_t thr_exit_code(int target);
 void thr_report(FILE *f);
 void thr_dump_states(FILE *f);

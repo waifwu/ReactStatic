@@ -5,10 +5,11 @@
  * use, a GL texture (uploaded at draw time when the CPU copy is dirty) or a GL
  * render target (3D device surfaces; read back on Lock when the GPU copy is newer).
  *
- * The answers to the four enumerations follow the Wine reference run
+ * The four enumerations offer the lists, names and formats of the Wine reference run
  * (port-work/logs/run8_ddraw.log and the reference Debug.txt): a 1470x956 32-bit
  * XRGB desktop, the three Wine D3D7 devices, D16/D32 Z formats, and the 14 texture
- * formats in Wine's order. The game picks the T&L HAL device, a windowed
+ * formats in Wine's order. The D3DDEVICEDESC7 capability bits and the device
+ * description strings are this HLE's own choice; the trace does not show them. The game picks the T&L HAL device, a windowed
  * DDSCL_NORMAL cooperative level and a 640x480 offscreen 3D render target. */
 #include "hle.h"
 #include "layout.h"
@@ -469,8 +470,9 @@ static uint32_t dds_Blt(HleCtx *c)
         return DD_OK;
     }
     if (!si) {
-        hle_log("  Blt flags %08x without a source: not handled\n", flags);
-        return DD_OK;
+        char why[100];
+        snprintf(why, sizeof why, "IDirectDrawSurface::Blt flags %08x without a source is not implemented", flags);
+        hle_stop(why);
     }
     if (d->primary) return present_surface(si);
     /* surface-to-surface copy on the CPU: nearest-neighbour stretch, same format, optional source key */
@@ -480,8 +482,9 @@ static uint32_t dds_Blt(HleCtx *c)
     int sx0, sy0, sx1, sy1;
     read_rect(srect, s, &sx0, &sy0, &sx1, &sy1);
     if (s->pf != d->pf) {
-        hle_log("  Blt between formats %s -> %s not handled\n", PF[s->pf].name, PF[d->pf].name);
-        return DD_OK;
+        char why[120];
+        snprintf(why, sizeof why, "IDirectDrawSurface::Blt between formats %s -> %s is not implemented", PF[s->pf].name, PF[d->pf].name);
+        hle_stop(why);
     }
     int bpp = PF[s->pf].bpp / 8, key = (flags & 0x8000) && s->has_ck; /* DDBLT_KEYSRC */
     int dw = x1 - x0, dh = y1 - y0, sw = sx1 - sx0, sh = sy1 - sy0;
@@ -507,11 +510,9 @@ static uint32_t dds_Flip(HleCtx *c)
 static uint32_t hdc_next = 0x0001FD00u;
 static uint32_t dds_GetDC(HleCtx *c)
 {
-    Surf *s = &surfs[surf_of(ARG(0))];
-    surf_sync_cpu(s);
-    wr32(ARG(1), hdc_next);
-    hle_log("  GetDC -> %08x (GDI text on surfaces is not drawn)\n", hdc_next);
-    return DD_OK;
+    (void)c;
+    (void)hdc_next;
+    hle_stop("IDirectDrawSurface::GetDC is not implemented (GDI drawing on surfaces)");
 }
 
 static uint32_t dds_ReleaseDC(HleCtx *c) { (void)c; return DD_OK; }
@@ -615,14 +616,18 @@ static uint32_t dd_CreateSurface(HleCtx *c)
         if (s->pf == PF_UNKNOWN) {
             char g[8] = { 0 };
             memcpy(g, G2H(desc + 72 + 8), 4);
-            hle_log("  CreateSurface: unsupported pixel format (flags %08x fourcc '%s' bits %u)\n", rd32(desc + 76), g,
-                    rd32(desc + 84));
-            s->live = 0;
-            return DDERR_INVALIDPIXELFORMAT;
+            char why[120];
+            snprintf(why, sizeof why, "CreateSurface: unsupported pixel format (flags %08x fourcc '%s' bits %u)",
+                     rd32(desc + 76), g, rd32(desc + 84));
+            hle_stop(why);
         }
         if (!(caps & (0x1000 | 0x800))) s->caps |= 0x4000 | 0x10000000; /* VIDEOMEMORY LOCALVIDMEM unless texture/SYSTEMMEMORY */
     }
-    if (caps & 0x8) hle_log("  CreateSurface: complex/flip chains are not implemented (caps %08x)\n", caps);
+    if (caps & 0x18) { /* DDSCAPS_COMPLEX | DDSCAPS_FLIP */
+        char why[100];
+        snprintf(why, sizeof why, "CreateSurface: complex/flip chains are not implemented (caps %08x)", caps);
+        hle_stop(why);
+    }
     s->pitch = ((uint32_t)s->w * (uint32_t)PF[s->pf].bpp / 8 + 3u) & ~3u;
     if (!s->primary) surf_alloc_mem(s);
     n_surf_created++;
@@ -677,14 +682,15 @@ static uint32_t dd_GetDisplayMode(HleCtx *c)
 static uint32_t dd_SetCooperativeLevel(HleCtx *c)
 {
     hle_log("  SetCooperativeLevel hwnd %08x flags %08x%s\n", ARG(1), ARG(2), (ARG(2) & 0x8) ? " (DDSCL_NORMAL)" : "");
-    if (ARG(2) & 0x1) hle_log("  exclusive full-screen mode is not implemented; presenting windowed\n");
+    if (ARG(2) & 0x1) hle_stop("SetCooperativeLevel: exclusive full-screen mode is not implemented");
     return DD_OK;
 }
 
 static uint32_t dd_SetDisplayMode(HleCtx *c)
 {
-    hle_log("  SetDisplayMode %ux%ux%u ignored (windowed host)\n", ARG(1), ARG(2), ARG(3));
-    return DD_OK;
+    char why[100];
+    snprintf(why, sizeof why, "SetDisplayMode %ux%ux%u: full-screen modes are not implemented", ARG(1), ARG(2), ARG(3));
+    hle_stop(why);
 }
 
 static uint32_t dd_GetAvailableVidMem(HleCtx *c)

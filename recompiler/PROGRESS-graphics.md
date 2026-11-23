@@ -30,6 +30,9 @@ Measurements below are from the commits on this branch. They were run headless a
 ### Design decisions
 - **Surfaces** are CPU buffers in the guest heap (what `Lock` returns), freed on the last `Release`. A surface used as a texture is converted to RGBA8 on the CPU and uploaded at draw time when its dirty flag is set; 4444 converts exactly, 1555/565 use round(v·255/31). Surfaces a 3D device renders to are GL render targets, read back on `Lock` when the GPU copy is newer. COLORFILL `Blt` on a target is a clear; other `Blt`s copy on the CPU with optional source colour key; a `Blt` to the primary is a present.
 - **Pre-transformed vertices**: `ndc = (pos + 0.5) / size · 2 − 1` (D3D samples pixel *i* at *i*, GL at *i* + 0.5), rows stored top-down, `w = 1/rhw`, **depth clamped to [0,1], not clipped** (see "Plan claims").
+- **Enumerations** offer the reference's lists, names and formats. The `D3DDEVICEDESC7` capability bits and the device description strings are this HLE's choice: the trace doesn't show them, and nothing observed depends on them beyond the device order and T&L flag.
+- **Gaps stop the run.** Besides unimplemented COM slots and imports, these stop the run and name themselves: `Blt` without a source, `Blt` across formats, complex/flip `CreateSurface`, exclusive `SetCooperativeLevel`, `SetDisplayMode`, `GetDC` on a surface, unsupported pixel formats, a `waitfor` timeout (non-zero exit), infinite waits on DirectSound events, and `WaitForMultipleObjects` for "any". No run reported here hits any of them (the logs were grepped).
+- **Thread handles** carry the fiber slot's generation, so a wait on the handle of a finished thread whose slot was reused returns at once instead of waiting on the new thread.
 - **Render-target alpha** stays 1 (colour mask), because the game's targets are X8R8G8B8.
 - **Limiter override contract**: `[esp+4]` is the mode. It sets `cpu.ret_addr` from `[esp]`, pops it, returns `eax` = 1 (0 before DirectDraw exists, as the original does), and writes 0 to `0x647dd4`. Order follows the probe's `pre_frame`: frame++ → `frames.log` → script → dump → exit check, then pump messages → yield to fibers → pace → present.
 - **Threads**: one fiber per `CreateThread`, each with its own 8 MB host stack, guest stack (from the guest heap), CPU state, TEB and last-error. They switch only at `Sleep`, waits, `ExitThread`, thread return and the limiter. No TLS, `SetEvent` or `ResumeThread` is imported, so none is needed.
@@ -46,19 +49,23 @@ Measurements below are from the commits on this branch. They were run headless a
 
 ### Pixel comparisons
 - **Title span** (`make title`): see the table above.
-- **Pacing**, visible window (`MBR_PACE=1`): frames 30–330 took 5,002 ms, 59.98 fps, max gap 22 ms, 2 gaps over 20 ms.
+- **Pacing**, visible window, at HEAD: frames 60–348 at 60.00 fps, max gap 23 ms, 4 gaps over 20 ms. An earlier build measured 59.98 fps over frames 30–330.
+- **Window close**: SIGTERM, which SDL turns into a close, gives `WM_CLOSE` → `DefWindowProc` destroys the window → the game's `WM_DESTROY` handler posts `WM_QUIT` → `exit: WM_QUIT at frame 348`, exit code 0. The game also released 98 of its 103 surfaces.
 - **`port-work/scripts/menu_explore.txt`**, fresh overlay, vs `port-work/shots/menu_explore/` (mean abs diff per channel; share of pixels differing):
 
 | Frame | Screen | Mean | Differing | Cause |
 |---|---|---|---|---|
 | 1550 | replay browser | 8.93 | 8.00 % | environment: the reference folder now holds replays VS00–VS04 recorded after that screenshot, and they are listed |
 | 1640 | main menu | 0.000 | 2 px | (as the title) |
-| 1770 | character select | 3.06 | 13.4 % | background streaks at random positions (RNG); portrait, grid and text match |
+| 1770 | character select | 3.06 | 13.4 % | background streaks at seed-dependent positions (measured below); otherwise matches by eye |
 | 1860 | character select | 2.98 | 12.5 % | same |
-| 1950 | character select | 20.3 | 42.3 % | P2's portrait still sliding in here but already in place in the reference: loader progress per frame differs (the reference's loader is a real thread doing real-time I/O) |
+| 1950 | character select | 20.3 | 42.3 % | P2's portrait still sliding in here but already in place in the reference: native runs 24 frames behind (measured below) |
 | 2070 | character select | 0.64 | 6.2 % | streaks |
 | 2220–2820 | battle | 76–90 | 90–98 % | the stage is "Random", which the game draws from its date-seeded RNG: a different stage and a different fight |
 
+- **Streaks are seed-dependent (measured).** Two native runs with different `MBR_EPOCH` differ from each other at 1770/1860/2070 by 11.7/12.1/5.4 % of pixels, the same size as native vs reference (11.4/14.5/6.4 % in that pair of runs). With the same epoch, two runs are identical.
+- **Frame 1950 lag (measured).** Among native frames 1930–2010, reference frame 1950 best matches native frame 1974 (mean diff 1.03, next best 1975 and 1973). Why native character select runs 24 frames behind at this point is not established. The VS COM run's loading screen is 24 frames *shorter* natively (27 vs 51) **[A: probably the same loader timing]**.
+- **Not pixel-verified:** no frame containing A1R5G5B5 textures, fighter sprites or effects has been compared pixel for pixel with the reference, because no reference battle shot shares a seed with a native run. They are checked by eye only: fighters, shadows, hit sparks, combo counter, HUD.
 - **Scene sequence**: identical up to the battle. Title 962 frames, menus 718, character select 459, loading 27, then battle; the reference's recording of `vs_com_record5.txt` also shows title 962, menus 508, character select 459.
 
 ### `port-work/scripts/vs_com_record5.txt` (full VS COM match, P1 scripted)
@@ -89,7 +96,9 @@ Measurements below are from the commits on this branch. They were run headless a
 - **Not the clock**: paced in real time (`MBR_PACE=1`) it diverges at the same rows.
 - **Repeatable**: two native playbacks are identical.
 
-So this is an execution-fidelity difference (lifter, x87 or an HLE answer). It is the first concrete target for Phase 6, and is handed over in the shared notes (`graphics-hle.md`) with native dumps of battle rows 160–167.
+- **Reproduces without Wine.** A match recorded natively (`vs_com_record5.txt`, `MBR_EPOCH` pinned, which saves slot VS04 to the overlay) and then played back natively (`play_replay_slot5.txt`, same overlay) matches frame for frame for only 147 battle frames. P2 diverges at battle row 147 and P1 at 177. The reference's own recording and playback match for 99.98 % of frames.
+
+So this is an execution-fidelity difference (lifter, x87, or an HLE answer the game reads, e.g. uninitialised heap contents). It is the first concrete target for Phase 6. Because it reproduces natively, the cheapest next step is native-vs-native: dump around battle row 147 in the recording and the playback and diff. Handed over in the shared notes (`graphics-hle.md`).
 
 ### Coverage and volume
 - **Distinct guest functions entered** (`-DRT_COVERAGE`): 351 to the title, 645 for `menu_explore.txt`, 697 for the full VS COM match.
@@ -106,7 +115,10 @@ So this is an execution-fidelity difference (lifter, x87 or an HLE answer). It i
 ## Not done or not verified
 - **DirectSound** is still absent (`E_INVALIDARG`, as the audio-less reference). The BGM threads never start. An infinite wait on a DirectSound event stops the run with a message.
 - **Fullscreen** (exclusive cooperative level, Flip chains) is logged and not implemented. The launcher answer (windowed) never asks for it.
-- **GDI text on surfaces** (`GetDC` + `TextOutA`) draws nothing. It was never called in these runs.
+- **GDI on surfaces**: `GetDC` stops the run (never called in these runs). `TextOutA` on other DCs draws nothing.
+- **Message pump**: `PeekMessageA` is not a yield point (the task named it); fibers run at the limiter, `Sleep` and waits, which was enough for every run here. `GetMessageA` on an empty queue still stops the run.
+- **Live keyboard** in the window is wired (SDL scancodes → DIK) but was not exercised; every run here used scripts.
+- **The default overlay** (`out/run/overlay`) persists between runs, and the game rewrites `cfg.cfg` and saves replays there. For comparisons, use a fresh `MBR_OVERLAY`.
 - **Z-buffer**: none is created. `ZENABLE` set nonzero is logged, but the reference never does it.
 - **The Emscripten build** is not attempted. GL calls stay within GLES3 (`EXT_depth_clamp` is avoided by clamping in the shader), and the host is SDL2.
 - **The replay divergence** above is open.
@@ -119,7 +131,7 @@ So this is an execution-fidelity difference (lifter, x87 or an HLE answer). It i
    - the display, primary and back buffer are **X8R8G8B8**;
    - **no Z surface** is created (`GetAttachedSurface(ZBUFFER)` finds none, `ZENABLE` stays 0);
    - textures are created with explicit formats: **A4R4G4B4** (most), **A8R8G8B8**, and from character select on **A1R5G5B5**. Counts over `menu_explore.txt`: 234 / 87 / 152 of 483 surfaces; the other 10 are X8R8G8B8 primaries and 640x480 targets.
-2. **§2.2 / §7: pre-transformed draws are "screen-space 2D"**, but the fighters and their shadows are drawn at **z ≈ 484–533 with rhw = 1/500**. A renderer that clips depth to [0,1] drops every fighter. Depth must be clamped (Wine clamps too).
+2. **§2.2 / §7: pre-transformed draws are "screen-space 2D"**, but the fighters and their shadows are drawn at **z ≈ 484–533 with rhw = 1/500**. A renderer that clips depth to [0,1] drops every fighter. Depth must be clamped or ignored: the Wine reference shows the fighters, so it does not clip them (how Wine does it was not checked).
 3. **§2.5 thread roles.** Entering character select starts `0x4039e0` (labelled "battle-scene loader"): frame 1,681 in the `menu_explore.txt` run, 1,471 and again 6,924 in the VS COM run. `0x414cf0` (labelled "character-select loader") starts at the battle load: frame 2,140 and 1,930 respectively. The labels look swapped, or both serve both scenes. Only these two threads run in a VS COM match without sound.
 4. **§2.2: `SetPalette` on the primary/back surfaces "runs only when the display depth is not 16-bit"**: with a 32-bit display it is never called either. The condition is more likely "8-bit display" **[A]**.
 5. **§8: "apply D3D's −0.5 pixel-centre offset"**. The working mapping adds +0.5 to the D3D position before converting to GL normalised coordinates (GL samples pixel *i* at *i* + 0.5). That is what makes the frames pixel-identical; the opposite sign would shift everything by a pixel.
@@ -131,7 +143,7 @@ So this is an execution-fidelity difference (lifter, x87 or an HLE answer). It i
 No lifter change was needed; `mbrecomp/` is untouched on this branch.
 
 ## Next steps
-1. **Locate the replay divergence.** Take Wine dumps of `playback_A` battle frames ~1890–1898 (ref-oracle) and diff them against the native dumps (`out/run/play5_div/`) with `diff_mem.py`. Then trace the field back (x87 first).
+1. **Locate the replay divergence natively.** Record with `MBR_EPOCH`, play back with the same overlay, `dumpmem` both at battle rows 140–150, `diff_mem.py`, then trace the first differing field back. Wine dumps of `playback_A` frames ~1890–1898 are a second source.
 2. **DirectSound → host audio** (Phase 4): buffers, notifications, the two streaming fibers (`WaitForMultipleObjects` on notify events is still a stop).
 3. **Emscripten build**: an `emscripten_fiber_t` backend for `hle_thread.c`, the `#version 300 es` path, and the HLE data and stack below `0x400000` (README "Next steps").
 4. **Opt-in hiding of replays and cfg**, so reference comparisons don't depend on what the reference folder holds today (currently: use a fresh `MBR_OVERLAY`; replays in the game folder are still listed).

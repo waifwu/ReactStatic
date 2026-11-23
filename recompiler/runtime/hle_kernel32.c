@@ -22,7 +22,7 @@ uint32_t g_last_error;
 
 /* ------------------------------------------------------------------ handles */
 enum { H_FREE, H_FILE, H_MUTEX, H_EVENT, H_THREAD, H_MAPPING, H_FIND };
-typedef struct { int kind; int fd; int thread; char path[1024]; } Handle;
+typedef struct { int kind; int fd; int thread; uint32_t thread_gen; char path[1024]; } Handle;
 #define H_BASE 0xACu
 #define H_MAX 256
 static Handle handles[H_MAX];
@@ -681,7 +681,10 @@ static uint32_t wait_one(uint32_t h, uint32_t timeout)
 {
     Handle *p = handle_get(h);
     if (!p) { SETERR(6); return 0xFFFFFFFFu; }       /* WAIT_FAILED */
-    if (p->kind == H_THREAD) return thr_wait(p->thread, timeout);
+    if (p->kind == H_THREAD) {
+        if (thr_gen(p->thread) != p->thread_gen) return 0; /* that thread finished and its fiber slot was reused */
+        return thr_wait(p->thread, timeout);
+    }
     if (p->kind == H_EVENT) {
         /* only DirectSound notifications use events, and DirectSound is not emulated */
         hle_log("  wait on event %08x: never signalled without DirectSound\n", h);
@@ -718,6 +721,7 @@ static uint32_t k_CreateThread(HleCtx *c)
     if (!h) { SETERR(8); return 0; }
     Handle *p = handle_get(h);
     p->thread = thr_create(entry, param, stack);
+    p->thread_gen = thr_gen(p->thread);
     if (tid) wr32(tid, 0x100u + (uint32_t)p->thread * 4u);
     return h;
 }

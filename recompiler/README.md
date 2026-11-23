@@ -135,7 +135,7 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 - **Callbacks:** `guest_call` pushes arguments and a sentinel return address, runs the guest procedure, checks it returned to the sentinel and preserved `ebx/esi/edi/ebp`. Window creation sends the message sequence Wine sent (`WM_NCCREATE` … `WM_WINDOWPOSCHANGED`, minus IME and macOS-driver resize messages). `DialogBoxParamA` runs the guest dialog procedure: `WM_INITDIALOG`, then `IDOK` if the procedure has not ended the dialog, like the Phase 0 probe.
 - **Return values** follow the reference where the relay trace shows them: `GetVersion` 6.2.9200, code page 1252, standard handles 8/C/10, window handle `0002004A`, and so on. `DirectSoundCreate8` fails with `E_INVALIDARG` as in the audio-less reference; the game then shows "Sound card not found.", which the HLE answers with OK.
 - **COM:** objects live in guest memory (vtable, refcount, class id) and are recycled when released. Interfaces are declared slot by slot with argument sizes; calling a slot without an implementation stops the run and names it. Implemented: DirectInput8 (keyboard from the host and the script, mouse, no joysticks), DirectDraw 1/2/7, surfaces 1/3/4/7, clipper, palette, Direct3D 7 and its device. DirectMusic (probe only) is a stub object.
-- **Graphics:** surfaces are CPU buffers in the guest heap, uploaded as RGBA8 textures when dirty, or GL render targets when a device draws to them (read back on `Lock`). Every draw is pre-transformed (`XYZRHW`); positions get D3D's pixel-centre mapping (+0.5), depth is clamped rather than clipped (the fighters are drawn at z ≈ 500), and one shader does the two texture stages, specular add and alpha test. The enumerations answer what the Wine reference offered; the game picks the T&L HAL device, windowed `DDSCL_NORMAL`, and a 640x480 X8R8G8B8 back buffer.
+- **Graphics:** surfaces are CPU buffers in the guest heap, uploaded as RGBA8 textures when dirty, or GL render targets when a device draws to them (read back on `Lock`). Every draw is pre-transformed (`XYZRHW`); positions get D3D's pixel-centre mapping (+0.5), depth is clamped rather than clipped (the fighters are drawn at z ≈ 500), and one shader does the two texture stages, specular add and alpha test. The enumerations offer the lists, names and formats the Wine reference offered (the device capability bits are this HLE's choice); the game picks the T&L HAL device, windowed `DDSCL_NORMAL`, and a 640x480 X8R8G8B8 back buffer.
 - **Frame limiter:** `FUN_0040f8a0` is replaced by an override (`RT_IS_OVERRIDE` in `rt.h`, zero cost elsewhere). Per call: frame counter, `frames.log`, script, dumps, message pump, fibers, pacing, present of the back buffer (`0x64837c`), last HRESULT `0x647dd4` = 0.
 - **Threads:** each `CreateThread` becomes a cooperative fiber with its own host stack, guest stack, CPU state and TEB. Fibers switch at `Sleep`, waits, `ExitThread` and the limiter. The guest clock (QPC, `GetTickCount`, `timeGetTime`, `rdtsc`, `Sleep`) is real time when paced, and virtual (1/60 s per frame) when not.
 
@@ -151,13 +151,13 @@ Measured on 2026-11-22 against the English v2.0 exe (details in [`PROGRESS-graph
   - **Scripts:** the reference's `menu_explore.txt` and `vs_com_record5.txt` run unchanged: menus, replay browser, character select, a full VS COM match, the win screen and SAVE REPLAY (697 functions entered).
   - **Scene lengths** match the reference recording for the title (962 frames), menus (508), character select (459) and win screen (522). Loading takes 27 frames against 51.
   - **Battle state:** battle frame 0 is byte-identical to the reference in the player structures, outside the masked ID fields.
-  - **Replay playback:** a reference-recorded replay plays back frame for frame for 166 battle frames, then diverges (open; Phase 6).
-  - **Pacing:** 59.98 fps paced. Unpaced it runs about 680 fps, and repeats exactly with `MBR_EPOCH`.
+  - **Replay playback:** a reference-recorded replay plays back frame for frame for 166 battle frames, then diverges. A replay recorded natively also diverges when played back natively, after 147 battle frames, so the bug reproduces without Wine (open; Phase 6).
+  - **Pacing:** 60.00 fps paced (frames 60–348). Unpaced it runs about 680 fps, and repeats exactly with `MBR_EPOCH`. Closing the window ends the run cleanly: `WM_CLOSE` → `WM_DESTROY` → the game's `WM_QUIT` → exit code 0.
   - **Debug.txt** matches the reference in the DirectX, DirectDraw and Direct3D sections.
 
 ## Next steps
 
-- Find the replay-playback divergence at battle frame 166 (`PROGRESS-graphics.md`; x87 first).
+- Find the replay-playback divergence: native record → native playback diverges at battle frame 147 (`PROGRESS-graphics.md`).
 - DirectSound on host audio (Phase 4); the two BGM streaming fibers.
 - Emscripten build: a fiber backend for `hle_thread.c`, the `#version 300 es` shader path.
 - Instruction-level differential tests of the lifter (iced-x86 can encode test snippets) and x87 checks against the probe's FPU logging.

@@ -200,7 +200,12 @@ static int run_script(void)
                 script_pc++;
                 continue;
             }
-            if (l->timeout && frame_no - waitfor_since >= l->timeout) finish("waitfor timed out", dump);
+            if (l->timeout && frame_no - waitfor_since >= l->timeout) {
+                if (dump) dump_target();
+                char why[120];
+                snprintf(why, sizeof why, "script waitfor (line %d) timed out at frame %u", l->lineno, frame_no);
+                hle_stop(why); /* not an "exit:": the run failed */
+            }
             break;
         }
         script_anchor = target;

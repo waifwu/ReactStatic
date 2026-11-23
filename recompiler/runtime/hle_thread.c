@@ -40,6 +40,7 @@ typedef struct Thr {
     int wait_result;
     uint32_t exit_code;
     unsigned long switches_in;
+    uint32_t gen;                   /* bumped when the slot is reused, so stale handles see a finished thread */
 } Thr;
 
 static Thr thr[MAX_THREADS] = { [0] = { .state = T_READY } }; /* fiber 0 is the main thread */
@@ -194,8 +195,10 @@ int thr_create(uint32_t entry, uint32_t param, uint32_t stack_size)
     Thr *t = &thr[i];
     if (t->state == T_DONE && t->gstack) hle_heap_free(t->gstack);
     void *old_host = t->host_stack;
+    uint32_t old_gen = t->gen;
     memset(t, 0, sizeof *t);
     t->host_stack = old_host;
+    t->gen = old_gen + 1;
     if (!t->host_stack) {
         t->host_stack = mmap(NULL, HOST_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (t->host_stack == MAP_FAILED) hle_stop("cannot map a host stack for a guest thread");
@@ -293,6 +296,8 @@ void thr_dump_states(FILE *f)
         fprintf(f, "\n");
     }
 }
+
+uint32_t thr_gen(int target) { return target > 0 && target < n_thr ? thr[target].gen : 0; }
 
 int thr_done(int target) { return target > 0 && target < n_thr && thr[target].state == T_DONE; }
 uint32_t thr_exit_code(int target) { return thr[target].exit_code; }
