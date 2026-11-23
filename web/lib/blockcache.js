@@ -49,11 +49,20 @@ export class BlockCache {
     return span !== null && span.last - span.first + 1 > this.maxBlocks / 2;
   }
 
-  /** Block indices of the span that are not cached (in ascending order). */
+  /**
+   * Block indices of the span that are not cached (in ascending order).
+   * The span's cached blocks are also moved to the most-recently-used end, so
+   * that inserting the missing ones (at most half the cache, see
+   * shouldBypass) cannot evict blocks this same read still needs.
+   */
   missing(fileId, span) {
     const out = [];
     if (!span) return out;
-    for (let i = span.first; i <= span.last; i++) if (!this.map.has(this._key(fileId, i))) out.push(i);
+    for (let i = span.first; i <= span.last; i++) {
+      const k = this._key(fileId, i);
+      const b = this.map.get(k);
+      if (b) { this.map.delete(k); this.map.set(k, b); } else out.push(i);
+    }
     return out;
   }
 

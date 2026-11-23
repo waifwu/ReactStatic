@@ -27,7 +27,7 @@ Status, measurements and what was not verified: [`PROGRESS.md`](PROGRESS.md).
 | `tools/plist.mjs` | `.p` table lister (Node, diagnostics; do not commit its output) |
 | `tools/serve.mjs` | Dependency-free static server |
 | `tests/node/` | Node unit tests |
-| `tests/browser/`, `tests/run-browser.mjs` | Browser tests on real OPFS, and their runner |
+| `tests/browser/`, `tests/run-browser.mjs`, `tests/summarize-report.mjs` | Browser tests on real OPFS, their runner, and a report-to-tables script; `tests/browser/probe-writable.html` isolates the Safari `createWritable` bug |
 | `tests/fixtures/` | Generators for synthetic `.p` archives and a synthetic file set; an in-memory OPFS stand-in |
 
 No build step and no npm dependencies. Everything is plain ES modules. A bundler would add nothing a static file server can't do, and workers load as module workers (`new Worker(url, { type: 'module' })`, supported by all three browsers).
@@ -146,7 +146,7 @@ Stored files that are not in the manifest are listed as extras, with a button to
 
 **Hashing.** `crypto.subtle.digest` takes a single buffer and cannot hash incrementally, and the archives reach 372 MB. So `lib/sha256.js` is a small streaming SHA-256 in JavaScript. It is fed the same chunks the worker is copying, so hashing needs no extra I/O.
 
-- **Speed.** It runs at about 150–180 MiB/s in V8, which adds about 12 s of CPU to a 2 GB import. The real copy is I/O-bound at a similar rate; see `PROGRESS.md`.
+- **Speed.** It runs at about 145–195 MiB/s depending on the browser, and it is the import's bottleneck: OPFS reads and writes take only 5–10 % of the time. The real 2 GB import ran in 13.6 s (144 MiB/s); see `PROGRESS.md`.
 - **Correctness.** It was checked against `node:crypto` for many lengths and chunk splits, and against `shasum` on the 372 MB `01.p`, which is past the 2^32-bit length boundary.
 - **Re-hash stored files.** This button re-reads every stored file from OPFS and hashes it again, to catch damage after import.
 
@@ -224,21 +224,24 @@ Measured in Chrome 157 and Firefox 160 (tables in `PROGRESS.md`):
   - small blocks make sequential reading slow (64 KiB blocks: about 300–550 MiB/s);
   - large blocks make a cold random 4 KiB read slow (4 MiB blocks: about 1.7–2.3 ms).
 
-  1 MiB gives 700–840 MiB/s sequential with about 0.6–0.8 ms per cold random read. A hot 4 KiB read costs about 1.5 µs against about 80–190 µs uncached. Large reads fetch runs of adjacent missing blocks with one slice, so a whole archive entry costs one round trip whatever the block size.
-- **Sync mode: no cache by default.** A sync-access-handle read of 4 KiB takes about 1.5 µs (Chrome) to 10 µs (Firefox) even cold, and 64 KiB reads run at 5–11 GiB/s. A cache adds nothing but copying. Pass `cacheBytes` to turn it on anyway.
+  1 MiB gives 760–1,400 MiB/s sequential with about 0.5–0.8 ms per cold random read. A hot 4 KiB read costs 1–5 µs against 75–210 µs uncached. Large reads fetch runs of adjacent missing blocks with one slice, so a whole archive entry costs one round trip whatever the block size.
+- **Sync mode: no cache by default.** A sync-access-handle read of 4 KiB takes about 1.5 µs (Chrome) to 10 µs (Firefox) even cold, and 64 KiB reads run at 4–12 GiB/s. A cache adds nothing but copying. Pass `cacheBytes` to turn it on anyway.
 
 ## 6. Browser differences
 
-Measured, not assumed: open **Diagnostics → Browser features** on the page, or see `PROGRESS.md` for the test runs.
+Measured on 2026-11-22 with the browser tests (Chrome 157, Firefox 160, Safari 27.0.1, macOS); open **Diagnostics → Browser features** on the page to see your own browser.
 
-| Feature | Chrome / Edge | Firefox | Safari | Fallback |
+| Feature | Chrome / Edge | Firefox | Safari | What the code does |
 |---|---|---|---|---|
-| Folder picking | `showDirectoryPicker()` | `<input webkitdirectory>` | `<input webkitdirectory>` | The page shows whichever exists; drag and drop works in all three (`webkitGetAsEntry`, with `readEntries()` looped, since Chrome returns at most 100 entries per call) |
-| Copy into OPFS | Worker + `createSyncAccessHandle` | same | same | None needed |
-| Main-thread whole-file write (user area flush) | `createWritable()` | `createWritable()` | see PROGRESS.md | `lib/opfs-write-worker.js` (sync handle in a helper Worker) |
-| Shared read-only sync handles | yes (`mode: 'read-only'`) | see PROGRESS.md | see PROGRESS.md | Exclusive handles; a second reader gets a clear "locked" message |
-| `storage.persist()` | Granted by engagement heuristics | Asks the user | Heuristics | Data still stored; it may be evicted under storage pressure |
-| deflate zip import | `DecompressionStream('deflate-raw')` | same | same | – |
+| Folder picking | `showDirectoryPicker()` | no; `<input webkitdirectory>` | no; `<input webkitdirectory>` | Shows the button that exists. Drag and drop works in all three through `webkitGetAsEntry()`, with `readEntries()` looped (Chrome returns at most 100 entries per call) |
+| Worker `createSyncAccessHandle` (the copy) | yes | yes | yes | Required; the page explains if missing |
+| Main-thread `createWritable()` (user-area flush) | yes | yes | yes, **but** `write(view)` writes the view's whole `ArrayBuffer` | Always passes an exact-size buffer; falls back to `lib/opfs-write-worker.js` where `createWritable` is missing |
+| Shared read-only sync handles (`mode: 'read-only'`) | yes | no (exclusive) | no (exclusive) | Chrome: a running game, the re-hash and a second tab can read together. Firefox/Safari: the second reader gets `EBUSY` / a "locked by another tab" message |
+| `storage.persist()` | resolves `false` until the site has engagement | shows a permission prompt (never answered headless) | resolves `false` | The import page asks once when an import starts and offers a button; data is kept either way, only eviction under disk pressure differs |
+| Quota seen (this Mac) | about 11 GB | 10 GiB | about 78 GB | The page warns before an import that would not fit |
+| `DecompressionStream('deflate-raw')` (zip import) | yes | yes | yes | – |
+| `TextDecoder('shift_jis')` (lister names) | yes | yes | yes | Falls back to latin1 |
+| JSPI (`WebAssembly.Suspending`) | yes | yes | yes | Not used here; noted for the plan §4.4 decision |
 
 ## 7. Tests
 

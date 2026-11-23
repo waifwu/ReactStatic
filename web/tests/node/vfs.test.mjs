@@ -193,3 +193,30 @@ test('auto flush writes behind without an explicit flush', async () => {
   assert.deepEqual(await readFakeFile(root, ['user', 'ReACT', 'app.cfg']), new Uint8Array([42]));
   await fs.unmount();
 });
+
+test('randomized reads match the source in both modes (small blocks, full cache)', async () => {
+  // Found on the real archives: partly cached spans in a full cache. 5,000
+  // random reads of 0-9 blocks each, checked byte for byte.
+  const { fakeBytes } = await import('../fixtures/gen-p.js');
+  for (const mode of ['async', 'sync']) {
+    const root = new FakeDirHandle('mbr');
+    const big = fakeBytes(400 * 1024, 3);
+    await putFile(root, ['game', 'ReACT', 'big.p'], big);
+    await putFile(root, ['import-state.json'], new TextEncoder().encode(JSON.stringify({ version: 1, files: { 'ReACT/big.p': { size: big.length } } })));
+    const fs = await mountGameFs({ rootHandle: root, mode, requireComplete: false, blockSize: 1024, cacheBytes: 64 * 1024, autoFlushMs: null });
+    const fd = fs.open('big.p');
+    let x = 1;
+    for (let i = 0; i < 5000; i++) {
+      x = (x * 1103515245 + 12345) >>> 0;
+      const len = (x >>> 3) % (9 * 1024);
+      const pos = x % (big.length + 2048);
+      const b = new Uint8Array(len);
+      const n = await fs.read(fd, b, pos);
+      const want = big.subarray(Math.min(pos, big.length), Math.min(pos + len, big.length));
+      assert.equal(n, want.length, `${mode} read ${i} length`);
+      assert.deepEqual(b.subarray(0, n), want, `${mode} read ${i} bytes`);
+    }
+    assert.ok(fs.cache.stats.evictions > 0 && fs.cache.stats.hits > 0);
+    await fs.unmount();
+  }
+});

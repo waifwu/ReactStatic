@@ -265,6 +265,22 @@ test('BlockCache: copyOut across blocks, LRU eviction, bypass', () => {
   assert.throws(() => new BlockCache({ blockSize: 1000 }), /power of two/);
 });
 
+test('BlockCache: filling a partly cached span never evicts blocks of that span', () => {
+  // Regression: found reading the real archives. Block 11 cached but least
+  // recently used, blocks 12..18 missing, cache full: filling 12..18 evicted 11.
+  const B = 16;
+  const file = fakeBytes(64 * B, 5);
+  const c = new BlockCache({ blockSize: B, maxBytes: 16 * B });
+  const fill = (span) => { for (const i of c.missing(1, span)) { const b = blockBounds(i, file.length, B); c.put(1, i, file.slice(b.start, b.end)); } };
+  fill(blockSpan(11 * B, 1, file.length, B)); // block 11 first: oldest
+  for (let i = 30; i < 45; i++) fill(blockSpan(i * B, 1, file.length, B)); // cache now full, 11 at the LRU end
+  const span = blockSpan(11 * B, 8 * B, file.length, B); // blocks 11..18
+  fill(span);
+  const dst = new Uint8Array(8 * B);
+  assert.equal(c.copyOut(1, span, dst), 8 * B);
+  assert.deepEqual(dst, file.subarray(11 * B, 19 * B));
+});
+
 // ------------------------------------------------------------ zip
 
 test('zip round trip (stored) and CRC', async () => {
