@@ -1,0 +1,6 @@
+# Operand forms that occur in mbr.exe's lifted code but are not run by the differential
+# suite. run_tests.py fails if a form of the inventory is neither tested nor listed here.
+# form | reason
+cpuid | Results come from the HLE (runtime/rt.c hle_cpuid answers as the reference machine did); the oracle CPU (Rosetta) answers differently, so there is nothing to compare. Checked by the start-up trace and Debug.txt comparison instead.
+rdtsc | Time source; no two runs agree. runtime/rt.c hle_rdtsc defines it.
+out imm8,r32 | Refused by the lifter (emitted as a trap, listed in out/gen/report.txt); privileged on Windows. Its only site (0x463500) is reached through a function table and is most likely data.
