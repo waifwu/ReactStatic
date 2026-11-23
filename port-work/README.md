@@ -40,20 +40,21 @@ Play normally. The launcher and the sound warning are answered automatically:
 ```bash
 ./run_reference.sh
 ```
-Record a new oracle replay into slot 13 and verify it. The run hashes the state set while recording, then plays the replay back at 53-bit and at 24-bit and compares each playback with the recording. This takes about 10 minutes:
+Record a new oracle replay into slot 9 and verify it. The run hashes the state set while recording, then plays the replay back at 53-bit and at 24-bit and compares each playback with the recording. This takes about 10 minutes:
 ```bash
-tools/oracle_replay.sh vs13_example 13 --seed 21 --battle-frames 3600 --p1-moves DOWN --second-moves LEFT,UP --stage-ups 4
+tools/oracle_replay.sh vs09_example 9 --seed 21 --battle-frames 3600 --p1-moves DOWN --second-moves LEFT,UP --stage-ups 4
 ```
 ```bash
-tools/archive_replay.sh vs13_example
+tools/archive_replay.sh vs09_example
 ```
-The same for a 3-round VS HUMAN match. P1 plays alone in round 1, P2 alone in round 2, both in round 3, and inputs stop at each KO:
+Slots must be 0–9, because the save list's DOWN stops at VS09. `oracle_replay.sh` **deletes the target slot's files first**, so archive whatever is there before reusing a slot. Any archived replay can be put back into a free slot by copying its files under the name `vsNN_R.rpd`.
+The same for a 3-round VS HUMAN match. P1 plays alone in round 1, P2 alone in round 2, both in round 3, and inputs stop at each KO. Use `--stop-at-ko` for oracle replays (see the menu facts below):
 ```bash
-tools/oracle_replay.sh vs14_example 14 --mode human --rounds p1,p2,both --stop-at-ko --seed 22 --second-moves LEFT
+tools/oracle_replay.sh vs09_example 9 --mode human --rounds p1,p2,both --stop-at-ko --seed 22 --second-moves LEFT
 ```
 Record at 24-bit precision (Direct3D 7 behaviour on Windows) instead of Wine's 53-bit:
 ```bash
-REC_FPU=24 tools/oracle_replay.sh vs15_example 15 --seed 23
+REC_FPU=24 tools/oracle_replay.sh vs09_example 9 --seed 23
 ```
 Compare two playbacks of the same replay on every state-set piece. This is the Phase 6 gate:
 ```bash
@@ -75,8 +76,11 @@ python3 tools/classify_pieces.py runA/pages.log runB/pages.log --ref 0x7c0000,0x
 - **Character select.** In VS COM, P1 confirms its character, then its mode (PC/AC). P1's keys then move the CPU's cursor, and P1 confirms the CPU character. In VS HUMAN, P2 picks with its own keys (T/G/F/H move, Z confirms). Stage select starts on Random. UP×1 is Church and UP×2 is Intersection – Night.
 - **Win screen.** It times out back to character select about **1,800 frames** after it appears. Earlier notes said ~8,500, which is wrong. That is why the generator guards the battle timeline with the scene byte, so that late dumps cannot delay the save.
 - **Unsaved round files.** While unsaved round files (`replay/_N.rpd`) exist, the load browser lists them as an extra, unlabelled **first** entry, which shifts every slot down by one. `oracle_replay.sh` refuses to run while they exist.
+- **Save list.** It shows VS00–VS09 per page (10 pages), and DOWN stops at VS09 without turning the page. Saving over an occupied slot replaces it **without a confirmation prompt** (#11 replaced #10 that way).
 - **Rescuing a match.** If a save fails, the temporaries can be renamed to `vsNN_R.rpd`, and they then play back from that slot (replay #6 was saved this way).
 - **No round timer in VS HUMAN.** In these settings a round only ends by KO. Do not leave both sides idle.
 - **Playback reads live input.** A key held during playback fast-forwards the replay (`FUN_00454820`), and a press after a KO skips the KO sequence. Scripted playbacks press nothing after the replay starts.
+- **KO skips in recordings.** A press during a recording's KO sequence ends the round early, so playback shows ~100–180 extra frames at that round change. With a tag team it can also leave the partner's state different in later rounds. Record oracle replays with `--stop-at-ko`.
+- **Replay tick.** `0x88babc` (replay tick) and `0xa47354` (round index) identify a game moment across runs. Frame numbers do not, because the round-intro fade runs on the wall clock. Pair dumps by tick (`waitfor 0x88babc:4 N`, `survey_dumps.py --by-tick`).
 
 Nothing here may be published: it contains the game, the English patch and derived analysis (plan §9).

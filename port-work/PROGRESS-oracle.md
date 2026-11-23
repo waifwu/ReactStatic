@@ -4,7 +4,7 @@ Scope: bring the Phase 0 reference oracle (plan §5 Phase 0) up to its acceptanc
 
 ## Summary
 - **Replays.** 13 replays are archived (5 earlier, 8 new); 11 of them (#3–#13) reproduce their recording frame for frame in the verified state, three of them over 3 rounds. #1 cannot be checked (its recording was not hashed). #2 fails (hashed without ID masks). Two of the new replays (#12, #13) were recorded at 24-bit precision.
-- **State set.** The verified state set grows from the two player structures (21 KB) to **19 ranges, ~1.33 MB**:
+- **State set.** The verified state set grows from the two player structures (21 KB) to **19 regions in 22 range lines, ~1.33 MB**:
   - all 4 actor slots;
   - 1,000 EFFECT and 5,000 EFFECT2 objects;
   - the RNG;
@@ -35,8 +35,8 @@ Counts are matched battle frames / recording battle frames, from `compare_hashes
 | 8 | `vs07_human3_ko_seed8` (VS07) | HUMAN (both scripted; P1 / P2 / both per round, inputs stop at KO), Shiki vs Hisui, Millennium Castle | **3** | v3 (121 pieces) | **11,436/11,439** (all pieces, `--tier rp`) | 24: 1,039/11,439 (desync at 1,040) |
 | 9 | `vs08_human_both_seed9` (VS08) | HUMAN, both random every round, Ciel vs Warcueid, School Building – Front – Day | 2 | v3 | **9,608/9,613** (v4 tags) | 24: 387/9,613 |
 | 10 | `vs09_com_seed10` (VS09, since overwritten; files archived) | COM, Kohaku vs Akiha, Bloodstained Back Alley | 2 | v3 | **4,917/4,920** | 24: 285/4,920 |
-| 11 | `vs10_human3_seed11` (saved into VS09 by the slot mix-up) | HUMAN, P2 / P1 / both, Hisui & Kohaku vs Shiki, Intersection – Day | **3** | v3 | All pieces: 0. **9,021/9,027** without 4 constant config/pointer pieces (masked from v5) and actor slot 3 (the tag partner: its state after a KO-skipped round change differs; see §4) | 24: 820/9,027 |
-| 12 | `vs11_com_fpu24_seed12` (saved into VS09) | COM, **recorded at 24-bit**, Sion vs Akiha Vermillion, Back Alley | 2 | v3 | 24: **4,921/4,924** without the config piece `0x789cf0` (masked from v5) | 53: 426/4,924 (desync at 427) |
+| 11 | `vs10_human3_seed11` (saved into VS09 by the slot mix-up) | HUMAN, P2 / P1 / both, Hisui & Kohaku vs Shiki, Intersection – Day | **3** | v3 | All pieces: 0. **9,021/9,027** without 4 constant config/pointer pieces (v5 masks the likely fields; not re-verified on this matchup) and actor slot 3 (the tag partner, which differs after round changes; the KO skip is the likely cause, see §4) | 24: 820/9,027 |
+| 12 | `vs11_com_fpu24_seed12` (saved into VS09) | COM, **recorded at 24-bit**, Sion vs Akiha Vermillion, Back Alley | 2 | v3 | 24: all pieces 0/4,924. **4,921/4,924** without the config piece `0x789cf0` (v5 masks the likely fields; not re-verified on this matchup) | 53: 426/4,924 (desync at 427) |
 | 13 | `vs12_human3_fpu24_seed13` (VS09) | HUMAN, **recorded at 24-bit**, P1 / P2 / both, inputs stop at KO; Warcueid vs Mech-Hisui, Kingdom in the Depths of the Earth | **3** | v5 | 24: **12,861/12,872** (all v5 pieces, `--tier rp`, no exclusions) | 53: 1,568/12,872 (desync at 1,569) |
 
 **Tally.** 11 replays reproduce their recording frame for frame in their verified state, apart from battle frame 0 and round-transition frames: #3–#13. #4's playback is truncated, and #7, #11 and #12 have documented piece exclusions. #1 cannot be checked. #2 fails: it was hashed before the ID masks existed.
@@ -59,7 +59,7 @@ How each new replay was made:
 
 ## 2. State set
 
-`tools/stateset/stateset.txt` (v5) is read by the probe through `MBPROBE_STATESET`, and the port's hasher can read it the same way. The method, a table of every range with its evidence, and the list of what is left out and why are in `tools/stateset/README.md`. Its key findings:
+`tools/stateset/stateset.txt` (v6) is read by the probe through `MBPROBE_STATESET`, and the port's hasher can read it the same way. The method, a table of every range with its evidence, and the list of what is left out and why are in `tools/stateset/README.md`. Its key findings:
 - **Actor layout.**
   - The actor slots start at `0x7bfee8`; the plan's `0x7bfeec` is 4 bytes in.
   - The EFFECT objects (`0x7cae18`, 1,000 × 0x2f4) use the same actor layout. Their ID list at +0x2ba differs between recording and playback by one constant per run, exactly like the players'.
@@ -93,11 +93,20 @@ How each new replay was made:
   - **Playback vs playback (the Phase 6 tier, every piece including `[pp]`):** #8 was played back three times at 53-bit with the full set.
     - Every piece except one, `[pp]` pieces included, matches frame for frame between all three: **11,441/11,442** for `play53` vs `play53c`, and **11,439/11,440** for `play53b` vs `play53c`. The one unmatched frame is battle frame 0.
     - The runs were hashed with v3/v4/v5, so the five pieces whose masks changed in v5 are left out of these counts.
-    - The exception is piece `0x7be6a0`–`0x7beaa0` (globals C). It takes one of two values, constant for the whole match. Which one depends on whether the Wine window had **lost keyboard focus before the battle started**:
-      - `play53b` lost it at 4.7 s and `play53c` at 32.5 s, both before the battle started at ~33 s;
-      - the recording, `play53` (lost focus at 38 s) and two short test runs that never lost it have the other value.
-    - Some per-player input-device state is apparently sampled at battle start. The probe returns success with scripted keys when `GetDeviceState` fails, but the game must notice the lost device some other way.
-    - Not localized to a byte yet. **Until it is, reference runs for the Phase 6 gate must keep the game window focused, or compare with that piece left out.**
+    - The exception is piece `0x7be6a0`–`0x7beaa0` (globals C). It takes one of a few values, constant for the whole match, and the value is not tied to the replay: the same value appears in runs of #8, #9, #10, #12 and #13.
+    - Byte diffs of tick-paired dumps from runs with different values show **only** `0x7be6c1` differs. The dword at `0x7be6c0` is a heap pointer (`0x0254ee18`, `0x0254ed68`, `0x0254ede8`).
+    - Up to v5 only its low byte was masked, because the first surveys only saw that byte change. **v6 masks the whole dword.** With that piece left out, all three playbacks match on every other piece. (A first guess, that the variant followed when the Wine window lost keyboard focus, was checked against all 30 runs and is wrong.)
+- **Which hash version each archived log uses.** A port hasher reading the current `stateset.txt` (v6) is comparable with these logs only on pieces whose masks did not change:
+
+  | Logs | Hashed with | Pieces that differ from v6 |
+  |---|---|---|
+  | #13 (`recording`, `play24`, `play53`) | v5 | `0x7be6a0` |
+  | #8 `play53c` | v5 | `0x7be6a0` |
+  | #8–#12, all other runs | v3 (≡ v4) | `0x7be6a0`, `0x789cf0`, `0x883738`, `0x883758`, `0x9e0ce8`, `0xa47330` |
+  | #7 | v1 (44 coarser pieces) | not piece-compatible |
+  | #1–#6 | P1/P2 slots only (or 256-byte pieces) | not piece-compatible |
+
+  Use `compare_hashes.py --drop` with the listed pieces, or regenerate the logs (next steps).
 - **Not covered.**
   - Heap state is outside the oracle: the probe only hashes the exe image.
   - Regions that stayed static in every match surveyed have no evidence either way: unused EFFECT slots, partner slots 3–4, the 0xc4-entry object array at `0x952388`.
@@ -176,7 +185,7 @@ The probe's watch columns now show four values: replay tick `0x88babc` (advances
        - 26 frames in #13, whose round-2 fade took 44 frames in the recording but 18 in the playback after a stall on the heavily loaded machine.
      - For comparison, the KO-skipped replays #6, #7, #9 and #10 add 97–180 frames at each round change.
 
-   Skipping the KO sequence has a second effect. In #11 (Hisui & Kohaku, a two-character team), the partner's actor slot carries different state into the next round after a skipped KO. P1, P2, the EFFECTs and the RNG still matched, but **oracle replays should be recorded with `--stop-at-ko`**.
+   Skipping the KO sequence probably has a second effect. In #11 (Hisui & Kohaku, a two-character team, KO skipped), the partner's actor slot differs from the start of each later round. P1, P2, the EFFECTs and the RNG still matched. The KO skip is the likely cause (the inference has not been tested with `--stop-at-ko` on that matchup), so **oracle replays should be recorded with `--stop-at-ko`**.
 
    Related: a held key during playback also fast-forwards it (`FUN_00454820`), so oracle playbacks must not press anything.
 
@@ -223,7 +232,8 @@ The build options and release list come from the Gcenx release pages ([releases]
   - Not covered: every character, joysticks, and the arcade and story modes.
 - The 24-bit oracle set is two replays. Phase 6 needs more of them if the port targets 24-bit.
 - The state set covers `.data` only, not the heap.
-- **Window focus.** Losing keyboard focus before a battle changes one state-set piece (`0x7be6a0`) for the whole match (section 2). The probe should fully virtualise the keyboard device (e.g. also wrap `Acquire`/`Unacquire`) so the window's focus doesn't matter.
+- **v6 has not been run end to end.** It only widens one mask (the `0x7be6c0` pointer), which can only turn mismatches into matches. Its evidence is the byte diffs above, not a fresh recording.
+- **Archived logs use the hash set of their time.** They are comparable with a v6 hasher only on the pieces whose masks did not change; see the table "Which hash version each archived log uses" in section 2.
 - The four mode-dependent pieces seen in #11/#12 were masked from their likely fields (v5), but only #13 re-verifies v5 on a new recording.
 - The masks for a few mode-dependent bytes are named only roughly, as "differs recording vs playback, constant in battle".
 - No `.rpd` from a real Windows machine was available.
@@ -234,5 +244,5 @@ The build options and release list come from the Gcenx release pages ([releases]
 2. The lifter must model the precision-control bits for `fmul`/`fadd`/`fdiv` feeding `_ftol` (lifter-tests already covers PC24/PC53 cases), and `FUN_0044fa50` is a good regression target.
 3. Give the port a deterministic HLE clock for `FUN_00412ba0`. Then intro fades match the reference's frame counts, or `--segments` absorbs them, as it does for two reference playbacks.
 4. Audio: try option 4 (probe DSound with PCM capture) or option 1 (new WoW64 Wine), with the user's go-ahead for any download.
-5. Make the probe's keyboard fully scripted (wrap `Acquire`/`Unacquire`/`GetDeviceState` so the game never sees a lost device), then localize the focus-dependent byte in `0x7be6a0`–`0x7beaa0` with a tick-paired dump of a focused and an unfocused playback.
+5. Re-run the playbacks of #8–#13 with v6 to get a uniform v6 reference set for Phase 6. That is one `ref_run.sh` per replay and precision, with each replay's files renamed into a slot from 0–9.
 6. Grow the state set to the heap if gameplay keeps state there. Check by hashing allocations through a `HeapAlloc` hook.

@@ -1,4 +1,4 @@
-# Phase 0 oracle state set, version 5 (2026-11-23). Read by the probe (MBPROBE_STATESET) and
+# Phase 0 oracle state set, version 6 (2026-11-23). Read by the probe (MBPROBE_STATESET) and
 # meant to be read by the port's own hasher the same way. Evidence and method: README.md
 # next to this file.
 #
@@ -48,7 +48,7 @@ mask 0x78b608 0x4      # frame time in ms (FUN_00412ba0, main loop); differs in 
 range 0x7be6a0 0x1848 0x400
 mask 0x7be6a0 0x1      # game mode: VS (recording) vs replay (playback)
 mask 0x7be6b0 0x10     # per-player input source; differs rec/play
-mask 0x7be6c0 0x1
+mask 0x7be6c0 0x4      # heap pointer (e.g. 0x0254ee18 vs 0x0254ed68): differs between runs; v5 masked only its low byte
 mask 0x7bf488 0x2
 mask 0x7bf6c4 0x1
 

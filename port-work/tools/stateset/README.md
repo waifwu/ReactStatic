@@ -2,7 +2,7 @@
 
 `stateset.txt` is the set of game memory the Phase 0 oracle hashes every frame, and that the port must reproduce frame for frame (plan §5, Phase 6). The probe reads it with `MBPROBE_STATESET=tools/stateset/stateset.txt`. The port's hasher should read the same file and hash the same pieces the same way (`hash_words` in `tools/mbprobe/mbprobe.c`, masks zeroed in a copy).
 
-Version 5 covers about 1.33 MB of `.data` in 19 ranges (121 hashed pieces, one `frames.log` column each), with 36 mask lines. Strided masks cover about 2,500 ID fields.
+Version 6 covers about 1.33 MB of `.data`: 19 regions in 22 range lines (121 hashed pieces, one `frames.log` column each), with 36 mask lines,. Strided masks cover about 2,500 ID fields.
 
 Small blocks whose differences were not yet localized are split into 16- or 32-byte pieces, so that a failure shows which bytes are involved and the other pieces still verify: `0x883738`, `0x9e2ed0`, `0xa47130`, `0xa4a500`.
 
@@ -27,6 +27,7 @@ History:
   - per-player config fields +0x04, +0x1c..+0x23 and +0x28..+0x2f of every `0x789cfc` + i×0x34 entry (strided).
 
   These masks change the hashes of 5 pieces (`0x789cf0`, `0x883738`, `0x883758`, `0x9e0ce8`, `0xa47330`). Logs recorded with v3/v4 (#8–#12) are compared with their own version and `--drop` for those pieces; #13 is recorded with v5.
+- **v6**: `0x7be6c0` is masked as a whole dword. It is a heap pointer, and v1–v5 masked only its low byte. Across 30 runs piece `0x7be6a0` took a few constant values, independent of the replay, and tick-paired dumps differ in `0x7be6c1` only. This changes the hash of piece `0x7be6a0`.
 
 ## Method
 
@@ -80,7 +81,7 @@ History:
   - `0x789dcc`, `0x78b608`: millisecond time stamps;
   - `0x78b5fc`, `0x9e0d90`: frame counters that include the wall-clock fade frames;
   - `0x9e2ed8`: intro fade progress (wall-clock steps);
-  - `0xa47330`: a heap pointer; `0xa47338`: a render scratch float;
+  - `0xa47330`, `0x7be6c0`: heap pointers; `0xa47338`: a render scratch float;
   - `0x9da360`: FPS counter;
   - `0x9e2fb8`: POLY_GT4 count (render);
   - `0xa47178`: a seed drawn in the menus;
@@ -97,7 +98,7 @@ History:
   - the font handles `0x883750`–`0x88375b`;
   - the per-player input source `0x9e0dd0`+i×4;
   - two 26-dword tables `0x699850` and `0xa471e8`;
-  - single bytes at `0x7be6c0`, `0x7bf488`, `0x7bf6c4`, `0x7cae10`, `0x94e9cc`, `0xa4734c`, `0xa4738c`.
+  - single bytes at `0x7bf488`, `0x7bf6c4`, `0x7cae10`, `0x94e9cc`, `0xa4734c`, `0xa4738c`.
 
   Their meaning is not decoded beyond what the table says. They are constant through the battle in both runs, so they hold no evolving gameplay state.
 
@@ -131,6 +132,6 @@ History:
   - Other characters, or a 3-round match, may touch state outside the set. A mask may also be missing for an ID field these matches never set.
   - The replays recorded with this set (#7 onward) test it. See `../../PROGRESS-oracle.md`.
 - **Heap.** Only the exe image's `.data` is hashed. Values that look like heap pointers (the stage data at `*0x49ff44`, the texture tables) point at state the probe cannot see. Anything gameplay keeps on the heap is outside the oracle.
-- **Window focus.** Piece `0x7be6a0`–`0x7beaa0` takes one of two constant values in a playback, depending on whether the Wine window lost keyboard focus before the battle started (see `PROGRESS-oracle.md` §2). Every other piece matched across three playbacks of #8. Keep the reference window focused, or leave that piece out, until the byte is found.
+- **Mixed versions in the archive.** Archived logs were hashed with v1–v5; `PROGRESS-oracle.md` §2 lists which pieces differ from v6.
 - **Battle frame 0.** Every match's first battle frame differs in the RNG piece (pre-`srand`). `--segments` reports it as one unmatched frame.
 - **Precision.** The set is precision-sensitive by design. A 24-bit playback of a 53-bit recording differs within a few hundred battle frames: P1 health and the damage stats, from `FUN_0044fa50`. See `PROGRESS-oracle.md` §3.
