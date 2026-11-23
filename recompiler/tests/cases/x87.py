@@ -153,7 +153,14 @@ def check_x87(snip, inp, o, l):
     else:
         nonvalue_ok = False
     cls = None
+    tol = snip.meta.get('tol')
     for label, kind, ob, lb in diffs:
+        if tol is not None and kind == 'f80':
+            u = ulp80(F80(ob), F80(lb))
+            if u is None or u > tol:
+                return ('fail', '%s off by %s ulp(64-bit), tolerance %d: %s' % (label, u, tol, describe(diffs)))
+            cls = cls or dev
+            continue
         c = value_diff_class(kind, ob, lb, pc) if kind in ('f80', 'f64', 'f32') else None
         if c is None and label.startswith('store f') and rc != 0:
             c = RCX                  # fst m32/m64 rounds by RC on x87, to nearest in the lifter
@@ -227,7 +234,7 @@ def arith_dev(inp):
 
 
 def x87_snip(name, setup, op, rng, n_per_cw=6, dev=arith_dev, observe=OBS, stores=STORES, cc=0, input_fn=None,
-             cws=CWS, regs=None, wrap=False):
+             cws=CWS, regs=None, wrap=False, tol=None):
     ins = []
     for pc, rc in cws:
         for _ in range(n_per_cw):
@@ -236,7 +243,7 @@ def x87_snip(name, setup, op, rng, n_per_cw=6, dev=arith_dev, observe=OBS, store
     if wrap:
         b = b[:-1]
     return Snippet('x87/' + name, 'x87', b, ins, MEM, wrap=wrap, check=check_x87,
-                   meta={'stores': stores, 'dev': dev, 'cc': cc, 'regs': regs})
+                   meta={'stores': stores, 'dev': dev, 'cc': cc, 'regs': regs, 'tol': tol})
 
 
 # ------------------------------------------------------------------ sweeps
@@ -537,6 +544,27 @@ def make(rng):
     S.append(x87_snip('fprem', ['fld ' + MB64, 'fld ' + MA], ['fprem'], rng, dev=trans, cc=0x0400))
     S.append(x87_snip('fsin then fmul m32fp', ['fld ' + MA], ['fsin', 'fmul ' + MB32], rng, dev=trans,
                       input_fn=lambda rng, pc, rc: mk_input(rng, pc, rc, a=angle(rng))))
+    # --- precision control must not round transcendental results (SDM vol. 1 8.1.5.2: it applies to
+    #     add/sub/mul/div/sqrt only). Within 2^12 ulp(64-bit) ~ 2^-51 relative: libm's error, not float's.
+    def tr_in(lo, hi, two=False):
+        def f(rng, pc, rc):
+            a = (-1) ** rng.getrandbits(1) * rng.uniform(lo, hi)
+            b = (-1) ** rng.getrandbits(1) * rng.uniform(lo, hi) if two else rng.uniform(-4, 4)
+            return mk_input(rng, pc, rc, a=a, b=b)
+        return f
+    game_cws = [(24, 0), (53, 0)]
+    for name, setup, op, fn in (('fsin', ['fld ' + MA], ['fsin'], tr_in(1e-3, 1.5)),
+                                ('fcos', ['fld ' + MA], ['fcos'], tr_in(1e-3, 1.5)),
+                                ('fptan', ['fld ' + MA], ['fptan'], tr_in(1e-3, 1.2)),
+                                ('fpatan', ['fld ' + MA, 'fld ' + MB64], ['fpatan'], tr_in(1e-3, 1e3, True)),
+                                ('fyl2x', ['fld ' + MB64, 'fld ' + MA], ['fyl2x'],
+                                 lambda rng, pc, rc: mk_input(rng, pc, rc, a=rng.uniform(0.5, 1e6), b=rng.uniform(-4, 4)))):
+        S.append(x87_snip('precision control does not round %s' % name, setup, op, rng, n_per_cw=24, cws=game_cws,
+                          input_fn=fn, dev=lambda inp: TRANS, tol=1 << 12, observe=[], stores=[(SWO, 'sw')]))
+    S.append(x87_snip('precision control does not round fscale', ['fld ' + MB64, 'fld ' + MA], ['fscale'], rng,
+                      n_per_cw=24, cws=game_cws, dev=lambda inp: TRANS, tol=0, observe=[], stores=[(SWO, 'sw')],
+                      input_fn=lambda rng, pc, rc: mk_input(rng, pc, rc, a=rng.uniform(-1e3, 1e3),
+                                                            b=float(rng.randint(-60, 60)))))
     # --- 24-bit double rounding: operands wider than 24 bits, constructed ties
     def dr_input(rng, pc, rc):
         k = rng.randint(1, 1000)
