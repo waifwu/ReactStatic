@@ -620,7 +620,7 @@ static uint32_t dd_CreateSurface(HleCtx *c)
             s->live = 0;
             return DDERR_INVALIDPIXELFORMAT;
         }
-        if (!(caps & 0x1000)) s->caps |= 0x4000 | 0x10000000; /* non-textures: VIDEOMEMORY LOCALVIDMEM */
+        if (!(caps & (0x1000 | 0x800))) s->caps |= 0x4000 | 0x10000000; /* VIDEOMEMORY LOCALVIDMEM unless texture/SYSTEMMEMORY */
     }
     if (caps & 0x8) hle_log("  CreateSurface: complex/flip chains are not implemented (caps %08x)\n", caps);
     s->pitch = ((uint32_t)s->w * (uint32_t)PF[s->pf].bpp / 8 + 3u) & ~3u;

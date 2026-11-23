@@ -374,6 +374,19 @@ void hle_frame_init(void)
         snprintf(buf, sizeof buf, "%s", v);
         for (char *t = strtok(buf, ","); t && dump_at_n < 256; t = strtok(NULL, ",")) dump_at[dump_at_n++] = (unsigned)strtoul(t, NULL, 10);
     }
+    if (frames_log) { /* the probe's header, so port-work/tools/compare_hashes.py reads both */
+        fprintf(frames_log, "# frame elapsed_ms limiter_mode fpu_cw replay_mode scene%s\n",
+                !hash_mode ? "" : hash_ranges_n ? " [hashes of MBPROBE_HASH_RANGES pieces]" : " [24 hashes of .data in 256 KB chunks, from 0x476000]");
+        fprintf(frames_log, "# pieces:");
+        if (hash_ranges_n) {
+            for (int r = 0; r < hash_ranges_n; r++)
+                for (uint32_t a = hash_ranges[r].start; a < hash_ranges[r].start + hash_ranges[r].len; a += hash_ranges[r].gran)
+                    fprintf(frames_log, " %#x", a);
+        } else {
+            for (uint32_t a = DATA_START; a < DATA_END; a += HASH_CHUNK) fprintf(frames_log, " %#x", a);
+        }
+        fputc('\n', frames_log);
+    }
     if ((v = getenv("MBR_INPUT")) && *v) load_script(v);
     v = getenv("MBR_WATCHDOG");
     wd_secs = v ? (unsigned)strtoul(v, NULL, 10) : (getenv("MBR_HEADLESS") && atoi(getenv("MBR_HEADLESS")) ? 20u : 0u);

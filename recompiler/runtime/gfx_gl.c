@@ -107,7 +107,7 @@ static const char *FS =
     "  o_color = cur;\n"
     "}\n";
 
-static GLuint prog, vao, vbo, ibo;
+static GLuint prog, vao, vbo, ibo, white_tex; /* white_tex: bound to units a stage does not sample */
 static GLint u_rt, u_s0a, u_s0b, u_s1a, u_s1b, u_misc, u_tfactor;
 static unsigned long n_draws, n_tris, n_uploads;
 static char renderer_name[256];
@@ -190,6 +190,13 @@ int gfx_init(void)
     glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, (void *)offsetof(GfxVertex, specular));
     glEnableVertexAttribArray(3);
     glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, st, (void *)offsetof(GfxVertex, u0));
+    static const uint8_t white[4] = { 255, 255, 255, 255 };
+    glGenTextures(1, &white_tex);
+    glBindTexture(GL_TEXTURE_2D, white_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -344,7 +351,7 @@ void gfx_draw(int rt, const GfxState *s, int prim, const GfxVertex *v, int nv, c
         glUniform4i(i ? u_s1a : u_s0a, stage_on[i] ? g->colorop : 1, g->carg1, g->carg2, g->alphaop);
         glUniform4i(i ? u_s1b : u_s0b, g->aarg1, g->aarg2, has, g->texcoord);
         glActiveTexture(GL_TEXTURE0 + (GLenum)i);
-        glBindTexture(GL_TEXTURE_2D, has ? textures[g->tex] : 0);
+        glBindTexture(GL_TEXTURE_2D, has ? textures[g->tex] : white_tex);
         glBindSampler((GLuint)i, has ? sampler_for(g) : 0);
     }
     glUniform4i(u_misc, s->specular_enable, s->alphatest_enable, s->alphafunc, s->alpharef);
