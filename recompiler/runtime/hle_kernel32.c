@@ -6,6 +6,7 @@
 #include "hle_thread.h"
 #include "layout.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -20,7 +21,7 @@ uint32_t g_last_error;
 #define SETERR(e) (g_last_error = (e))
 
 /* ------------------------------------------------------------------ handles */
-enum { H_FREE, H_FILE, H_MUTEX, H_EVENT, H_THREAD, H_MAPPING };
+enum { H_FREE, H_FILE, H_MUTEX, H_EVENT, H_THREAD, H_MAPPING, H_FIND };
 typedef struct { int kind; int fd; int thread; char path[1024]; } Handle;
 #define H_BASE 0xACu
 #define H_MAX 256
@@ -246,6 +247,173 @@ static uint32_t k_DeleteFileA(HleCtx *c)
     char ov[1100];
     snprintf(ov, sizeof ov, "%s/%s", hle_config()->overlay_dir, rel);
     if (unlink(ov) != 0) { SETERR(2); return 0; }
+    return 1;
+}
+
+static uint32_t k_SetFileAttributesA(HleCtx *c)
+{
+    /* attributes are not modelled (every write goes to the overlay anyway); succeed for files that exist */
+    char host[1100], rel[1024];
+    struct stat st;
+    if (map_path(gstr(ARG(0)), host, sizeof host, rel, sizeof rel) < 0 || stat(host, &st) != 0) {
+        SETERR(2);
+        return 0;
+    }
+    return 1;
+}
+
+/* ---- FindFirstFileA / FindNextFileA (the replay browser lists .\\replay\\*.RPD) ---- */
+typedef struct { char name[260]; uint32_t attr; uint64_t size; int64_t mtime; } FindEnt;
+static struct { FindEnt *e; int n, pos; } finds[H_MAX];
+
+static int wild_match(const char *m, const char *s)
+{
+    for (; *m; m++, s++) {
+        if (*m == '*') {
+            for (const char *t = s;; t++) {
+                if (wild_match(m + 1, t)) return 1;
+                if (!*t) return 0;
+            }
+        }
+        if (!*s) return 0;
+        if (*m != '?' && tolower((unsigned char)*m) != tolower((unsigned char)*s)) return 0;
+    }
+    return *s == 0;
+}
+
+static void find_scan(int slot, const char *dir, const char *mask)
+{
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") || !wild_match(mask, de->d_name)) continue;
+        int dup = 0;
+        for (int i = 0; i < finds[slot].n; i++)
+            if (!strcasecmp(finds[slot].e[i].name, de->d_name)) dup = 1;
+        if (dup) continue;
+        char full[1400];
+        snprintf(full, sizeof full, "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        finds[slot].e = realloc(finds[slot].e, sizeof(FindEnt) * (size_t)(finds[slot].n + 1));
+        FindEnt *e = &finds[slot].e[finds[slot].n++];
+        snprintf(e->name, sizeof e->name, "%s", de->d_name);
+        e->attr = S_ISDIR(st.st_mode) ? 0x10u : 0x20u;
+        e->size = (uint64_t)st.st_size;
+        e->mtime = (int64_t)st.st_mtime;
+    }
+    closedir(d);
+}
+
+static uint64_t unix_to_filetime(int64_t t) { return (uint64_t)(t + 11644473600ll) * 10000000ull; }
+
+static void put_find_data(uint32_t p, const FindEnt *e)
+{
+    guest_memset(p, 0, 320);
+    wr32(p, e->attr);
+    uint64_t ft = unix_to_filetime(e->mtime);
+    for (int k = 0; k < 3; k++) wr64(p + 4 + 8u * (uint32_t)k, ft);
+    wr32(p + 28, (uint32_t)(e->size >> 32));
+    wr32(p + 32, (uint32_t)e->size);
+    gput_str(p + 44, e->name, 260);
+}
+
+static uint32_t k_FindFirstFileA(HleCtx *c)
+{
+    const char *gp = gstr(ARG(0));
+    char dirpart[1024], mask[260];
+    const char *sl = strrchr(gp, '\\');
+    if (!sl) sl = strrchr(gp, '/');
+    if (sl) { snprintf(dirpart, sizeof dirpart, "%.*s", (int)(sl - gp), gp); snprintf(mask, sizeof mask, "%s", sl + 1); }
+    else { snprintf(dirpart, sizeof dirpart, "."); snprintf(mask, sizeof mask, "%s", gp); }
+    uint32_t h = handle_new(H_FIND);
+    if (!h) { SETERR(4); return 0xFFFFFFFFu; }
+    int slot = (int)((h - H_BASE) / 4);
+    finds[slot].n = finds[slot].pos = 0;
+    char host[1100], rel[1024];
+    int m = map_path(dirpart, host, sizeof host, rel, sizeof rel);
+    if (m == 1) {
+        char ov[1100], gd[1100];
+        snprintf(ov, sizeof ov, "%s/%s", hle_config()->overlay_dir, rel);
+        snprintf(gd, sizeof gd, "%s/%s", hle_config()->game_dir, rel);
+        find_scan(slot, ov, mask);
+        find_scan(slot, gd, mask);
+    } else if (m == 0) {
+        find_scan(slot, host, mask);
+    }
+    hle_log("  FindFirstFileA: %d match(es)\n", finds[slot].n);
+    if (!finds[slot].n) {
+        handles[slot].kind = H_FREE;
+        SETERR(2);
+        return 0xFFFFFFFFu;
+    }
+    put_find_data(ARG(1), &finds[slot].e[finds[slot].pos++]);
+    return h;
+}
+
+static uint32_t k_FindNextFileA(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    if (!p || p->kind != H_FIND) { SETERR(6); return 0; }
+    int slot = (int)(p - handles);
+    if (finds[slot].pos >= finds[slot].n) { SETERR(18); return 0; } /* ERROR_NO_MORE_FILES */
+    put_find_data(ARG(1), &finds[slot].e[finds[slot].pos++]);
+    return 1;
+}
+
+static uint32_t k_FindClose(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    if (!p || p->kind != H_FIND) { SETERR(6); return 0; }
+    int slot = (int)(p - handles);
+    free(finds[slot].e);
+    finds[slot].e = NULL;
+    finds[slot].n = 0;
+    p->kind = H_FREE;
+    return 1;
+}
+
+static uint32_t k_GetFileTime(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    struct stat st;
+    if (!p || p->fd < 0 || fstat(p->fd, &st) != 0) { SETERR(6); return 0; }
+    uint64_t ft = unix_to_filetime((int64_t)st.st_mtime);
+    for (int k = 1; k <= 3; k++)
+        if (ARG(k)) wr64(ARG(k), ft);
+    return 1;
+}
+
+/* the HLE runs on UTC (GetTimeZoneInformation reports bias 0) */
+static uint32_t k_FileTimeToLocalFileTime(HleCtx *c) { wr64(ARG(1), rd64(ARG(0))); return 1; }
+
+static uint32_t k_FileTimeToSystemTime(HleCtx *c)
+{
+    uint64_t ft = rd64(ARG(0));
+    time_t t = (time_t)(ft / 10000000ull) - (time_t)11644473600ll;
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    uint32_t p = ARG(1);
+    wr16(p, (uint32_t)tm.tm_year + 1900);
+    wr16(p + 2, (uint32_t)tm.tm_mon + 1);
+    wr16(p + 4, (uint32_t)tm.tm_wday);
+    wr16(p + 6, (uint32_t)tm.tm_mday);
+    wr16(p + 8, (uint32_t)tm.tm_hour);
+    wr16(p + 10, (uint32_t)tm.tm_min);
+    wr16(p + 12, (uint32_t)tm.tm_sec);
+    wr16(p + 14, (uint32_t)((ft / 10000ull) % 1000ull));
+    return 1;
+}
+
+static uint32_t k_FileTimeToDosDateTime(HleCtx *c)
+{
+    uint64_t ft = rd64(ARG(0));
+    time_t t = (time_t)(ft / 10000000ull) - (time_t)11644473600ll;
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    if (ARG(1)) wr16(ARG(1), (uint32_t)((tm.tm_year - 80) << 9 | (tm.tm_mon + 1) << 5 | tm.tm_mday));
+    if (ARG(2)) wr16(ARG(2), (uint32_t)(tm.tm_hour << 11 | tm.tm_min << 5 | tm.tm_sec / 2));
     return 1;
 }
 
@@ -604,17 +772,19 @@ static uint32_t k_GetDriveTypeA(HleCtx *c)
     return (p[0] == 'C' || p[0] == 'c') ? 3u : 1u;
 }
 
+static uint32_t k_VerLanguageNameA(HleCtx *c)
+{
+    /* Wine answers with the locale's LOCALE_SENGLANGUAGE: "English" for 0x409 (reference Debug.txt) */
+    uint32_t lang = ARG(0), buf = ARG(1), n = ARG(2);
+    const char *name = (lang & 0x3FF) == 0x09 ? "English" : (lang & 0x3FF) == 0x11 ? "Japanese" : "Language Neutral";
+    if (buf && n) gput_str(buf, name, n);
+    return (uint32_t)strlen(name);
+}
+
 static uint32_t k_GetSystemDefaultLangID(HleCtx *c) { (void)c; return 0x409; }
 
 /* ------------------------------------------------------------------ time */
-static struct timespec t0;
-static uint64_t now_ns(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    if (!t0.tv_sec && !t0.tv_nsec) t0 = ts;
-    return (uint64_t)(ts.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(ts.tv_nsec - t0.tv_nsec);
-}
+static uint64_t now_ns(void) { return (uint64_t)(hle_clock() * 1e9); }
 
 static uint32_t k_GetTickCount(HleCtx *c) { (void)c; return 1000000u + (uint32_t)(now_ns() / 1000000u); }
 
@@ -837,7 +1007,9 @@ static uint32_t k_CompareStringA(HleCtx *c)
 #define K(name, fmt) { "KERNEL32.DLL", #name, -1, fmt, k_##name }
 const HleDef hle_kernel32[] = {
     K(CreateFileA, "sxxxxxx"), K(ReadFile, ""), K(WriteFile, ""), K(GetFileSize, ""), K(SetFilePointer, ""),
-    K(CloseHandle, ""), K(GetFileAttributesA, "s"), K(DeleteFileA, "s"), K(FlushFileBuffers, ""),
+    K(CloseHandle, ""), K(GetFileAttributesA, "s"), K(SetFileAttributesA, "sx"), K(DeleteFileA, "s"), K(FindFirstFileA, "sx"),
+    K(FindNextFileA, ""), K(FindClose, ""), K(GetFileTime, ""), K(FileTimeToLocalFileTime, ""),
+    K(FileTimeToSystemTime, ""), K(FileTimeToDosDateTime, ""), K(FlushFileBuffers, ""),
     K(HeapCreate, ""), K(HeapDestroy, ""), K(HeapAlloc, ""), K(HeapFree, ""), K(HeapSize, ""), K(HeapReAlloc, ""),
     K(GlobalAlloc, ""), K(GlobalFree, ""), K(VirtualAlloc, ""), K(VirtualFree, ""),
     K(GetVersion, ""), K(GetVersionExA, ""), K(GetCommandLineA, ""),
@@ -847,7 +1019,7 @@ const HleDef hle_kernel32[] = {
     K(OutputDebugStringA, "s"), K(CreateMutexA, "xxs"), K(ReleaseMutex, ""), K(CreateEventA, "xxxs"),
     K(WaitForSingleObject, ""), K(WaitForMultipleObjects, ""), K(SetThreadPriority, ""), K(CreateThread, ""),
     K(ExitThread, ""), K(Sleep, ""),
-    K(GetSystemInfo, ""), K(GlobalMemoryStatus, ""), K(GetDriveTypeA, "s"), K(GetSystemDefaultLangID, ""),
+    K(GetSystemInfo, ""), K(GlobalMemoryStatus, ""), K(GetDriveTypeA, "s"), K(GetSystemDefaultLangID, ""), K(VerLanguageNameA, "xxx"),
     K(GetTickCount, ""), K(QueryPerformanceFrequency, ""), K(QueryPerformanceCounter, ""),
     K(GetLocalTime, ""), K(GetSystemTime, ""), K(GetTimeZoneInformation, ""),
     K(GetACP, ""), K(GetOEMCP, ""), K(GetCPInfo, ""), K(MultiByteToWideChar, "xxsxxx"),

@@ -12,3 +12,9 @@ int thr_current(void);
 int thr_done(int target);
 uint32_t thr_exit_code(int target);
 void thr_report(FILE *f);
+void thr_dump_states(FILE *f);
+
+/* guest clock (seconds since start): real time when paced, virtual when unpaced */
+double hle_clock(void);
+int hle_clock_is_virtual(void);
+void hle_clock_frame(void);   /* the frame limiter presented a frame */

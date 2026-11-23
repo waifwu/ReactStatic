@@ -21,7 +21,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 #define ADDR_LIMITER 0x0040f8a0u
 #define ADDR_FRAME_COUNTER 0x00644074u  /* incremented by every limiter call */
@@ -36,7 +39,7 @@
 /* ------------------------------------------------------------------ settings */
 static char out_dir[1024];
 static FILE *frames_log;
-static unsigned frame_no, exit_at, dump_every, log_frames = 3;
+static unsigned frame_no, exit_at, dump_every, log_frames = 3, logwin_a, logwin_b;
 static unsigned dump_at[256];
 static int dump_at_n, hash_mode;
 static struct { uint32_t start, len, gran; } hash_ranges[32];
@@ -330,6 +333,23 @@ static void parse_ranges(const char *v, int masks)
     }
 }
 
+/* Watchdog (MBR_WATCHDOG seconds, default 20 headless / off with a window): when no
+ * frame reaches the limiter for that long, report every fiber and stop. A spin-on-flag
+ * or a wait nobody satisfies then ends the run with a diagnosis instead of a hang. */
+static volatile unsigned wd_last_frame;
+static unsigned wd_secs, wd_idle;
+static void on_alarm(int sig)
+{
+    (void)sig;
+    if (frame_no != wd_last_frame) { wd_last_frame = frame_no; wd_idle = 0; return; }
+    if (++wd_idle < wd_secs) return;
+    fprintf(stderr, "\nwatchdog: no frame for %u s (last frame %u)\n", wd_secs, frame_no);
+    thr_dump_states(stderr);
+    hle_log("watchdog: no frame for %u s (last frame %u)\n", wd_secs, frame_no);
+    hle_flush_log();
+    _exit(4);
+}
+
 void hle_frame_init(void)
 {
     const char *v = getenv("MBR_OUT");
@@ -341,6 +361,11 @@ void hle_frame_init(void)
     if ((v = getenv("MBR_EXIT_AT"))) exit_at = (unsigned)strtoul(v, NULL, 10);
     if ((v = getenv("MBR_DUMP_EVERY"))) dump_every = (unsigned)strtoul(v, NULL, 10);
     if ((v = getenv("MBR_LOG_FRAMES"))) log_frames = (unsigned)strtoul(v, NULL, 10);
+    if ((v = getenv("MBR_LOG_WINDOW"))) {
+        char *dash = strchr(v, '-');
+        logwin_a = (unsigned)strtoul(v, NULL, 10);
+        logwin_b = dash ? (unsigned)strtoul(dash + 1, NULL, 10) : logwin_a;
+    }
     if ((v = getenv("MBR_HASH"))) hash_mode = atoi(v);
     if ((v = getenv("MBR_HASH_RANGES"))) parse_ranges(v, 0);
     if ((v = getenv("MBR_HASH_MASK"))) parse_ranges(v, 1);
@@ -350,6 +375,13 @@ void hle_frame_init(void)
         for (char *t = strtok(buf, ","); t && dump_at_n < 256; t = strtok(NULL, ",")) dump_at[dump_at_n++] = (unsigned)strtoul(t, NULL, 10);
     }
     if ((v = getenv("MBR_INPUT")) && *v) load_script(v);
+    v = getenv("MBR_WATCHDOG");
+    wd_secs = v ? (unsigned)strtoul(v, NULL, 10) : (getenv("MBR_HEADLESS") && atoi(getenv("MBR_HEADLESS")) ? 20u : 0u);
+    if (wd_secs) {
+        signal(SIGALRM, on_alarm);
+        struct itimerval it = { { 1, 0 }, { 1, 0 } };
+        setitimer(ITIMER_REAL, &it, NULL);
+    }
     hle_log("frames: out %s, exit at %u, dump every %u, %d dump frames, hash mode %d\n", out_dir, exit_at, dump_every,
             dump_at_n, hash_mode);
 }
@@ -424,11 +456,14 @@ static void frame_limiter(void)
     if (run_script()) dump = 1;
     if (dump) dump_target();
     if (frame_no == 1) hle_log("first frame reached the limiter (mode %d)\n", mode);
+    hle_log("--- frame %u\n", frame_no);
     if (exit_at && frame_no == exit_at) finish("MBR_EXIT_AT reached", 0);
     if (frame_no == log_frames) {
         hle_log("frame %u: from here on each call site is logged only for its first occurrences (MBR_LOG_FRAMES)\n", frame_no);
         hle_set_quiet(1);
     }
+    if (logwin_a && frame_no == logwin_a) { hle_log("frame %u: verbose logging on (MBR_LOG_WINDOW)\n", frame_no); hle_set_quiet(0); }
+    if (logwin_a && frame_no == logwin_b + 1) { hle_log("frame %u: verbose logging off\n", frame_no); hle_set_quiet(1); }
     if (rd32(ADDR_DDRAW)) {
         /* the original waits (pumping messages), then blits the back buffer to the window */
         host_poll();
@@ -437,6 +472,7 @@ static void frame_limiter(void)
             if (!sent++) hle_user32_post_close();
         }
         if (!hle_user32_pump()) finish("WM_QUIT", 0);
+        if (mode) hle_clock_frame();
         thr_yield();
         pace(mode);
         hle_gfx_present_backbuffer();

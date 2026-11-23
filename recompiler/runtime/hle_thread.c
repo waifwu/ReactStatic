@@ -42,11 +42,68 @@ typedef struct Thr {
     unsigned long switches_in;
 } Thr;
 
-static Thr thr[MAX_THREADS];
+static Thr thr[MAX_THREADS] = { [0] = { .state = T_READY } }; /* fiber 0 is the main thread */
 static int n_thr = 1, cur;          /* thread 0 is the main thread */
 static unsigned long n_switches;
 
 int thr_current(void) { return cur; }
+
+/* ------------------------------------------------------------------ guest clock
+ * Paced runs (a visible window): real monotonic time. Unpaced runs (MBR_PACE=0, the
+ * default with MBR_HEADLESS=1): a virtual clock that advances 1/60 s per presented
+ * frame, jumps to the next wake-up when every fiber is blocked, and creeps 1 us per
+ * query so busy-waits on the clock still end. Unattended runs then see the same
+ * timing per frame as a paced run (loader fibers make the same progress per frame),
+ * and they repeat exactly. */
+static int clock_virtual = -1;
+static double vclock, rclock0, vframe;
+
+static void clock_init(void)
+{
+    if (clock_virtual >= 0) return;
+    const char *p = getenv("MBR_PACE"), *h = getenv("MBR_HEADLESS");
+    int headless = h && atoi(h), pace = p ? atoi(p) : !headless;
+    clock_virtual = !pace;
+    rclock0 = host_now();
+}
+
+static double clock_peek(void)
+{
+    clock_init();
+    return clock_virtual ? vclock : host_now() - rclock0;
+}
+
+double hle_clock(void)
+{
+    clock_init();
+    if (!clock_virtual) return host_now() - rclock0;
+    vclock += 1e-6;
+    return vclock;
+}
+
+int hle_clock_is_virtual(void)
+{
+    clock_init();
+    return clock_virtual;
+}
+
+void hle_clock_frame(void)
+{
+    clock_init();
+    if (!clock_virtual) return;
+    vframe += 1.0 / 60.0;
+    if (vclock < vframe) vclock = vframe;
+    else vframe = vclock; /* the frame took longer than 1/60 s of guest time (sleeps): restart from here */
+}
+
+static void clock_wait_until(double t)
+{
+    if (clock_virtual) {
+        if (vclock < t) vclock = t;
+    } else {
+        host_sleep(t - clock_peek());
+    }
+}
 
 static void switch_to(int n)
 {
@@ -85,7 +142,7 @@ static int runnable(int i, double now)
 static void schedule(void)
 {
     for (;;) {
-        double now = host_now();
+        double now = clock_peek();
         for (int k = 1; k <= n_thr; k++) {
             int i = (cur + k) % n_thr;
             if (runnable(i, now)) {
@@ -102,14 +159,14 @@ static void schedule(void)
                     cpu.cur_fn);
             hle_stop("deadlock: all guest threads blocked");
         }
-        host_sleep(next - now);
+        clock_wait_until(next);
     }
 }
 
 void thr_yield(void)
 {
     if (n_thr == 1) return;
-    double now = host_now();
+    double now = clock_peek();
     for (int k = 1; k < n_thr; k++) {
         int i = (cur + k) % n_thr;
         if (runnable(i, now)) {
@@ -191,12 +248,12 @@ void thr_exit(uint32_t code)
 void thr_sleep(uint32_t ms)
 {
     if (n_thr == 1) {
-        host_sleep(ms / 1000.0);
+        clock_wait_until(clock_peek() + ms / 1000.0);
         return;
     }
     Thr *t = &thr[cur];
     t->state = T_SLEEP;
-    t->wake = host_now() + ms / 1000.0;
+    t->wake = clock_peek() + ms / 1000.0;
     schedule();
     t->state = T_READY;
 }
@@ -209,10 +266,32 @@ uint32_t thr_wait(int target, uint32_t timeout_ms)
     Thr *t = &thr[cur];
     t->state = T_WAIT;
     t->wait_thr = target;
-    t->wake = timeout_ms == 0xFFFFFFFFu ? -1 : host_now() + timeout_ms / 1000.0;
+    t->wake = timeout_ms == 0xFFFFFFFFu ? -1 : clock_peek() + timeout_ms / 1000.0;
     schedule();
     t->state = T_READY;
     return (uint32_t)t->wait_result;
+}
+
+/* for the watchdog and the end-of-run report: what each fiber is doing */
+void thr_dump_states(FILE *f)
+{
+    static const char *st[] = { "free", "ready", "sleeping", "waiting", "finished" };
+    double now = clock_peek();
+    for (int i = 0; i < n_thr; i++) {
+        const CPU *c = i == cur ? &cpu : &thr[i].cpu;
+        fprintf(f, "    fiber %d%s: %s, last guest function %08x, esp %08x", i, i == cur ? " (running)" : "", st[thr[i].state],
+                c->cur_fn, c->r[R_ESP]);
+        if (thr[i].state == T_SLEEP || (thr[i].state == T_WAIT && thr[i].wake >= 0))
+            fprintf(f, ", wakes in %.3f s", thr[i].wake - now);
+        if (thr[i].state == T_WAIT) fprintf(f, ", waiting for fiber %d", thr[i].wait_thr);
+        /* return addresses on the guest stack, to place the wait */
+        fprintf(f, "\n      stack:");
+        for (int k = 0, n = 0; k < 64 && n < 8; k++) {
+            uint32_t v = rd32(c->r[R_ESP] + 4u * (uint32_t)k);
+            if (v >= 0x401000u && v < 0x473000u) { fprintf(f, " %08x", v); n++; }
+        }
+        fprintf(f, "\n");
+    }
 }
 
 int thr_done(int target) { return target > 0 && target < n_thr && thr[target].state == T_DONE; }
@@ -221,6 +300,7 @@ uint32_t thr_exit_code(int target) { return thr[target].exit_code; }
 void thr_report(FILE *f)
 {
     if (n_thr == 1) return;
+    thr_dump_states(f);
     fprintf(f, "  guest threads: %d created, %lu switches\n", n_thr - 1, n_switches);
     static const char *st[] = { "free", "ready", "sleeping", "waiting", "finished" };
     for (int i = 1; i < n_thr; i++)

@@ -4,6 +4,7 @@
 #include "hle.h"
 #include "layout.h"
 #include "hle_gfx.h"
+#include "hle_thread.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -45,9 +46,7 @@ static uint32_t a_RegCloseKey(HleCtx *c) { (void)c; return 0; }
 static uint32_t w_timeGetTime(HleCtx *c)
 {
     (void)c;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+    return 5000000u + (uint32_t)(hle_clock() * 1000.0); /* guest clock (hle_thread.c) */
 }
 
 /* ------------------------------------------------------------------ generic COM object */

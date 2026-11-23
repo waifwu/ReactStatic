@@ -63,7 +63,8 @@ void hle_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void hle_flush_log(void);
 void hle_stop(const char *why) RT_NORETURN;
 void hle_note_unimplemented(const HleDef *d);
-void hle_set_quiet(int on);   /* after the first frames: log each HLE entry point only for its first calls */
+void hle_set_quiet(int on);
+int hle_log_verbose(void);    /* full call logging is on (start-up frames, MBR_LOG_WINDOW) */   /* after the first frames: log each HLE entry point only for its first calls */
 void hle_frame_init(void);    /* hle_frame.c: MBR_OUT, MBR_INPUT, dumps, exit frame */
 void hle_frame_report(FILE *f);
 

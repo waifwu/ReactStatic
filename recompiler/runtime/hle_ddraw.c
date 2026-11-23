@@ -1184,6 +1184,17 @@ static uint32_t draw(uint32_t type, uint32_t fvf, uint32_t verts, uint32_t nv, u
     }
     GfxState g;
     build_state(&g);
+    if (hle_log_verbose()) {
+        const GfxVertex *v = &vbuf[0];
+        hle_log("  draw prim %u fvf %x nv %u ni %u | tex0 #%d %s tex1 #%d %s | s0 %d(%x,%x)/%d(%x,%x) s1 %d(%x,%x)/%d(%x,%x) tci %d,%d"
+                " | blend %d %d/%d atest %d %d/%d spec %d | v0 %.1f,%.1f z%.3f w%.3f d%08x s%08x uv %.3f,%.3f %.3f,%.3f\n",
+                type, fvf, nv, ni, dev.tex[0], dev.tex[0] ? PF[surfs[dev.tex[0]].pf].name : "-", dev.tex[1],
+                dev.tex[1] ? PF[surfs[dev.tex[1]].pf].name : "-", g.st[0].colorop, g.st[0].carg1, g.st[0].carg2,
+                g.st[0].alphaop, g.st[0].aarg1, g.st[0].aarg2, g.st[1].colorop, g.st[1].carg1, g.st[1].carg2,
+                g.st[1].alphaop, g.st[1].aarg1, g.st[1].aarg2, g.st[0].texcoord, g.st[1].texcoord, g.blend_enable,
+                g.srcblend, g.destblend, g.alphatest_enable, g.alphafunc, g.alpharef, g.specular_enable, v->x, v->y, v->z,
+                v->rhw, v->diffuse, v->specular, v->u0, v->v0, v->u1, v->v1);
+    }
     gfx_draw(rt->rt, &g, (int)type, vbuf, (int)nv, idx ? ibuf : NULL, (int)ni);
     rt->gpu_dirty = 1;
     dev.draws++;

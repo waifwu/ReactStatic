@@ -76,6 +76,7 @@ void hle_flush_log(void)
 static unsigned long n_calls;
 static int quiet;
 static unsigned quiet_repeat = 20;
+int hle_log_verbose(void) { return !quiet; }
 void hle_set_quiet(int on)
 {
     const char *v = getenv("MBR_LOG_REPEAT");

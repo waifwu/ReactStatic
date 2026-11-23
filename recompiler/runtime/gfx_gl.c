@@ -32,7 +32,9 @@ static const char *VS =
     "void main() {\n"
     "  float w = a_pos.w > 0.0 ? 1.0 / a_pos.w : 1.0;\n"
     "  vec2 ndc = (a_pos.xy + 0.5) / u_rt * 2.0 - 1.0;\n" /* D3D pixel centres; row 0 = top */
-    "  gl_Position = vec4(ndc, a_pos.z * 2.0 - 1.0, 1.0) * w;\n"
+    /* depth is clamped, not clipped: the game draws its fighters at z ~500 (Wine clamps
+     * depth too; WebGL2 has no depth clamp, so it is done here) */
+    "  gl_Position = vec4(ndc, clamp(a_pos.z * 2.0 - 1.0, -1.0, 1.0), 1.0) * w;\n"
     "  v_diffuse = a_diffuse.bgra;\n"
     "  v_specular = a_specular.bgra;\n"
     "  v_uv = a_uv;\n"
