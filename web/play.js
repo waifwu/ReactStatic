@@ -14,6 +14,7 @@
 //                        always the case here except in unattended runs; MBR_SOUND)
 //   mute=1               sound runs, but through a gain of 0 (measurements without speakers)
 //   audioLatency=MS      how far the audio device plays behind the game's mix (default 40)
+//   integer=1            scale by whole multiples only; fullscreen=off, escape=browser: see lib/fullscreen.js
 //
 // A run configuration is { env, files, seed, resetUser, report, collect }:
 //   env        MBR_* variables for the runtime (recompiler/README.md)
@@ -30,6 +31,7 @@
 import { mountGameFs } from './lib/vfs.js';
 import { hasJspi, installJspi } from './lib/jspi.js';
 import { createAudioOutput } from './lib/audio.js';
+import { setupFullscreen } from './lib/fullscreen.js';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
@@ -183,6 +185,8 @@ function readTree(FS, dir, out = []) {
 async function main() {
   layoutCanvas();
   window.addEventListener('resize', layoutCanvas);
+  const fullscreen = setupFullscreen({ stage: $('stage'), canvas: $('canvas'), button: $('fullscreen'), relayout: layoutCanvas, params, auto: !params.get('run') });
+  window.mbrFullscreen = fullscreen;
   const t0 = performance.now();
   const timing = {};
 
@@ -248,6 +252,7 @@ async function main() {
   if (params.get('sound')) env.MBR_SOUND = params.get('sound') === '0' ? '0' : '1';
 
   const host = makeHost(fs, cfg);
+  host.onDisplayMode = fullscreen.gameMode; // the game's own full-screen setting (runtime/host_display.c)
   const audioCfg = cfg.audio || {};
   const audio = createAudioOutput({
     workletUrl: new URL('./lib/audio-worklet.js', import.meta.url).href,
