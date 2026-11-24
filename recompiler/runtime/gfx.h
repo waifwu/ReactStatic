@@ -27,6 +27,7 @@ typedef struct GfxState {
     int blend_enable, srcblend, destblend;      /* D3DBLEND_* */
     int alphatest_enable, alphafunc, alpharef;  /* D3DCMP_*, 0..255 */
     int specular_enable;
+    int dither_enable;                          /* D3DRENDERSTATE_DITHERENABLE (16-bit targets only) */
     uint32_t tfactor;                           /* D3DCOLOR */
     int vp_x, vp_y, vp_w, vp_h;                 /* viewport = scissor for pre-transformed vertices */
 } GfxState;
@@ -48,6 +49,10 @@ void gfx_texture_upload(int tex, int w, int h, const uint8_t *rgba);   /* RGBA8,
 void gfx_texture_free(int tex);
 
 int gfx_target_new(int w, int h);   /* RGBA8 colour target (alpha kept at 1: the game's targets are XRGB) */
+/* The same with a storage format: the back buffer of a 16-bit display mode is stored at
+ * 16 bits, so draws, blends and readbacks have the precision they have on a 16-bit display. */
+enum { GFX_FMT_RGBA8, GFX_FMT_RGB565, GFX_FMT_RGB555 };
+int gfx_target_new_fmt(int w, int h, int fmt);
 void gfx_target_clear(int rt, int x0, int y0, int x1, int y1, uint32_t argb);
 void gfx_target_read(int rt, uint8_t *rgba);          /* w*h*4, top row first */
 void gfx_target_write(int rt, const uint8_t *rgba);

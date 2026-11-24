@@ -15,6 +15,7 @@
 #include "layout.h"
 #include "gfx.h"
 #include "hle_gfx.h"
+#include "host.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,9 @@
 #define DDERR_INVALIDPARAMS 0x80070057u
 #define DDERR_INVALIDPIXELFORMAT 0x88760091u
 #define DDERR_NOTLOCKED 0x887601CCu
+#define DDERR_INVALIDMODE 0x88760050u
+#define DDERR_NOEXCLUSIVEMODE 0x887600E1u
+#define DDERR_NOTFLIPPABLE 0x887600E9u
 #define E_NOINTERFACE 0x80004002u
 
 /* ------------------------------------------------------------------ display (as the Wine reference) */
@@ -45,6 +49,34 @@ static const struct { const char *name; int bpp; uint32_t flags, r, g, b, a; } P
     [PF_Z32] = { "D32", 32, 0x400, 0, 0xFFFFFFFFu, 0, 0 },
 };
 #define DISP_PF PF_XRGB8888
+
+/* The display mode. Windowed (DDSCL_NORMAL) it is the desktop above, as the Wine reference
+ * reported it. In exclusive full-screen mode SetDisplayMode changes it; GetDisplayMode, new
+ * primary surfaces and offscreen surfaces without a pixel format then follow it, as on Windows.
+ * Nothing on the host changes: the "display" is the guest's view only, and the host shows the
+ * primary's contents scaled into its window or canvas (host_display.c may go fullscreen). */
+static struct {
+    int w, h, pf;
+    int exclusive;               /* DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN in force */
+    uint32_t owner;              /* the DirectDraw object that took exclusive mode */
+} disp = { DISP_W, DISP_H, DISP_PF, 0, 0 };
+
+/* 16-bit display format: R5G6B5, what Windows drivers and Wine report for 16-bit modes.
+ * MBR_DISPLAY16=555 reports X1R5G5B5 instead, to exercise the game's RGB 555 code path. */
+static int disp16_pf(void)
+{
+    const char *v = getenv("MBR_DISPLAY16");
+    return v && !strcmp(v, "555") ? PF_XRGB1555 : PF_RGB565;
+}
+
+static void disp_notify(void) { host_display_game_mode(disp.exclusive, disp.w, disp.h, PF[disp.pf].bpp); }
+
+static void disp_restore(void)
+{
+    disp.w = DISP_W;
+    disp.h = DISP_H;
+    disp.pf = DISP_PF;
+}
 
 static int pf_from_ddpf(uint32_t p)
 {
@@ -87,6 +119,9 @@ typedef struct Surf {
     int ifaces;                   /* live COM objects for this surface */
     uint32_t clipper, palette;
     int locks;
+    int back;                     /* flip chain: the attached back buffer (front buffer only) */
+    uint32_t back_obj;            /* its interface; the chain's own reference */
+    int front;                    /* flip chain: the front buffer (back buffer only) */
 } Surf;
 #define MAX_SURF 8192
 static Surf surfs[MAX_SURF];
@@ -115,6 +150,16 @@ static void surf_alloc_mem(Surf *s)
 static void surf_free(int i)
 {
     Surf *s = &surfs[i];
+    if (s->back_obj) {
+        /* A complex surface is destroyed with its root, whatever references the game still
+         * holds to the attached back buffer: the game itself never releases the back buffer it
+         * got from GetAttachedSurface in full-screen mode (teardown at 0x40d1d0 skips it). */
+        int b = s->back;
+        com_free(s->back_obj);
+        if (b && surfs[b].live) surf_free(b);
+        s->back = 0;
+        s->back_obj = 0;
+    }
     if (s->mem) hle_heap_free(s->mem);
     if (s->tex) gfx_texture_free(s->tex);
     /* render targets are few and kept (the gfx layer does not recycle them) */
@@ -225,7 +270,8 @@ static void surf_sync_gpu(Surf *s)
 static void surf_make_target(Surf *s)
 {
     if (s->rt) return;
-    s->rt = gfx_target_new(s->w, s->h);
+    /* a 16-bit surface (the back buffer of a 16-bit display mode) renders at 16-bit precision */
+    s->rt = gfx_target_new_fmt(s->w, s->h, s->pf == PF_RGB565 ? GFX_FMT_RGB565 : s->pf == PF_XRGB1555 ? GFX_FMT_RGB555 : GFX_FMT_RGBA8);
     if (s->mem) s->cpu_dirty = 1; /* carry over whatever the CPU copy holds */
     surf_sync_gpu(s);
 }
@@ -296,6 +342,8 @@ static uint32_t dds_Release(HleCtx *c)
     wr32(self + 4, n);
     if (!n) {
         int si = surf_of(self);
+        int f = si ? surfs[si].front : 0;
+        if (f && surfs[f].live && surfs[f].back_obj == self) return 0; /* the chain's reference: freed with the front */
         com_free(self);
         if (si && --surfs[si].ifaces == 0) surf_free(si);
     }
@@ -408,7 +456,14 @@ static uint32_t dds_SetPalette(HleCtx *c)
 
 static uint32_t dds_GetAttachedSurface(HleCtx *c)
 {
-    hle_log("  GetAttachedSurface caps %08x: none attached\n", ARG(1) ? rd32(ARG(1)) : 0);
+    Surf *s = &surfs[surf_of(ARG(0))];
+    uint32_t want = ARG(1) ? rd32(ARG(1)) : 0;
+    if (s->back && surfs[s->back].live && (surfs[s->back].caps & want) == want) {
+        wr32(ARG(2), addref(s->back_obj));
+        hle_log("  GetAttachedSurface caps %08x: back buffer #%d -> %08x\n", want, s->back, s->back_obj);
+        return DD_OK;
+    }
+    hle_log("  GetAttachedSurface caps %08x: none attached\n", want);
     if (ARG(2)) wr32(ARG(2), 0);
     return DDERR_NOTFOUND;
 }
@@ -500,11 +555,20 @@ static uint32_t dds_Blt(HleCtx *c)
     return DD_OK;
 }
 
+/* Flip exchanges the front and back buffers' memory, as DirectDraw does: the back buffer
+ * interface then holds the previous front image. The game only flips in its own limiter
+ * (FUN_0040f8a0, mode 0xff in full-screen mode), which the HLE replaces, so this is not
+ * reached in practice; the override presents the back buffer instead (hle_frame.c). */
 static uint32_t dds_Flip(HleCtx *c)
 {
-    (void)c;
-    hle_gfx_present_backbuffer();
-    return DD_OK;
+    int fi = surf_of(ARG(0));
+    Surf *f = &surfs[fi];
+    if (!f->back || !surfs[f->back].live) return DDERR_NOTFLIPPABLE;
+    Surf *b = &surfs[f->back];
+    Surf t = *f;
+    f->mem = b->mem; f->rt = b->rt; f->tex = b->tex; f->cpu_dirty = b->cpu_dirty; f->gpu_dirty = b->gpu_dirty;
+    b->mem = t.mem; b->rt = t.rt; b->tex = t.tex; b->cpu_dirty = t.cpu_dirty; b->gpu_dirty = t.gpu_dirty;
+    return present_surface(fi);
 }
 
 static uint32_t hdc_next = 0x0001FD00u;
@@ -600,9 +664,9 @@ static uint32_t dd_CreateSurface(HleCtx *c)
     s->caps2 = caps2;
     if (caps & 0x200) { /* DDSCAPS_PRIMARYSURFACE */
         s->primary = 1;
-        s->w = DISP_W;
-        s->h = DISP_H;
-        s->pf = DISP_PF;
+        s->w = disp.w;
+        s->h = disp.h;
+        s->pf = disp.pf;
         s->caps |= 0x4000 | 0x8000 | 0x10000000; /* VIDEOMEMORY VISIBLE LOCALVIDMEM, as Wine reported */
     } else {
         if (!(dflags & 0x2) || !(dflags & 0x4)) {
@@ -612,7 +676,7 @@ static uint32_t dd_CreateSurface(HleCtx *c)
         }
         s->w = (int)rd32(desc + 12);
         s->h = (int)rd32(desc + 8);
-        s->pf = (dflags & 0x1000) ? pf_from_ddpf(desc + 72) : DISP_PF;
+        s->pf = (dflags & 0x1000) ? pf_from_ddpf(desc + 72) : disp.pf;
         if (s->pf == PF_UNKNOWN) {
             char g[8] = { 0 };
             memcpy(g, G2H(desc + 72 + 8), 4);
@@ -623,10 +687,23 @@ static uint32_t dd_CreateSurface(HleCtx *c)
         }
         if (!(caps & (0x1000 | 0x800))) s->caps |= 0x4000 | 0x10000000; /* VIDEOMEMORY LOCALVIDMEM unless texture/SYSTEMMEMORY */
     }
+    int nback = 0;
     if (caps & 0x18) { /* DDSCAPS_COMPLEX | DDSCAPS_FLIP */
-        char why[100];
-        snprintf(why, sizeof why, "CreateSurface: complex/flip chains are not implemented (caps %08x)", caps);
-        hle_stop(why);
+        /* The full-screen path (0x40e9f0 with flags 2) asks for a primary flip chain with one
+         * back buffer: DDSD_BACKBUFFERCOUNT, caps PRIMARYSURFACE|FLIP|COMPLEX|3DDEVICE. No other
+         * complex surface (mipmaps, cube maps, longer chains) is created by the game. */
+        nback = (dflags & 0x20) ? (int)rd32(desc + 20) : 0;
+        if (!s->primary || (caps & 0x18) != 0x18 || nback != 1) {
+            char why[120];
+            snprintf(why, sizeof why, "CreateSurface: complex surface (caps %08x, %d back buffers) is not implemented", caps, nback);
+            hle_stop(why);
+        }
+        if (!disp.exclusive) {
+            s->live = 0;
+            hle_log("  CreateSurface: a flipping primary needs exclusive mode\n");
+            return DDERR_NOEXCLUSIVEMODE;
+        }
+        s->caps |= 0x20; /* FRONTBUFFER */
     }
     s->pitch = ((uint32_t)s->w * (uint32_t)PF[s->pf].bpp / 8 + 3u) & ~3u;
     if (!s->primary) surf_alloc_mem(s);
@@ -635,6 +712,26 @@ static uint32_t dd_CreateSurface(HleCtx *c)
     uint32_t obj = surf_iface(si, cls);
     wr32(out, obj);
     hle_log("  surface #%d %dx%d %s caps %08x/%08x -> %08x\n", si, s->w, s->h, PF[s->pf].name, s->caps, s->caps2, obj);
+    if (nback) {
+        int bi = surf_new();
+        Surf *b = &surfs[bi];
+        s = &surfs[si];
+        b->w = s->w;
+        b->h = s->h;
+        b->pf = s->pf;
+        b->pitch = s->pitch;
+        /* what DirectDraw gives the back buffer of a flipping primary: the chain's caps without
+         * PRIMARYSURFACE/FRONTBUFFER/VISIBLE, plus BACKBUFFER, in local video memory */
+        b->caps = (s->caps & ~(0x200u | 0x20u | 0x8000u)) | 0x4u | 0x4000u | 0x10000000u;
+        b->caps2 = s->caps2;
+        b->front = si;
+        surf_alloc_mem(b);
+        n_surf_created++;
+        s->back = bi;
+        s->back_obj = surf_iface(bi, cls);
+        hle_log("  surface #%d %dx%d %s caps %08x/%08x -> %08x (back buffer of #%d)\n", bi, b->w, b->h, PF[b->pf].name,
+                b->caps, b->caps2, s->back_obj, si);
+    }
     return DD_OK;
 }
 
@@ -675,22 +772,64 @@ static uint32_t dd_EnumDisplayModes(HleCtx *c)
 
 static uint32_t dd_GetDisplayMode(HleCtx *c)
 {
-    fill_mode(ARG(1), DISP_W, DISP_H, 32);
+    fill_mode(ARG(1), disp.w, disp.h, PF[disp.pf].bpp);
+    if (disp.pf != PF_RGB565 && PF[disp.pf].bpp == 16) put_ddpf(ARG(1) + 72, disp.pf);
     return DD_OK;
 }
 
+/* Exclusive full-screen mode (plan §2.1-§2.2; PROGRESS-fullscreen.md). The game asks for
+ * DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN (0x11) when its launcher setting is "full screen"
+ * (app.cfg +0), then SetDisplayMode(640, 480, 16 or 32). Taking or leaving exclusive mode only
+ * changes what the guest sees; the host is told (host_display.c) and may go fullscreen. */
 static uint32_t dd_SetCooperativeLevel(HleCtx *c)
 {
-    hle_log("  SetCooperativeLevel hwnd %08x flags %08x%s\n", ARG(1), ARG(2), (ARG(2) & 0x8) ? " (DDSCL_NORMAL)" : "");
-    if (ARG(2) & 0x1) hle_stop("SetCooperativeLevel: exclusive full-screen mode is not implemented");
+    uint32_t f = ARG(2);
+    hle_log("  SetCooperativeLevel hwnd %08x flags %08x%s\n", ARG(1), f,
+            (f & 0x8) ? " (DDSCL_NORMAL)" : (f & 0x11) == 0x11 ? " (DDSCL_EXCLUSIVE|DDSCL_FULLSCREEN)" : "");
+    if ((f & 0x11) == 0x11) {
+        if (f & 0x8) return DDERR_INVALIDPARAMS;
+        disp.exclusive = 1;
+        disp.owner = ARG(0);
+        disp_notify();
+        return DD_OK;
+    }
+    if (f & 0x11) return DDERR_INVALIDPARAMS; /* EXCLUSIVE and FULLSCREEN go together */
+    if ((f & 0x8) && disp.exclusive && disp.owner == ARG(0)) {
+        disp.exclusive = 0;
+        disp.owner = 0;
+        disp_restore();
+        disp_notify();
+    }
     return DD_OK;
 }
 
+/* 8-bit modes are accepted (Windows has them); the game reaches one only through a hand-edited
+ * app.cfg, and then finds no 3D device that renders to 8 bits (PROGRESS-fullscreen.md). */
 static uint32_t dd_SetDisplayMode(HleCtx *c)
 {
-    char why[100];
-    snprintf(why, sizeof why, "SetDisplayMode %ux%ux%u: full-screen modes are not implemented", ARG(1), ARG(2), ARG(3));
-    hle_stop(why);
+    uint32_t w = ARG(1), h = ARG(2), bpp = ARG(3);
+    if (!disp.exclusive) {
+        hle_log("  SetDisplayMode %ux%ux%u without exclusive mode\n", w, h, bpp);
+        return DDERR_NOEXCLUSIVEMODE;
+    }
+    if (w < 320 || h < 200 || w > 2560 || h > 1600 || (bpp != 8 && bpp != 16 && bpp != 32)) {
+        hle_log("  SetDisplayMode %ux%ux%u: no such mode\n", w, h, bpp);
+        return DDERR_INVALIDMODE;
+    }
+    disp.w = (int)w;
+    disp.h = (int)h;
+    disp.pf = bpp == 32 ? PF_XRGB8888 : bpp == 16 ? disp16_pf() : PF_PAL8;
+    hle_log("  display mode %ux%u %s\n", w, h, PF[disp.pf].name);
+    disp_notify();
+    return DD_OK;
+}
+
+static uint32_t dd_RestoreDisplayMode(HleCtx *c)
+{
+    (void)c;
+    disp_restore();
+    disp_notify();
+    return DD_OK;
 }
 
 static uint32_t dd_GetAvailableVidMem(HleCtx *c)
@@ -751,6 +890,12 @@ static uint32_t dd_Release(HleCtx *c)
 {
     uint32_t n = com_Release(c);
     if (!n && ARG(0) == the_dd7) the_dd7 = 0;
+    if (!n && disp.exclusive && disp.owner == ARG(0)) { /* releasing the object ends exclusive mode */
+        disp.exclusive = 0;
+        disp.owner = 0;
+        disp_restore();
+        disp_notify();
+    }
     return n;
 }
 
@@ -760,7 +905,7 @@ static uint32_t dd_Release(HleCtx *c)
     M(I, "DuplicateSurface", 12), MI(I, "EnumDisplayModes", 20, dd_EnumDisplayModes), M(I, "EnumSurfaces", 20), \
     M(I, "FlipToGDISurface", 4), M(I, "GetCaps", 12), MI(I, "GetDisplayMode", 8, dd_GetDisplayMode), \
     M(I, "GetFourCCCodes", 12), M(I, "GetGDISurface", 8), M(I, "GetMonitorFrequency", 8), M(I, "GetScanLine", 8), \
-    M(I, "GetVerticalBlankStatus", 8), M(I, "Initialize", 8), MI(I, "RestoreDisplayMode", 4, ok0), \
+    M(I, "GetVerticalBlankStatus", 8), M(I, "Initialize", 8), MI(I, "RestoreDisplayMode", 4, dd_RestoreDisplayMode), \
     MI(I, "SetCooperativeLevel", 12, dd_SetCooperativeLevel)
 
 static const HleDef dd1_methods[] = { IDD_COMMON("IDirectDraw"), MI("IDirectDraw", "SetDisplayMode", 16, dd_SetDisplayMode),
@@ -1143,6 +1288,8 @@ static int fetch_vertices(uint32_t fvf, uint32_t verts, uint32_t n)
     return 0;
 }
 
+static int dither_allowed = 1; /* MBR_DITHER=0 renders 16-bit targets without dithering */
+
 static void build_state(GfxState *g)
 {
     memset(g, 0, sizeof *g);
@@ -1169,6 +1316,7 @@ static void build_state(GfxState *g)
     g->alphafunc = (int)dev.rs[25];
     g->alpharef = (int)(dev.rs[24] & 0xFF);
     g->specular_enable = dev.rs[29] != 0;
+    g->dither_enable = dev.rs[26] != 0 && dither_allowed; /* D3DRENDERSTATE_DITHERENABLE; used on 16-bit targets only */
     g->tfactor = dev.rs[60];
     g->vp_x = dev.vp[0]; g->vp_y = dev.vp[1]; g->vp_w = dev.vp[2]; g->vp_h = dev.vp[3];
 }
@@ -1263,8 +1411,14 @@ static uint32_t d3d_CreateDevice(HleCtx *c)
     for (int i = 0; i < 3; i++)
         if (iid_is(riid, DEVICES[i].iid)) di = i;
     if (di < 0 || !surf) return DDERR_INVALIDPARAMS;
+    if (PF[surfs[surf_of(surf)].pf].bpp == 8) {
+        hle_log("  CreateDevice on an 8-bit surface: no device renders to 8 bits\n");
+        return DDERR_INVALIDPIXELFORMAT;
+    }
     if (hle_gfx_init() != 0) hle_stop("host window / GL initialisation failed");
     dev_defaults();
+    const char *dv = getenv("MBR_DITHER");
+    dither_allowed = !(dv && *dv == '0');
     dev.rt_surf = surf_of(surf);
     dev.rt_obj = addref(surf);
     Surf *rt = &surfs[dev.rt_surf];
