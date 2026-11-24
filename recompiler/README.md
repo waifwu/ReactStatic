@@ -87,6 +87,29 @@ DirectSound 8 is emulated (`runtime/hle_dsound.c`); design, measurements and che
 | `MBR_SOUND_STREAM_DUMP` | | Debugging: every byte the game unlocks in its BGM buffer, in order |
 | `MBR_SOUND_DEBUG_SNAPSHOT` (`_AFTER`) | | Debugging: guest memory before the first BGM refill after frame N, for `tests/audio/mp3_oracle.c refill` |
 
+## Controllers
+
+Game controllers work in both builds, through the game's own DirectInput joystick code, and keys and buttons can be remapped. Findings about the game's input code, the design and what was verified: [`PROGRESS-gamepads.md`](PROGRESS-gamepads.md).
+
+- **Defaults.** Pad 1 is player 1, pad 2 player 2 (in the order they are connected; unplugging and replugging during play works). The d-pad, a hat switch and the left stick move; with a standard layout (SDL game controllers, and pads the browser maps as "standard"): south = A, east = B, west = C, north = D, LB = A+D, RB = A+B, LT = A+B+C, Start = Pause. Opposite directions held together resolve as on the keyboard: down beats up, left beats right.
+- **What the game sees.** At start-up the game is offered `MBR_PADS` joysticks (default 2; 0 in unattended runs unless the script drives a controller, so those runs are exactly as before), because it enumerates controllers only once. Physical pads attach to them as they come and go and are read once per frame, at the frame boundary. The game reads only two axes and the first ten buttons.
+- **Button assignment** is the game's own setting in `cfg.cfg` (encrypted; the original set it in its launcher). Change it with `node ../web/tools/cfgcfg.mjs set OVERLAY/cfg.cfg 1 A=4 D=1` (buttons 1–10; `show`, `reset`), or on the controls page in the browser. Never edit the file by hand: the game resets a file that fails its checks and exits.
+- **Keys, which pad is which player, stick and d-pad** are host settings: a text file given as `MBR_CONTROLS=path` (the browser keeps the same settings in localStorage and makes this text from them; the controls page shows it):
+
+```
+key P1.A 0x10        # physical key (DirectInput scancode, hex) for P1.UP DOWN LEFT RIGHT A B C D AD AB ABC,
+key PAUSE 0x19       #   P2.*, or PAUSE; several lines per action allowed; "none" = no key; unmentioned keys keep the game's
+pad 1 auto           # auto (next free pad) | none | id TEXT (first pad whose name contains TEXT)
+deadzone 0.40        # left stick neutral radius (0..0.95)
+stick on             # on | off
+dir 2 up b12         # extra direction source for a non-standard pad: bN button, aN+ / aN- axis side
+```
+
+- **Variables.** `MBR_PADS=N` (0–4) joysticks offered; `MBR_PADS_HOST=0|1` read physical pads (default 1 interactive, 0 headless); `MBR_CONTROLS=path`; `MBR_LOG_PADS=1` logs every change of what each joystick reports.
+- **Scripts.** `PAD1.A` (south), `PAD1.B`, `PAD1.X`, `PAD1.Y`, `LB RB LT RT BACK START LS RS HOME`, `UP DOWN LEFT RIGHT` (d-pad), `B0`..`B31` work wherever a key name does (`1250 press PAD1.START 4`); `N axis PAD1.LX -0.8` moves a stick (`LX LY RX RY`). `tools/pad_script.py` turns a keyboard script into the same inputs on a controller.
+- **Checks.** `tools/pad_check.sh` (a whole VS COM match by keyboard and by controller, with and without joysticks, frame for frame; `BASE=frames.log` adds a baseline), `tools/pad_training.py` (Training Mode: simultaneous presses and opposite directions, keyboard against controller, both players), and in the browser `webrun.mjs --pads FILE` with injected Gamepad API states (`tools/pad_timeline.py` makes them from a native run).
+- **Try a real controller (native).** Connect it (USB, or Bluetooth: pair it in System Settings and switch it on), then `make run`. The call log says `input: pad 0 (NAME, standard layout) is player 1`; a pad SDL does not know is listed without "standard layout" and uses raw buttons, hat and axes. If the d-pad does not move, add `dir 1 up b11`-style lines (find the numbers with `MBR_LOG_PADS=1`, which logs what the game receives) or turn the stick off.
+
 ## WebAssembly build (browser)
 
 The same generated C and runtime, compiled with Emscripten. Decisions, measurements and what was verified are in [`PROGRESS-wasm.md`](PROGRESS-wasm.md).
@@ -118,7 +141,7 @@ It serves `web/` at `http://localhost:8642/` and maps `/build/` to `recompiler/o
 - The page loads the JSPI build when the browser has JSPI and the Asyncify build otherwise (`?mode=jspi|asyncify` forces one). It says so plainly when the files have not been imported or the build is missing.
 - Keys are the game's defaults by physical key position: Player 1 arrows and `N M , . J K L` (`N` confirms). The canvas is 640x480, scaled to the window with sharp pixels (`?scale=2` for a fixed size, `?smooth=1` for bilinear).
 - Files the game writes (`cfg.cfg`, `app.cfg`, `_Path.dat`, `Debug.txt`, replays) go to the import module's user area (`mbr/user/ReACT/` in OPFS). The imported files are never modified.
-- **Sound** plays once you click or press a key in the page (browsers start audio only after a gesture); until then a button in the bar says so. The game runs meanwhile; nothing it does depends on when audio starts. `?sound=0` turns sound off, `?mute=1` mutes it while the output still runs, `?audioLatency=MS` sets how far the audio plays behind the game (default 40). It goes from the game's mixer on the main thread to an AudioWorklet by message, so no cross-origin isolation is needed. No gamepad yet.
+- **Sound** plays once you click or press a key in the page (browsers start audio only after a gesture); until then a button in the bar says so. The game runs meanwhile; nothing it does depends on when audio starts. `?sound=0` turns sound off, `?mute=1` mutes it while the output still runs, `?audioLatency=MS` sets how far the audio plays behind the game (default 40). It goes from the game's mixer on the main thread to an AudioWorklet by message, so no cross-origin isolation is needed. Controllers and remapping: see [Controllers](#controllers).
 - OPFS belongs to the origin, port included: import and play on the same host and port.
 
 ### Unattended runs and checks
@@ -153,6 +176,7 @@ tools/web_check.sh chrome jspi --headless
 | `MBR_LOG` | `out/run/hle.log` | Call log (`-` for stderr) |
 | `MBR_STOP_AT` | empty | Import or GetProcAddress name whose first call ends the run (`DirectDrawCreateEx` gives milestone 1's span) |
 | `MBR_SOUND` and `MBR_SOUND_*` | | Sound: see [Sound](#sound) |
+| `MBR_PADS`, `MBR_PADS_HOST`, `MBR_CONTROLS`, `MBR_LOG_PADS` | | Controllers and key remapping: see [Controllers](#controllers) |
 | `MBR_TRAP_CONTINUE` | unset | Log unknown indirect-call targets and continue as if they returned 0, instead of stopping |
 | `MBR_INITIAL_ESP` | `0012FF00` | Initial stack pointer (hex); the default puts stack buffers at the same addresses as under Wine |
 | `MBR_HEADLESS` | `0` | `1`: hidden window (GL still renders, dumps work); keyboard only from the script; unpaced by default |
@@ -227,7 +251,7 @@ In the browser the same variables come from the run configuration (`tools/webrun
 - **Call log:** relay-shaped, `Call KERNEL32.CreateFileA(0047d03c "_Path.dat",…) ret=0042dd5d` and `Ret … retval=…`, with strings escaped like Wine's `debugstr_a`/`debugstr_w`. Window and dialog procedure calls are logged like Wine's (`Call window proc 0045D380 (hwnd=…,msg=WM_CREATE,…)`). COM calls are logged as `Call COM IDirectDraw::QueryInterface(…)`.
 - **Callbacks:** `guest_call` pushes arguments and a sentinel return address, runs the guest procedure, checks it returned to the sentinel and preserved `ebx/esi/edi/ebp`. Window creation sends the message sequence Wine sent (`WM_NCCREATE` … `WM_WINDOWPOSCHANGED`, minus IME and macOS-driver resize messages). `DialogBoxParamA` runs the guest dialog procedure: `WM_INITDIALOG`, then `IDOK` if the procedure has not ended the dialog, like the Phase 0 probe.
 - **Return values** follow the reference where the relay trace shows them: `GetVersion` 6.2.9200, code page 1252, standard handles 8/C/10, window handle `0002004A`, and so on. With sound off, `DirectSoundCreate8` fails with `E_INVALIDARG` as in the audio-less reference; the game then shows "Sound card not found.", which the HLE answers with OK.
-- **COM:** objects live in guest memory (vtable, refcount, class id) and are recycled when released. Interfaces are declared slot by slot with argument sizes; calling a slot without an implementation stops the run and names it. Implemented: DirectInput8 (keyboard from the host and the script, mouse, no joysticks), DirectDraw 1/2/7, surfaces 1/3/4/7, clipper, palette, Direct3D 7 and its device, DirectSound 8 with its buffers and notify object. DirectMusic (probe only) is a stub object.
+- **COM:** objects live in guest memory (vtable, refcount, class id) and are recycled when released. Interfaces are declared slot by slot with argument sizes; calling a slot without an implementation stops the run and names it. Implemented: DirectInput8 (keyboard from the host and the script, mouse, virtual joysticks from SDL, the Gamepad API and scripts: see [Controllers](#controllers)), DirectDraw 1/2/7, surfaces 1/3/4/7, clipper, palette, Direct3D 7 and its device, DirectSound 8 with its buffers and notify object. DirectMusic (probe only) is a stub object.
 - **Sound:** buffers are PCM rings in guest memory, in an arena of their own (`0x28000000`–`0x30000000`) so turning sound on moves none of the game's allocations. An integer mixer renders 44,100 Hz stereo on the main thread up to the *sound clock* (real time when paced; unpaced, the virtual clock without its per-query creep), fires notification events as play cursors pass them and wakes the streaming fiber, which the scheduler runs first because the game raised its priority. Events are real auto-/manual-reset objects; `WaitForMultipleObjects` waits for any or all. `MapViewOfFile` (the BGM streamer's window on an MP3 entry) reads a copy into the arena, an awaited read in the browser. The audio device only plays frames already mixed: committed ones and a speculative stretch beyond them that covers main-thread stalls.
 - **Heap:** one allocator for every heap handle. Like Windows' and Wine's heaps, large blocks are separate 64 KB-aligned, zeroed regions at base + 0x20 (threshold 0x7F000 bytes **[A]**: recalled, not measured; the blocks involved are 0xb3530 bytes or more); the game keeps pointers into such blocks in its actor structures, so their low bits must not depend on allocation history. HLE-internal memory (surface pixels, fiber stacks) comes from the same region allocator, outside the game's own heap.
 - **Graphics:** surfaces are CPU buffers in guest memory, uploaded as RGBA8 textures when dirty, or GL render targets when a device draws to them (read back on `Lock`). Every draw is pre-transformed (`XYZRHW`); positions get D3D's pixel-centre mapping (+0.5), depth is clamped rather than clipped (the fighters are drawn at z ≈ 500), and one shader does the two texture stages, specular add and alpha test. The enumerations offer the lists, names and formats the Wine reference offered (the device capability bits are this HLE's choice); the game picks the T&L HAL device, windowed `DDSCL_NORMAL`, and a 640x480 X8R8G8B8 back buffer.
@@ -262,7 +286,7 @@ Measured on 2026-11-22 against the English v2.0 exe (details in [`PROGRESS-graph
 
 - Sound: a person listening (`PROGRESS-audio.md`, "What to listen for"); Safari's output measured (it needs a click on the page).
 - Rebuild the wasm with a current Emscripten and rerun `tools/web_check.sh`.
-- A person playing in the page; settings page and gamepads (Phase 7).
+- A person playing in the page; settings page (Phase 7); a physical controller (none was connected when controllers were added: [`PROGRESS-gamepads.md`](PROGRESS-gamepads.md)).
 - Instruction-level differential tests of the lifter are in `tests/`; x87 checks against the probe's FPU logging are still open.
 - Performance: fewer register syncs around calls, a direct-mapped dispatch table.
 - A more compact guest layout for small devices (the wasm memory is 832 MiB of address space for about 140 MiB used).

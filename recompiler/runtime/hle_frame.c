@@ -18,6 +18,7 @@
 #include "hle_gfx.h"
 #include "hle_sound.h"
 #include "hle_thread.h"
+#include "hle_input.h"
 #include "gfx.h"
 #include "host.h"
 #include "png.h"
@@ -76,16 +77,19 @@ static void mkdirs(const char *path)
 }
 
 /* ------------------------------------------------------------------ script (probe format) */
-enum { OP_DOWN, OP_UP, OP_PRESS, OP_DUMP, OP_EXIT, OP_WAITFOR, OP_DUMPMEM, OP_GUARD };
+enum { OP_DOWN, OP_UP, OP_PRESS, OP_DUMP, OP_EXIT, OP_WAITFOR, OP_DUMPMEM, OP_GUARD, OP_AXIS };
 typedef struct {
     int op, rel, key, lineno, size, negate, skip_on_timeout;
     unsigned n, hold, timeout;
     uint32_t addr, value;
+    float axis;                 /* OP_AXIS: the value, -1..1 */
 } Step;
 static Step *script;
 static int script_n, script_pc;
 static unsigned script_anchor, waitfor_since;
-static uint8_t inj_keys[256];
+static uint8_t inj_keys[HLE_PAD_CODE_BASE + HLE_PAD_CODES]; /* DIK keys, then the scripted controllers (hle_input.h) */
+static float inj_axes[16];
+static int script_pads;
 static struct { int key; unsigned frame; } releases[64];
 static int releases_n;
 static Step *guards[4];
@@ -124,7 +128,7 @@ static int key_code(const char *name)
         if ((p = strchr(row3, c))) return 0x2C + (int)(p - row3);
         if ((p = strchr(digits, c))) return 0x02 + (int)(p - digits);
     }
-    return -1;
+    return hle_input_pad_code(name); /* PAD1.A, PAD2.START, ... */
 }
 
 static void load_script(const char *path)
@@ -172,8 +176,15 @@ static void load_script(const char *path)
                 fprintf(stderr, "%s:%d: %s needs an address inside the exe image and a value\n", path, lineno, act);
                 continue;
             }
+        } else if (!strcasecmp(act, "axis")) {
+            l.op = OP_AXIS;
+            l.key = hle_input_pad_axis(a1);
+            l.axis = (float)atof(a2);
+            if (l.key < 0 || !a2[0]) { fprintf(stderr, "%s:%d: axis needs PADn.LX|LY|RX|RY and a value\n", path, lineno); continue; }
+            script_pads = 1;
         } else {
             l.key = key_code(a1);
+            if (l.key >= HLE_PAD_CODE_BASE) script_pads = 1;
             if (l.key < 0) { fprintf(stderr, "%s:%d: unknown key '%s'\n", path, lineno, a1); continue; }
             if (!strcasecmp(act, "down")) l.op = OP_DOWN;
             else if (!strcasecmp(act, "up")) l.op = OP_UP;
@@ -224,6 +235,7 @@ static int run_script(void)
         int from = script_pc;
         while (script_pc < script_n && script[script_pc].op != OP_WAITFOR) script_pc++;
         memset(inj_keys, 0, sizeof inj_keys);
+        memset(inj_axes, 0, sizeof inj_axes);
         releases_n = 0;
         hle_log("frame %u: guard at line %d no longer holds (value %u); skipped %d steps, keys released\n", frame_no,
                 gl->lineno, read_value(gl), script_pc - from);
@@ -277,6 +289,7 @@ static int run_script(void)
                 releases_n++;
             }
             break;
+        case OP_AXIS: inj_axes[l->key] = l->axis; hle_log("frame %u: axis %d = %.3f\n", frame_no, l->key, (double)l->axis); break;
         case OP_DUMP: dump = 1; break;
         case OP_DUMPMEM: dump_memory(l->addr, l->value); break;
         case OP_EXIT: finish("script exit", dump); break;
@@ -291,10 +304,14 @@ static int run_script(void)
     return dump;
 }
 
+const uint8_t *hle_script_pads(void) { return inj_keys + HLE_PAD_CODE_BASE; }
+const float *hle_script_axes(void) { return inj_axes; }
+int hle_script_uses_pads(void) { return script_pads; }
+
 const uint8_t *hle_input_keys(void)
 {
     static uint8_t k[256];
-    const uint8_t *h = host_keys();
+    const uint8_t *h = hle_keymap_apply(host_keys()); /* identity without a keyboard configuration */
     for (int i = 0; i < 256; i++) k[i] = (uint8_t)(h[i] | inj_keys[i]);
     return k;
 }
@@ -691,6 +708,7 @@ static void frame_limiter(void)
         wr32(ADDR_LAST_HRESULT, 0);
         result = 1;
     }
+    hle_input_frame(frame_no); /* controllers: latched here, where scripted keys change too */
 #if defined(__EMSCRIPTEN__)
     host_frame_mark(frame_no, (int)result);
 #endif

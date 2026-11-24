@@ -29,6 +29,12 @@
 //   --replays DIR        extra .rpd files to put in replay\ (repeatable)
 //   --key FRAME:CODE[:HOLD]  a real KeyboardEvent (e.g. 1250:KeyN:6) through the page's keyboard
 //                        path, held for HOLD frames (default 6); needs --paced (repeatable)
+//   --pads FILE          Gamepad API states to inject (JSON: [{ frame, pads: [{ id, mapping, buttons,
+//                        axes } | null, ...] }, ...]); each state is what the game's controllers read
+//                        from that frame on (web/lib/controls-host.js); add --env MBR_PADS_HOST=1
+//   --controls FILE      controls configuration text (MBR_CONTROLS format, recompiler/README.md)
+//   --padcfg FILE        live controller button assignments (JSON: [{ frame, player (0-based),
+//                        slots[10], menu[2], macros }]), as the controls page sends them
 //   --audio              start the page's sound output without a gesture (paced runs; the
 //                        browser must allow autoplay: chrome and firefox are told to), through a
 //                        gain of 0 unless --audible; the worklet's counters go into summary.json
@@ -114,6 +120,9 @@ if (cmd === 'run') {
     const [frame, code, hold] = k.split(':');
     cfg.keys.push({ frame: Number(frame), code, down: true }, { frame: Number(frame) + Number(hold || 6), code, down: false });
   }
+  if (opt.pads) cfg.pads = JSON.parse(readFileSync(opt.pads, 'utf8'));
+  if (opt.controls) cfg.controls = readFileSync(opt.controls, 'utf8');
+  if (opt.padcfg) cfg.padcfg = JSON.parse(readFileSync(opt.padcfg, 'utf8'));
   for (const d of multi.replays) for (const f of readdirSync(d).sort()) if (/\.rpd$/i.test(f)) seedFile(`replay\\${f}`, join(resolve(d), f));
 }
 

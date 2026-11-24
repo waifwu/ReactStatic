@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Controls</title>
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<style>
+  .tabs { display: flex; gap: 4px; margin: 12px 0 0; }
+  .tabs button { background: transparent; color: var(--accent); }
+  .tabs button[aria-selected="true"] { background: var(--accent); color: var(--accent-fg); }
+  .players { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .bind { font: inherit; min-width: 9em; text-align: left; background: var(--bg); color: var(--fg); border-color: var(--line); }
+  .bind.capturing { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .bind.conflict { border-color: var(--err); color: var(--err); }
+  .bind.changed { font-weight: 600; }
+  button.small { padding: 2px 8px; font-size: .85em; }
+  td.act { white-space: nowrap; width: 7em; }
+  #problems li.error { color: var(--err); }
+  #problems li.warn { color: var(--warn); }
+  .pads li { margin: 2px 0; }
+  .live { font-family: ui-monospace, Menlo, monospace; font-size: .9em; }
+  .note { font-size: .9em; color: var(--muted); }
+  #msg { min-height: 1.5em; }
+  body.embedded header { padding-top: 12px; }
+  label.inline { display: inline-flex; gap: 6px; align-items: center; }
+</style>
+<script type="module" src="lib/controls-page.js"></script>
+</head>
+<body>
+<header>
+  <div class="row" style="justify-content: space-between; margin: 0">
+    <h1>Controls</h1>
+    <span><a id="back" href="./play.html">Play</a> <button id="close" type="button" class="secondary" hidden>Close</button></span>
+  </div>
+  <p class="lede">Keys and controller buttons for both players. Changes are saved at once and reach a running game at its next frame.</p>
+  <div class="tabs" role="tablist">
+    <button type="button" role="tab" id="tab-keys" aria-selected="true" aria-controls="keys">Keyboard</button>
+    <button type="button" role="tab" id="tab-pads" aria-selected="false" aria-controls="pads">Controllers</button>
+  </div>
+  <p id="msg" class="note" aria-live="polite"></p>
+</header>
+<main>
+  <section id="keys" role="tabpanel" aria-labelledby="tab-keys">
+    <p class="note">Click a key, then press the new key (<kbd>Esc</kbd> cancels). A key already used elsewhere is swapped with the old one. F5, F11 and F12 stay with the browser, so Pause needs another key here.</p>
+    <div class="players" id="key-players"></div>
+    <table><tbody id="key-global"></tbody></table>
+    <ul id="problems"></ul>
+    <div class="row">
+      <button type="button" class="secondary" id="reset-keys">Reset all keys to the game's defaults</button>
+    </div>
+  </section>
+
+  <section id="pads" role="tabpanel" aria-labelledby="tab-pads" hidden>
+    <h2>Connected controllers</h2>
+    <ul class="pads" id="pad-list"></ul>
+    <p class="note">A browser shows a controller only after one of its buttons has been pressed while this page is open.</p>
+    <div class="players" id="pad-players"></div>
+    <h3>Stick</h3>
+    <div class="row">
+      <label class="inline"><input type="checkbox" id="stick"> The left stick moves as the d-pad does</label>
+      <label class="inline">Dead zone <input type="range" id="deadzone" min="0.1" max="0.9" step="0.05"> <span id="deadzone-v"></span></label>
+    </div>
+    <p class="note">Button assignments are the game's own setting (cfg.cfg, the original launcher's "Controller config"): the game sees the first ten buttons of a controller only. The d-pad, a hat switch and the left stick all move the character; opposite directions pressed together resolve as on the keyboard (down beats up, left beats right).</p>
+    <details>
+      <summary>Settings as a file for the native build (<code>MBR_CONTROLS</code>)</summary>
+      <pre id="text"></pre>
+    </details>
+  </section>
+</main>
+</body>
+</html>

@@ -24,12 +24,15 @@
 //   persist    false: do not write the user area back to OPFS when the run ends
 //   keys       [{ frame, code, down }] KeyboardEvents dispatched at those frames (tests the
 //              real keyboard path; scripts in env.MBR_INPUT bypass it)
+//   pads       [{ frame, pads: [...] }] Gamepad API states to inject; controls: MBR_CONTROLS text
+//              (lib/controls-host.js)
 //   audio      { autostart, mute, latency }: start the sound without a gesture (only where the
 //              browser allows autoplay), muted, with this latency in ms
 
 import { mountGameFs } from './lib/vfs.js';
 import { hasJspi, installJspi } from './lib/jspi.js';
 import { createAudioOutput } from './lib/audio.js';
+import { attachControls } from './lib/controls-host.js';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
@@ -248,6 +251,7 @@ async function main() {
   if (params.get('sound')) env.MBR_SOUND = params.get('sound') === '0' ? '0' : '1';
 
   const host = makeHost(fs, cfg);
+  attachControls(host, { fs, guestDir: GUEST_DIR, unattended, runCfg: cfg }); // keys, controllers, the Controls panel
   const audioCfg = cfg.audio || {};
   const audio = createAudioOutput({
     workletUrl: new URL('./lib/audio-worklet.js', import.meta.url).href,

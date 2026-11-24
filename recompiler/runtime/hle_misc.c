@@ -5,6 +5,7 @@
 #include "layout.h"
 #include "hle_gfx.h"
 #include "hle_thread.h"
+#include "hle_input.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -78,10 +79,11 @@ static uint32_t o_CoCreateInstance(HleCtx *c)
 
 /* ------------------------------------------------------------------ DINPUT8 */
 static uint32_t di_CreateDevice(HleCtx *c);
-/* extra bytes of a device object: +0 kind (1 keyboard, 2 mouse, 0 other) */
+/* extra bytes of a device object: +0 kind (1 keyboard, 2 mouse, 3 joystick (hle_input.c), 0 other), +4 joystick */
 static uint32_t did_GetDeviceState(HleCtx *c)
 {
     uint32_t n = ARG(1), out = ARG(2);
+    if (rd32(com_extra(ARG(0))) == 3) { hle_input_joy_state((int)rd32(com_extra(ARG(0)) + 4), out, n); return 0; }
     memset(G2H(out), 0, n);
     if (rd32(com_extra(ARG(0))) == 1 && n == 256) {
         const uint8_t *k = hle_input_keys();
@@ -90,12 +92,17 @@ static uint32_t did_GetDeviceState(HleCtx *c)
     }
     return 0;
 }
+static uint32_t did_SetProperty(HleCtx *c)
+{
+    if (rd32(com_extra(ARG(0))) == 3) hle_input_joy_property((int)rd32(com_extra(ARG(0)) + 4), ARG(1), ARG(2));
+    return 0;
+}
 static uint32_t did_GetDeviceData(HleCtx *c) { if (ARG(3)) wr32(ARG(3), 0); return 0; }
 
 #define DI8 "IDirectInput8A"
 static const HleDef di8_methods[] = {
     QI_ADDREF_RELEASE(DI8),
-    MI(DI8, "CreateDevice", 16, di_CreateDevice), MI(DI8, "EnumDevices", 20, ok0), M(DI8, "GetDeviceStatus", 8),
+    MI(DI8, "CreateDevice", 16, di_CreateDevice), MI(DI8, "EnumDevices", 20, hle_input_EnumDevices), M(DI8, "GetDeviceStatus", 8),
     M(DI8, "RunControlPanel", 12), M(DI8, "Initialize", 12), M(DI8, "FindDevice", 16),
     M(DI8, "EnumDevicesBySemantics", 24), M(DI8, "ConfigureDevices", 20),
 };
@@ -104,7 +111,7 @@ static ComClass cls_di8 = { DI8, di8_methods, sizeof di8_methods / sizeof di8_me
 #define DID "IDirectInputDevice8A"
 static const HleDef did8_methods[] = {
     QI_ADDREF_RELEASE(DID),
-    M(DID, "GetCapabilities", 8), M(DID, "EnumObjects", 16), M(DID, "GetProperty", 12), MI(DID, "SetProperty", 12, ok0),
+    M(DID, "GetCapabilities", 8), M(DID, "EnumObjects", 16), M(DID, "GetProperty", 12), MI(DID, "SetProperty", 12, did_SetProperty),
     MI(DID, "Acquire", 4, ok0), MI(DID, "Unacquire", 4, ok0), MI(DID, "GetDeviceState", 12, did_GetDeviceState),
     MI(DID, "GetDeviceData", 20, did_GetDeviceData), MI(DID, "SetDataFormat", 8, ok0),
     M(DID, "SetEventNotification", 8), MI(DID, "SetCooperativeLevel", 12, ok0), M(DID, "GetObjectInfo", 16),
@@ -123,8 +130,10 @@ static uint32_t di_CreateDevice(HleCtx *c)
     uint32_t dev = com_new(&cls_did8, 16);
     uint32_t kind = strcasecmp(g, "{6f1d2b61-d5a0-11cf-bfc7-444553540000}") == 0 ? 1
                   : strcasecmp(g, "{6f1d2b60-d5a0-11cf-bfc7-444553540000}") == 0 ? 2 : 0;
+    int joy = hle_input_joy_of_guid(ARG(1));
+    if (joy >= 0) { kind = 3; wr32(com_extra(dev) + 4, (uint32_t)joy); }
     wr32(com_extra(dev), kind);
-    hle_log("  device %s -> %08x%s\n", g, dev, kind == 1 ? " (keyboard)" : kind == 2 ? " (mouse)" : "");
+    hle_log("  device %s -> %08x%s\n", g, dev, kind == 1 ? " (keyboard)" : kind == 2 ? " (mouse)" : kind == 3 ? " (joystick)" : "");
     wr32(ARG(2), dev);
     return 0;
 }
