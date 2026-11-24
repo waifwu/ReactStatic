@@ -228,11 +228,18 @@ Measured on 2026-11-22 against the English v2.0 exe (details in [`PROGRESS-graph
   - **Replays (2026-11-23):** a match recorded natively plays back natively frame for frame (4,443 of 4,445 battle frames on the full state set, the two others being battle frame 0 and a round change, as in the reference). The reference-recorded VS04 plays back natively matching the reference playback on 4,634 of 4,634 battle frames. Replay #8 (3 rounds) matches the reference playback on 11,420 of 11,421 frames on every state-set piece except four that hold handles, heap pointers or masks that changed between state-set versions. See `PROGRESS-graphics.md`.
   - **Pacing:** 60.00 fps paced (frames 60–348). Unpaced it runs about 680 fps, and repeats exactly with `MBR_EPOCH`. Closing the window ends the run cleanly: `WM_CLOSE` → `WM_DESTROY` → the game's `WM_QUIT` → exit code 0.
   - **Debug.txt** matches the reference in the DirectX, DirectDraw and Direct3D sections.
+- **Browser milestone (2026-11-23, [`PROGRESS-wasm.md`](PROGRESS-wasm.md)):** measured in Chrome 158, Firefox 160 and Safari 27.0.1 on an Apple M2, with both the JSPI and the Asyncify build.
+  - **Title:** reached from imported files with 62,430 HLE calls (the native count), 0 traps, 0 unimplemented imports. Frame dumps at 60, 180, 300, 600, 900 and 1,200 are pixel-identical to the native dumps, and the canvas shows the same pixels.
+  - **State:** the scripted VS COM match gives a `frames.log` identical to the native one on 7,672 of 7,672 frames (full state set). The reference replay VS04 plays back identically to native on 8,715 of 8,715 frames and matches the reference playback on 4,634 of 4,634 battle frames.
+  - **Speed:** STATUS-SPEED
+  - **Size and memory:** STATUS-SIZE
+  - **Toolchain caveat:** built with Emscripten 3.1.39 only (the copy inside Unity's WebGL support); no current Emscripten was available.
 
 ## Next steps
 
 - DirectSound on host audio (Phase 4); the two BGM streaming fibers.
-- Emscripten build: a fiber backend for `hle_thread.c`, the `#version 300 es` shader path.
-- Instruction-level differential tests of the lifter (iced-x86 can encode test snippets) and x87 checks against the probe's FPU logging.
+- Rebuild the wasm with a current Emscripten and rerun `tools/web_check.sh`.
+- A person playing in the page; settings page and gamepads (Phase 7).
+- Instruction-level differential tests of the lifter are in `tests/`; x87 checks against the probe's FPU logging are still open.
 - Performance: fewer register syncs around calls, a direct-mapped dispatch table.
-- wasm layout: the HLE data and stack sit below `0x400000`, where Emscripten puts its own data by default.
+- A more compact guest layout for small devices (the wasm memory is 832 MiB of address space for about 140 MiB used).

@@ -1,9 +1,10 @@
-# Browser port, Phase 1: file import and file access
+# Browser port: file import, file access and the game page
 
-This folder is Phase 1 of [`BROWSER_PORT_PLAN.md`](../BROWSER_PORT_PLAN.md):
+This folder holds the browser side of [`BROWSER_PORT_PLAN.md`](../BROWSER_PORT_PLAN.md):
 
-- a static page that copies **your own** extracted game files into the browser's Origin Private File System (OPFS) and checks them;
-- the file-access module the future wasm host reads through (plan §4.3, "Files").
+- a static page that copies **your own** extracted game files into the browser's Origin Private File System (OPFS) and checks them (Phase 1);
+- the file-access module the wasm host reads through (plan §4.3, "Files");
+- the game page `play.html`, which loads the game build you compiled locally from your own `mbr.exe` and runs it on the imported files (Phase 5, first milestone; see "9. The game page" below and [`../recompiler/README.md`](../recompiler/README.md)).
 
 It is bring-your-own-files (plan §9). Nothing here contains game data. The page never uploads anything: files go from your disk into this browser's private storage for the page's origin.
 
@@ -19,16 +20,19 @@ Status, measurements and what was not verified: [`PROGRESS.md`](PROGRESS.md).
 | `lib/sha256.js` | Incremental SHA-256 (see "Hashing") |
 | `lib/import-worker.js` | The Worker that copies, hashes and checks files with sync access handles |
 | `lib/import-client.js` | Main-thread import API: pickers, plan, run, verify, storage, clear |
+| `play.html`, `play.js` | The game page: mounts the imported files, loads the local build from `build/`, runs it |
+| `lib/jspi.js` | Wraps the build's suspending imports and entry points for JSPI (`WebAssembly.Suspending` / `promising`) |
 | `lib/vfs.js` | File-access module for the wasm host |
 | `lib/paths.js`, `lib/blockcache.js`, `lib/zip.js`, `lib/opfs.js` | Path resolution, block cache, zip, OPFS helpers |
 | `lib/features.js`, `lib/feature-worker.js`, `lib/opfs-write-worker.js` | Feature detection; write helper for browsers without `createWritable` |
 | `tools/extract.sh` | Appendix A as a runnable script: your disc images and patch to the files |
 | `tools/check-real.mjs` | Check extracted files on disk against the manifest (Node) |
 | `tools/plist.mjs` | `.p` table lister (Node, diagnostics; do not commit its output) |
-| `tools/serve.mjs` | Dependency-free static server |
+| `tools/serve.mjs` | Dependency-free static server; maps `/build/` to `../recompiler/out/web/` |
 | `tests/node/` | Node unit tests |
 | `tests/browser/`, `tests/run-browser.mjs`, `tests/summarize-report.mjs` | Browser tests on real OPFS, their runner, and a report-to-tables script; `tests/browser/probe-writable.html` isolates the Safari `createWritable` bug |
 | `tests/fixtures/` | Generators for synthetic `.p` archives and a synthetic file set; an in-memory OPFS stand-in |
+| `tests/dev-import.html` | Developer aid: imports your files without a folder picker when the test harness (`recompiler/tools/webrun.mjs import`) serves them |
 
 No build step and no npm dependencies. Everything is plain ES modules. A bundler would add nothing a static file server can't do, and workers load as module workers (`new Worker(url, { type: 'module' })`, supported by all three browsers).
 
@@ -303,3 +307,23 @@ node web/tools/check-real.mjs ".../drive_c/Games/MeltyBloodReACT" ".../drive_c/G
 6. The page should end with "All files are imported and checked", with 16 rows "Imported". **Storage** should show about 2.05 GB used.
 7. Optionally press **Re-hash stored files**, and **Keep my data** to request persistent storage.
 8. To remove the data again, use **Clear imported game files…** or **Clear everything…**.
+
+## 9. The game page
+
+`play.html` runs the game. It needs two things that are not in this repository:
+
+- **your files, imported** in this browser on this origin (sections 1–8);
+- **the game build**, compiled on your machine from your own `mbr.exe`: `make -C recompiler gen` and `make -C recompiler wasm-all` write it to `recompiler/out/web/`, and `tools/serve.mjs` serves that folder as `build/`. With another static server, serve `recompiler/out/web/` at `<page folder>/build/`.
+
+When either is missing the page says which, and what to do. Details of the build, the URL parameters and the unattended test runs are in [`../recompiler/README.md`](../recompiler/README.md) ("WebAssembly build").
+
+How it uses this folder's modules:
+
+- **Files.** The page mounts `lib/vfs.js` in `async` mode on the main thread, with the mounts `C:\Games\MeltyBloodReACT` → `ReACT` and `C:\Games\MeltyBlood` → `MeltyBlood` and the first as current directory (the same paths as the native build, so paths the game keeps in memory are the same in both). The game's `ReadFile` first tries `readSync` (a cache hit); on `NeedsAsync` the wasm stack is suspended on `read()`. Measured over a whole VS COM match from a cold cache: 393 reads served from the cache, 85 awaited, 0.2–0.4 s suspended in all.
+- **User area.** Configs and replays the game writes land in `mbr/user/ReACT/`; the page calls `flush()` when a run ends, and the 250 ms write-behind covers the rest. The game's first start writes `_Path.dat`, `app.cfg`, `cfg.cfg` and `Debug.txt` there.
+- **Stack switching.** `lib/jspi.js` is used when the browser has JSPI; otherwise the page loads the Asyncify build, which needs nothing from this folder.
+
+Two things the module could do better for this host, found while connecting it (not changed here):
+
+- `open()` numbers descriptors upwards without reuse. The game opens and closes an archive for every entry it loads, so the host keeps its own small descriptor table.
+- Listings carry no modification time (the user area tracks one internally), so `FindFirstFileA` and `GetFileTime` report 1970 for every file.

@@ -7,6 +7,9 @@
 //       Copy your game files into that browser's OPFS (once per browser profile), through
 //       the import worker and its checks, without a folder picker.
 //
+//   node recompiler/tools/webrun.mjs clear --browser safari
+//       Delete everything the site stored in that browser (imported files and user area).
+//
 //   node recompiler/tools/webrun.mjs run --browser chrome --name title \
 //        --env MBR_EXIT_AT=1300 --env MBR_DUMP_AT=60,180,300,600,900,1200
 //       Start web/play.html with a run configuration and wait for its report.
@@ -72,7 +75,7 @@ const GAME = resolve(opt.game || (games ? join(games, 'MeltyBloodReACT') : '.'))
 const BASE = resolve(opt.base || (games ? join(games, 'MeltyBlood') : '.'));
 const PORT = Number(opt.port || 8642);
 const browser = opt.browser || 'chrome';
-const name = opt.name || (cmd === 'import' ? `import-${browser}` : 'run');
+const name = opt.name || (cmd === 'run' ? 'run' : `${cmd}-${browser}`);
 const outDir = join(RECOMP, 'out', 'webrun', name);
 const TIMEOUT = Number(opt.timeout || 900) * 1000;
 const GUEST_DIR = 'C:\\Games\\MeltyBloodReACT';
@@ -154,8 +157,8 @@ async function handler(req, res, url) {
 const headers = opt.coi ? { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp' } : {};
 const server = await startServer({ port: PORT, handler, headers });
 const origin = `http://localhost:${PORT}`;
-const url = cmd === 'import'
-  ? `${origin}/tests/dev-import.html?src=/__dev/files&report=/__dev/result/${name}`
+const url = cmd === 'import' ? `${origin}/tests/dev-import.html?src=/__dev/files&report=/__dev/result/${name}`
+  : cmd === 'clear' ? `${origin}/tests/dev-import.html?clear=1&report=/__dev/result/${name}`
   : `${origin}/play.html?run=/__dev/run.json&scale=1`;
 
 // ------------------------------------------------------------ browser
@@ -197,6 +200,11 @@ writeFileSync(join(outDir, 'report.json'), JSON.stringify({ browser, command: cm
 
 if (result.timeout) { console.log(`no report within ${TIMEOUT / 1000} s; last progress: ${lastProgress}`); process.exit(3); }
 if (result.failed) { console.log(`failed: ${result.message}`); process.exit(1); }
+if (cmd === 'clear') {
+  console.log(`${result.userAgent}`);
+  console.log(result.complete ? `cleared; storage in use now: ${result.storage ? result.storage.usage : 'unknown'} bytes` : `${result.left} files are still present`);
+  process.exit(result.complete ? 0 : 1);
+}
 if (cmd === 'import') {
   console.log(`${result.userAgent}`);
   console.log(result.complete ? `import complete: ${result.copied} copied in ${result.seconds.toFixed(1)} s` : `import incomplete:\n${result.problems.join('\n')}`);

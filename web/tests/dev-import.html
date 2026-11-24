@@ -19,8 +19,9 @@
 <script type="module">
 // ?src=/__dev/files   where the files are served (ReACT/<name>, MeltyBlood/<name>)
 // ?report=/__dev/result/NAME   POST progress and the outcome there
+// ?clear=1            instead: delete everything this site stored (imported files and user area)
 import { MANIFEST, entryKey } from '../lib/manifest.js';
-import { planImport, startImport, quickVerify, storageInfo } from '../lib/import-client.js';
+import { planImport, startImport, quickVerify, storageInfo, clearData } from '../lib/import-client.js';
 
 const params = new URLSearchParams(location.search);
 const src = params.get('src') || '/__dev/files';
@@ -29,7 +30,17 @@ const out = document.getElementById('log');
 const log = (s) => { out.textContent += s + '\n'; };
 const post = (path, data) => report ? fetch(`${report}/${path}`, { method: 'POST', body: JSON.stringify(data), headers: { 'content-type': 'application/json' } }).catch(() => {}) : null;
 
+async function clear() {
+  await clearData('all');
+  const st = await storageInfo().catch(() => null);
+  const after = await quickVerify();
+  const left = after.files.filter((f) => f.status !== 'missing').length;
+  log(`Cleared. Files still present: ${left}. Storage in use: ${st ? st.usage : 'unknown'} bytes.`);
+  await post('__done', { cleared: true, complete: left === 0, left, storage: st, userAgent: navigator.userAgent });
+}
+
 async function run() {
+  if (params.get('clear') === '1') return clear();
   const t0 = performance.now();
   const before = await quickVerify();
   const have = new Set(before.files.filter((f) => f.status === 'ok' || f.status === 'warning').map((f) => f.key));
