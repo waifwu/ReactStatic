@@ -4,6 +4,9 @@
 // user's own mbr.exe and is never part of the repository; the static server maps it to
 // ./build/. This page is only the host: canvas, keyboard, files, and the run report.
 //
+// Stored settings from the settings page apply where no URL parameter says otherwise
+// (lib/settings-store.js), except in unattended runs.
+//
 // URL parameters:
 //   mode=jspi|asyncify   which build to load (default: jspi when the browser has it)
 //   build=NAME           load build/NAME.mjs instead (experiment builds)
@@ -14,8 +17,6 @@
 //                        always the case here except in unattended runs; MBR_SOUND)
 //   mute=1               sound runs, but through a gain of 0 (measurements without speakers)
 //   audioLatency=MS      how far the audio device plays behind the game's mix (default 40)
-// Without these, the settings page's stored choices apply (lib/settings-store.js), except in
-// unattended runs.
 //
 // A run configuration is { env, files, seed, resetUser, report, collect }:
 //   env        MBR_* variables for the runtime (recompiler/README.md)
@@ -30,9 +31,9 @@
 //              browser allows autoplay), muted, with this latency in ms
 
 import { mountGameFs } from './lib/vfs.js';
+import { pageSettings, holdGameLock } from './lib/settings-store.js';
 import { hasJspi, installJspi } from './lib/jspi.js';
 import { createAudioOutput } from './lib/audio.js';
-import { pageSettings, holdGameLock } from './lib/settings-store.js';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
