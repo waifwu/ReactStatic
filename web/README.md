@@ -328,3 +328,20 @@ Two things the module could do better for this host, found while connecting it (
 
 - `open()` numbers descriptors upwards without reuse. The game opens and closes an archive for every entry it loads, so the host keeps its own small descriptor table.
 - Listings carry no modification time (the user area tracks one internally), so `FindFirstFileA` and `GetFileTime` report 1970 for every file.
+
+## 10. Controls and controllers
+
+`controls.html` (`lib/controls-page.js`) sets keyboard keys and controller buttons for both players. Open it on its own, or with the **Controls** button the game page adds to its bar, which shows it over the game and suspends game input while it is open. Background and verification: [`../recompiler/PROGRESS-gamepads.md`](../recompiler/PROGRESS-gamepads.md).
+
+- **Keyboard tab.** Click an action, press the new key (Esc cancels). A key already in use is swapped with the old one; F5, F11, F12 and Meta stay with the browser. Pause is F5 in the game, which the browser keeps, so bind Pause to another key here (or use Start on a controller). Problems (a key on two actions, an action without a key) are listed under the tables. Per-player and global resets.
+- **Controllers tab.** Lists the connected controllers and which player each one is. Per player: which controller (the next free one, none, or a specific one by name); the button for A, B, C, D, Pause, A+D, A+B, A+B+C (click, then press the button on the controller); "do not use" for the three macros; default buttons; a live readout of the direction and functions pressed; and, for a controller whose d-pad does not move the character, the d-pad directions captured from the controller. Stick on/off and dead zone apply to everyone.
+- **Where it is kept.** Buttons are the game's own setting, written into `cfg.cfg` in the user area (`lib/cfgcfg.js`, the same bytes the original launcher wrote); the game must have run once so that the file exists. Everything else is in localStorage (`mbr-controls-v1`, `lib/controls-model.js`). Both belong to the origin, port included. While a game tab runs, button changes go through that tab (`lib/controls-host.js`) and reach the game at its next frame; keys reach it through the `storage` event.
+- **Browser behaviour.** A browser reveals a controller to the page only after one of its buttons has been pressed while the page is open. Standard-layout pads use the W3C layout; other pads use their raw buttons, and a hat reported as one axis (as Chrome does for many generic pads) is recognised from its resting value. The game page reads `navigator.getGamepads()` once per frame, at the frame boundary.
+- **Tests.** `webrun.mjs --pads FILE` injects frame-stamped Gamepad API states, `--controls FILE` passes a controls text and `--padcfg FILE` live button assignments; add `--env MBR_PADS_HOST=1` (unattended runs ignore physical pads otherwise).
+
+**Try a real controller** (not done by the session that built this; no controller was connected):
+1. Serve and open the game page as usual (`node web/tools/serve.mjs`, `http://localhost:8642/play.html`), and connect the controller (USB, or Bluetooth paired in System Settings and switched on).
+2. Press a button on it: the browser shows it to the page only then. Open **Controls → Controllers**: it should be listed as player 1, and the readout should change with the d-pad, stick and buttons.
+3. Close the panel and play: on the title, south (A / Cross) confirms, east (B / Circle) goes back; in a match the d-pad and stick move.
+4. A second controller becomes player 2. To check unplugging: disconnect player 1's pad in a match (that player stops), reconnect it (it is player 1 again).
+5. If the d-pad does nothing, the controller is not in the browser's standard layout: use "D-pad of a non-standard controller" in the panel. Please note the browser, the controller's name as listed, and what happened.
