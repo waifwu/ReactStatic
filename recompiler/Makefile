@@ -97,7 +97,8 @@ compare:
 # (runtime/layout.h), and the memory is that plus WASM_HOST_MB for the host side. The
 # size is fixed: nothing needs it to grow, and growing would replace the typed-array
 # views the file and GL glue hold.
-#   WASM_MODE   jspi      stack switching by the engine (WebAssembly.Suspending/promising)
+#   WASM_MODE   jspi      stack switching by the engine (WebAssembly.Suspending/promising);
+#                         the wasm is plain, the page does the wrapping
 #               asyncify  stack switching by code transformation (Binaryen), for browsers
 #                         without JSPI
 #   WASM_FILES  vfs       web/lib/vfs.js (browser)
@@ -124,17 +125,17 @@ WASM_GENFLAGS := $(WASM_COMMON) $(WASM_GENOPT) -Wno-unused-label -Wno-unused-var
 WASM_RTFLAGS  := $(WASM_COMMON) -O2 -Wall -Wextra -Wno-unused-parameter
 WASM_RT_SRC := $(filter-out $(NATIVE_ONLY_SRC) $(if $(filter posix,$(WASM_FILES)),runtime/hle_file_web.c,runtime/hle_file_posix.c),$(wildcard runtime/*.c))
 WASM_GEN_OBJ := $(patsubst $(OUT)/gen/%.c,$(WGEN)/%.o,$(GEN_SRC))
-WASM_RT_OBJ  := $(patsubst runtime/%.c,$(WRT)/%.o,$(WASM_RT_SRC))
+WASM_RT_OBJ  := $(patsubst runtime/%.c,$(WRT)/%.o,$(WASM_RT_SRC)) $(WRT)/wasm_stack.o
 
 WASM_LINK := $(WASM_OPT) -sGLOBAL_BASE=$(GUEST_TOP_HEX) -sINITIAL_MEMORY=$(WASM_MEMORY) -sALLOW_MEMORY_GROWTH=0 \
     -sSTACK_SIZE=2097152 -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createMbr -sINVOKE_RUN=0 -sEXIT_RUNTIME=1 \
-    -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,ENV,callMain -sEXPORTED_FUNCTIONS=_main,_fflush \
+    -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,ENV -sEXPORTED_FUNCTIONS=_main,_mbr_main,_fflush \
     -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 $(WASM_LDEXTRA)
 ifeq ($(WASM_MODE),asyncify)
 WASM_LINK += -sASYNCIFY=1 -sASYNCIFY_STACK_SIZE=1048576
-else
-WASM_LINK += -sJSPI=1 -sJSPI_EXPORTS=mbr_fiber_entry
 endif
+# jspi: nothing at link time. The suspending imports and promising exports are wrapped
+# by the page when it instantiates the module (web/lib/jspi.js, runtime/host_async.h).
 ifeq ($(WASM_FILES),posix)
 WASM_LINK += -sENVIRONMENT=node -sNODERAWFS=1
 else
@@ -162,6 +163,10 @@ $(WGEN)/%.o: $(OUT)/gen/%.c runtime/rt.h $(OUT)/gen/gen.h
 $(WRT)/%.o: runtime/%.c runtime/*.h
 	@mkdir -p $(dir $@)
 	$(EMCC) $(WASM_RTFLAGS) -c $< -o $@
+
+$(WRT)/%.o: runtime/%.S
+	@mkdir -p $(dir $@)
+	$(EMCC) -c $< -o $@
 
 wasm-clean:
 	rm -rf $(OUT)/build-wasm $(OUT)/web

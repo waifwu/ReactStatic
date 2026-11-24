@@ -19,6 +19,7 @@
 #include "hle_file.h"
 
 #include <emscripten.h>
+#include "host_async.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -52,7 +53,7 @@ EM_JS(double, js_fs_read_sync, (int fd, uint32_t ptr, uint32_t n, double pos), {
     }
 });
 
-EM_ASYNC_JS(double, js_fs_read_async, (int fd, uint32_t ptr, uint32_t n, double pos), {
+MBR_ASYNC_JS(double, js_fs_read_async, (int fd, uint32_t ptr, uint32_t n, double pos), {
     const host = Module.mbr;
     const t0 = performance.now();
     try {

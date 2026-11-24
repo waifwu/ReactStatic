@@ -48,6 +48,7 @@ typedef struct { emscripten_fiber_t f; void *cstack, *astack; int inited; } Fibe
 #else
 #include <emscripten.h>
 #include <emscripten/stack.h>
+#include "host_async.h"
 /* JSPI: the engine keeps each suspended wasm stack itself. Only the C shadow stack in
  * linear memory is ours to give each fiber, and its pointer is swapped by hand. */
 #ifndef MBR_FIBER_CSTACK
@@ -199,15 +200,17 @@ static void fiber_switch(int from, int to, int final)
  * happen in a microtask, after this stack has been suspended, so every fiber is entered
  * from the event loop and never nested inside another one. A finished fiber (`final`)
  * parks on a promise nobody holds, which lets the engine drop its stack. */
-EM_ASYNC_JS(void, js_fiber_switch, (int from, int to, int fresh, int final, uintptr_t stack_top, uintptr_t stack_end), {
+MBR_ASYNC_JS(void, js_fiber_switch, (int from, int to, int fresh, int final, uintptr_t stack_top, uintptr_t stack_end), {
     const F = Module.mbrFibers || (Module.mbrFibers = { resume: [], switches: 0 });
     F.switches++;
     const parked = new Promise((resolve) => { if (!final) F.resume[from] = resolve; });
     queueMicrotask(() => {
         if (fresh) {
-            _emscripten_stack_set_limits(stack_top, stack_end);
-            __emscripten_stack_restore(stack_top);
-            Promise.resolve(Module._mbr_fiber_entry(to)).catch((e) => Module.mbrFiberFailed(e));
+            try {
+                Promise.resolve(Module._mbr_fiber_entry(to, stack_top, stack_end)).catch((e) => Module.mbrFiberFailed(e));
+            } catch (e) {
+                Module.mbrFiberFailed(e);
+            }
         } else {
             const r = F.resume[to];
             F.resume[to] = null;
@@ -216,12 +219,20 @@ EM_ASYNC_JS(void, js_fiber_switch, (int from, int to, int fresh, int final, uint
     });
     await parked;
 });
-void _emscripten_stack_restore(void *sp);
+void mbr_set_sp(void *sp); /* wasm_stack.S */
 
-EMSCRIPTEN_KEEPALIVE void mbr_fiber_entry(int i)
+static __attribute__((noinline)) void fiber_body(void) { trampoline(); }
+
+/* Entry of a fresh fiber, called from JavaScript through WebAssembly.promising. It runs on
+ * a new wasm stack but with the previous fiber's shadow stack pointer still in place, so
+ * it must not use the shadow stack itself before switching to its own (no locals whose
+ * address is taken: only the two calls). */
+EMSCRIPTEN_KEEPALIVE void mbr_fiber_entry(int i, void *stack_top, void *stack_end)
 {
     (void)i;
-    trampoline();
+    emscripten_stack_set_limits(stack_top, stack_end);
+    mbr_set_sp(stack_top);
+    fiber_body();
 }
 
 static void fiber_prepare(int i)
@@ -239,12 +250,13 @@ static void fiber_switch(int from, int to, int final)
     Thr *a = &thr[from], *b = &thr[to];
     int fresh = b->fb.fresh;
     b->fb.fresh = 0;
-    uintptr_t top = (uintptr_t)b->fb.cstack + MBR_FIBER_CSTACK, base = emscripten_stack_get_base(), end = emscripten_stack_get_end();
+    uintptr_t top = ((uintptr_t)b->fb.cstack + MBR_FIBER_CSTACK) & ~(uintptr_t)15;
+    uintptr_t base = emscripten_stack_get_base(), end = emscripten_stack_get_end();
     a->fb.sp = emscripten_stack_get_current();
     js_fiber_switch(from, to, fresh, final, top, (uintptr_t)b->fb.cstack);
     /* resumed: whoever ran meanwhile left its own shadow stack pointer behind */
     emscripten_stack_set_limits((void *)base, (void *)end);
-    _emscripten_stack_restore((void *)a->fb.sp);
+    mbr_set_sp((void *)a->fb.sp);
 }
 #endif
 

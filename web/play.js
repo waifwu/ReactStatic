@@ -20,6 +20,7 @@
 //   persist    false: do not write the user area back to OPFS when the run ends
 
 import { mountGameFs } from './lib/vfs.js';
+import { hasJspi, installJspi } from './lib/jspi.js';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
@@ -29,8 +30,6 @@ const $ = (id) => document.getElementById(id);
 export const GUEST_DIR = 'C:\\Games\\MeltyBloodReACT';
 export const BASE_DIR = 'C:\\Games\\MeltyBlood';
 const MOUNTS = [{ path: GUEST_DIR, dir: 'ReACT' }, { path: BASE_DIR, dir: 'MeltyBlood' }];
-
-const hasJspi = typeof WebAssembly === 'object' && typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function';
 
 function show(kind, html) {
   const m = $('message');
@@ -226,7 +225,7 @@ async function main() {
   status('Starting…');
   let Module;
   try {
-    Module = await createMbr({
+    const arg = {
       canvas: $('canvas'),
       mbr: host,
       locateFile: (p) => new URL(`./build/${p}`, import.meta.url).href,
@@ -243,20 +242,29 @@ async function main() {
       }],
       onExit: (code) => finishRun(code),
       onAbort: (what) => { stderr.push(`abort: ${what}`); finishRun(134); },
-    });
+      mbrFiberFailed: thrown, // a guest thread other than the main one ended the run or trapped
+    };
+    if (mode === 'jspi') {
+      await new Promise((resolve, reject) => {
+        arg.onInstantiateError = reject;
+        installJspi(arg, new URL(`./build/${buildName}.wasm`, import.meta.url).href);
+        createMbr(arg).then((M) => { Module = M; resolve(); }, reject);
+      });
+    } else {
+      Module = await createMbr(arg);
+    }
   } catch (e) {
     await fail(`The game build could not be started: ${esc(e && e.message || e)}`);
     return;
   }
   timing.buildLoadMs = performance.now() - tb;
-  Module.mbrFiberFailed = thrown; // a guest thread other than the main one ended the run or trapped
   const tStart = performance.now();
   timing.toStartMs = tStart - t0;
   let firstFrame = null;
   const onFrame = host.onFrame;
   host.onFrame = (frame, presented, t) => { if (firstFrame === null) { firstFrame = t; $('canvas').focus(); } onFrame(frame, presented, t); };
   try {
-    const r = Module.callMain([]);
+    const r = Module._mbr_main(); // a promise in the JSPI build; in the Asyncify build it returns at the first suspension
     if (r && typeof r.then === 'function') r.catch(thrown);
   } catch (e) {
     thrown(e);

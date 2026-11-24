@@ -8,6 +8,7 @@
 #include "host.h"
 
 #include <emscripten.h>
+#include "host_async.h"
 #include <emscripten/html5.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,7 +109,7 @@ void host_drawable_size(int *w, int *h) { *w = canvas_w; *h = canvas_h; }
 double host_now(void) { return emscripten_get_now() * 1e-3; }
 void host_shutdown(void) {}
 
-EM_ASYNC_JS(void, js_host_sleep, (double ms), {
+MBR_ASYNC_JS(void, js_host_sleep, (double ms), {
     await new Promise((resolve) => setTimeout(resolve, ms));
 });
 
@@ -125,7 +126,7 @@ void host_sleep(double s)
  * deadline keeps its own cadence (a 144 Hz display then shows frames after 3, 2, 3, ...
  * refreshes). A stall of more than 250 ms restarts the cadence instead of catching up.
  * rAF does not fire in a hidden tab, so the game pauses there. */
-EM_ASYNC_JS(void, js_host_frame_wait, (void), {
+MBR_ASYNC_JS(void, js_host_frame_wait, (void), {
     const P = Module.mbrPace || (Module.mbrPace = { last: 0 });
     const period = 1000 / 60;
     await new Promise((resolve) => {
@@ -144,7 +145,7 @@ void host_frame_wait(void) { js_host_frame_wait(); }
 
 /* A turn of the event loop without the 4 ms clamp of nested setTimeout(0) and without
  * requestAnimationFrame, which stops in a hidden or covered tab. */
-EM_ASYNC_JS(void, js_host_yield, (void), {
+MBR_ASYNC_JS(void, js_host_yield, (void), {
     await new Promise((resolve) => {
         const ch = Module.mbrYieldChannel || (Module.mbrYieldChannel = new MessageChannel());
         ch.port1.onmessage = () => resolve();

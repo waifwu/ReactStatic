@@ -9,13 +9,16 @@
 //
 // MBR_* variables are passed through to the runtime (recompiler/README.md).
 
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { installJspi } from '../../web/lib/jspi.js';
 
 const build = resolve(process.argv[2] || 'out/web/mbr-jspi-node.mjs');
 const { default: createMbr } = await import(pathToFileURL(build).href);
 let stop = null;
-const Module = await createMbr({
+const failed = (e) => { if (!(e && e.name === 'ExitStatus')) { console.error(e); process.exitCode = 135; } };
+const arg = {
   mbr: {
     stats: {},
     onFrame() {},
@@ -24,12 +27,14 @@ const Module = await createMbr({
   },
   preRun: [(M) => { for (const [k, v] of Object.entries(process.env)) if (k.startsWith('MBR_')) M.ENV[k] = v; }],
   onExit: (code) => { process.exitCode = code; },
-});
-Module.mbrFiberFailed = (e) => { if (!(e && e.name === 'ExitStatus')) { console.error(e); process.exitCode = 135; } };
+  mbrFiberFailed: failed,
+};
+if (!/asyncify/.test(build)) installJspi(arg, readFileSync(build.replace(/\.mjs$/, '.wasm')));
+const Module = await createMbr(arg);
 try {
-  const r = Module.callMain([]);
-  if (r && typeof r.then === 'function') await r.catch((e) => { if (!(e && e.name === 'ExitStatus')) throw e; });
+  const r = Module._mbr_main();
+  if (r && typeof r.then === 'function') await r.catch(failed);
 } catch (e) {
-  if (!(e && e.name === 'ExitStatus')) { console.error(e); process.exitCode = 135; }
+  failed(e);
 }
 if (stop) console.error(`wasm stop: ${stop.why} (HLE calls ${stop.calls}, traps ${stop.traps}, unimplemented ${stop.unimplemented})`);

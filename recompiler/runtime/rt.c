@@ -527,6 +527,13 @@ int main(int argc, char **argv)
     hle_stop("entry point returned");
 }
 
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+/* The page starts the game with this export (through WebAssembly.promising in the JSPI
+ * build), not with Emscripten's callMain: main never returns, it ends in exit(). */
+EMSCRIPTEN_KEEPALIVE void mbr_main(void) { main(0, NULL); }
+#endif
+
 unsigned long rt_trap_count(void) { return n_traps; }
 
 #if defined(RT_WATCH)
