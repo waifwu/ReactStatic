@@ -117,7 +117,7 @@ WBUILD      := $(OUT)/build-wasm
 WRT         := $(WBUILD)/rt-$(WASM_MODE)-$(WASM_FILES)$(WASM_SUFFIX)
 WGEN        := $(WBUILD)/gen$(WASM_SUFFIX)
 
-WASM_DEFS   := -DMBR_NO_ZLIB $(if $(filter asyncify,$(WASM_MODE)),-DMBR_ASYNCIFY)
+WASM_DEFS   := -D_GNU_SOURCE -DMBR_NO_ZLIB $(if $(filter asyncify,$(WASM_MODE)),-DMBR_ASYNCIFY)
 WASM_COMMON := -std=gnu11 -fwrapv -fno-strict-aliasing -ffp-contract=off -Iruntime -I$(OUT)/gen $(WASM_DEFS) $(EXTRA_CFLAGS)
 WASM_GENFLAGS := $(WASM_COMMON) $(WASM_GENOPT) -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable \
                  -Wno-parentheses-equality -Wno-tautological-compare -Wno-unused-value

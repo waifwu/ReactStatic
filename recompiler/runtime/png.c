@@ -59,7 +59,6 @@ static int compress2(uint8_t *out, uLongf *outn, const uint8_t *in, uLong n, int
 #endif
 
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
-static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
 static void chunk(FILE *f, const char *type, const uint8_t *data, uint32_t n)
 {
@@ -108,6 +107,8 @@ int png_write(const char *path, int w, int h, int channels, const uint8_t *px)
 }
 
 #if !defined(MBR_NO_ZLIB)
+static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
 static int paeth(int a, int b, int c)
 {
     int p = a + b - c, pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
