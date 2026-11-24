@@ -48,6 +48,16 @@ void host_audio_commit(int64_t committed);  /* frames before this position are f
 void host_audio_stats(HostAudioStats *s);
 void host_audio_close(void);
 
+/* Display (host_display.c): host fullscreen, and where a frame goes in the window.
+ * The game's own full-screen setting (DirectDraw exclusive mode) only changes what the guest
+ * sees; the host is told, and natively follows it with a desktop-fullscreen window. */
+void host_display_game_mode(int exclusive, int w, int h, int bpp);
+void host_present_rect(int src_w, int src_h, int dst_w, int dst_h, int *x, int *y, int *w, int *h, int *linear);
+#if !defined(__EMSCRIPTEN__)
+int host_display_event(const void *sdl_event, uint8_t *keys); /* 1: the event was the host's (Alt+Enter) */
+void *host_sdl_window(void);
+#endif
+
 #if defined(__EMSCRIPTEN__)
 /* Browser only. All three suspend the calling wasm stack and return later. */
 void host_frame_wait(void);         /* until the next 60 Hz frame boundary, on a display refresh */

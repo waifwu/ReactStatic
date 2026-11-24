@@ -64,6 +64,8 @@ int host_init(int w, int h)
 
 void host_swap(void) { SDL_GL_SwapWindow(win); }
 
+void *host_sdl_window(void) { return win; }
+
 void host_drawable_size(int *w, int *h) { SDL_GL_GetDrawableSize(win, w, h); }
 
 /* SDL scancode -> DirectInput scancode (DIK_*) */
@@ -130,6 +132,7 @@ void host_poll(void)
 {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+        if (host_display_event(&e, keys)) continue; /* fullscreen toggle, focus (host_display.c) */
         switch (e.type) {
         case SDL_QUIT: quit_req = 1; break;
         case SDL_KEYDOWN:

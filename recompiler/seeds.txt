@@ -24,3 +24,4 @@
 0x4603a0 function pointer
 0x460a10 function pointer
 0x4620e0 function pointer
+0x46ebe6 CRT terminator (single-entry table at file offset 0x76024, run by exit(): init failure, WM_ACTIVATEAPP in full-screen mode)

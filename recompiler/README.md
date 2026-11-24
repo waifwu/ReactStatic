@@ -110,6 +110,36 @@ dir 2 up b12         # extra direction source for a non-standard pad: bN button,
 - **Checks.** `tools/pad_check.sh` (a whole VS COM match by keyboard and by controller, with and without joysticks, frame for frame; `BASE=frames.log` adds a baseline), `tools/pad_training.py` (Training Mode: simultaneous presses and opposite directions, keyboard against controller, both players), and in the browser `webrun.mjs --pads FILE` with injected Gamepad API states (`tools/pad_timeline.py` makes them from a native run).
 - **Try a real controller (native).** Connect it (USB, or Bluetooth: pair it in System Settings and switch it on), then `make run`. The call log says `input: pad 0 (NAME, standard layout) is player 1`; a pad SDL does not know is listed without "standard layout" and uses raw buttons, hat and axes. If the d-pad does not move, add `dir 1 up b11`-style lines (find the numbers with `MBR_LOG_PADS=1`, which logs what the game receives) or turn the stick off.
 
+## Fullscreen
+
+The game's own full-screen mode and host fullscreen. Findings, design and measurements are in [`PROGRESS-fullscreen.md`](PROGRESS-fullscreen.md); the page side is in [`../web/README.md`](../web/README.md) (section 11).
+
+- **The game's mode.**
+  - With "full screen" in the launcher (`app.cfg` +0 = 1, +4 = 16 or 32), the game takes DirectDraw exclusive mode, sets a 640×480 display mode and renders into the back buffer of a flip chain. `hle_ddraw.c` implements that path.
+  - 16-bit modes render at 16-bit precision (R5G6B5 GL targets, with the game's dither).
+  - 8 bits is reachable only by hand-editing `app.cfg`, and the game then exits: no 3D device renders to 8 bits.
+  - On the oracle's state set, game state is identical to windowed except for `app.cfg`'s own bytes. Replays match the reference playback in every mode.
+- **Choosing it.**
+  - With no `app.cfg` the game starts windowed, as before; an `app.cfg` that says full screen is honoured.
+  - `MBR_FULLSCREEN=0|1` and `MBR_COLOR_DEPTH=16|32` override the launcher.
+  - A test overlay can also hold its own `app.cfg`. Never edit the game folder's.
+- **Host fullscreen.**
+  - Natively the window goes to desktop fullscreen (a resize, not a display-mode change) when the game takes exclusive mode, and back when it leaves it.
+  - **Alt+Enter** toggles it at any time, and Enter with Alt held does not reach the game. Escape always goes to the game natively.
+  - The cursor is hidden in fullscreen.
+  - Unattended runs (`MBR_HEADLESS=1`) never go fullscreen.
+  - In the browser a page may only go fullscreen during a gesture, so the page does it (`web/lib/fullscreen.js`).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MBR_FULLSCREEN` | from `app.cfg` | `1`: the launcher's "full screen"; `0`: windowed |
+| `MBR_COLOR_DEPTH` | from `app.cfg` | `16` or `32`: the launcher's colour depth (full-screen mode only) |
+| `MBR_DISPLAY16` | `565` | `555`: 16-bit display modes are X1R5G5B5 instead of R5G6B5 (exercises the game's RGB 555 code) |
+| `MBR_DITHER` | `1` | `0`: no dither on 16-bit targets |
+| `MBR_HOST_FULLSCREEN` | `1` | native: `1` the window follows the game's mode; `0` only Alt+Enter; `2` start fullscreen |
+| `MBR_INTEGER_SCALE` | `0` | native: `1` scales by whole multiples only |
+| `MBR_SMOOTH` | `0` | native: `1` bilinear scaling instead of nearest |
+
 ## WebAssembly build (browser)
 
 The same generated C and runtime, compiled with Emscripten. Decisions, measurements and what was verified are in [`PROGRESS-wasm.md`](PROGRESS-wasm.md).
@@ -223,6 +253,7 @@ In the browser the same variables come from the run configuration (`tools/webrun
 | `PROGRESS-graphics.md` | What the graphics milestone did, how it was checked, plan corrections |
 | `PROGRESS-wasm.md` | The WebAssembly build and browser host: decisions, measurements, verification |
 | `PROGRESS-audio.md` | Sound: inventory, design, measurements, fidelity, what to listen for |
+| `PROGRESS-fullscreen.md`, `runtime/host_display.c` | Full-screen mode and host fullscreen: findings, design, verification; the host side (native SDL2, browser hook) |
 | `tools/sound_check.py`, `tests/audio/` | Capture and BGM checks; the game's MP3 decoder on real x86 |
 | `tools/compare_trace.py` | HLE log vs Wine relay trace |
 | `tools/webrun.mjs`, `web_check.sh`, `wasm_node.mjs` | Unattended browser runs, the browser-vs-native check, the Node runner |
@@ -258,7 +289,7 @@ In the browser the same variables come from the run configuration (`tools/webrun
 - **Frame limiter:** `FUN_0040f8a0` is replaced by an override (`RT_IS_OVERRIDE` in `rt.h`, zero cost elsewhere). Per call: frame counter, `frames.log`, script, dumps, message pump, fibers, pacing, present of the back buffer (`0x64837c`), last HRESULT `0x647dd4` = 0.
 - **Threads:** each `CreateThread` becomes a cooperative fiber with its own host stack, guest stack, CPU state and TEB. Fibers switch at `Sleep`, waits, `ExitThread` and the limiter. The guest clock (QPC, `GetTickCount`, `timeGetTime`, `rdtsc`, `Sleep`) is real time when paced, and virtual (1/60 s per frame) when not. The scheduler is shared by three switch backends: `ucontext` natively; in the JSPI build one `WebAssembly.promising` call per fiber, parked in a suspending import, each with its own C shadow stack; `emscripten_fiber_t` in the Asyncify build.
 - **Browser host:** everything runs on the page's main thread. The game's code returns to the event loop only by suspending its wasm stack, at three kinds of call: the frame wait in the limiter (ended by the `requestAnimationFrame` callback that carries the next 60 Hz deadline; unpaced runs instead yield through a `MessageChannel` every 100 ms), a file read that misses the block cache (awaits the OPFS read; no other fiber runs meanwhile, so to the game the read blocked), and a fiber switch. Keyboard events only write the key table in wasm memory.
-- **Launcher default:** with no `app.cfg` (a copy that has never run, which is what a fresh import is) the launcher dialog starts on "full screen". Exclusive mode is not implemented, so the HLE picks "windowed" there, as the Phase 0 probe did.
+- **Launcher default:** with no `app.cfg` (a copy that has never run, which is what a fresh import is) the launcher dialog starts on "full screen"; the HLE picks "windowed" there, as the Phase 0 probe did. An `app.cfg` that asks for full screen is honoured (see [Fullscreen](#fullscreen)).
 
 ## Status
 

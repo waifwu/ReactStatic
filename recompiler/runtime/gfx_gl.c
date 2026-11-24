@@ -55,6 +55,7 @@ static const char *FS =
     "uniform ivec4 u_s1b;\n"
     "uniform ivec4 u_misc;\n"    /* specular_enable alphatest_enable alphafunc alpharef */
     "uniform vec4 u_tfactor;\n"
+    "uniform int u_dither;\n"   /* 16-bit target with DITHERENABLE: 1 R5G6B5, 2 X1R5G5B5 */
     "out vec4 o_color;\n"
     "vec4 arg(int a, vec4 cur, vec4 tex) {\n"
     "  int s = a & 15; vec4 r;\n"
@@ -105,11 +106,19 @@ static const char *FS =
     "    else if (f == 7) pass = a >= r; else pass = true;\n"
     "    if (!pass) discard;\n"
     "  }\n"
+    /* ordered dither before the target rounds to 5/6 bits (4x4 Bayer). Hardware dithers after
+     * blending; here it comes before, so a blended draw's dither is scaled by its blend factor. */
+    "  if (u_dither != 0) {\n"
+    "    const int bayer[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy) & 3;\n"
+    "    float t = (float(bayer[p.y * 4 + p.x]) + 0.5) / 16.0 - 0.5;\n"
+    "    cur.rgb = clamp(cur.rgb + t / (u_dither == 1 ? vec3(31.0, 63.0, 31.0) : vec3(31.0)), 0.0, 1.0);\n"
+    "  }\n"
     "  o_color = cur;\n"
     "}\n";
 
 static GLuint prog, vao, vbo, ibo, white_tex; /* white_tex: bound to units a stage does not sample */
-static GLint u_rt, u_s0a, u_s0b, u_s1a, u_s1b, u_misc, u_tfactor;
+static GLint u_rt, u_s0a, u_s0b, u_s1a, u_s1b, u_misc, u_tfactor, u_dither;
 static unsigned long n_draws, n_tris, n_uploads;
 static char renderer_name[256];
 
@@ -135,7 +144,7 @@ static GLuint compile(GLenum type, const char *body)
 static GLuint textures[MAX_TEX];
 static uint8_t tex_used[MAX_TEX];
 
-typedef struct { GLuint fbo, color; int w, h; } Target;
+typedef struct { GLuint fbo, color; int w, h, fmt; } Target;
 #define MAX_RT 16
 static Target rts[MAX_RT];
 static int n_rt = 1; /* handle 0 = none */
@@ -173,6 +182,7 @@ int gfx_init(void)
     u_s1b = glGetUniformLocation(prog, "u_s1b");
     u_misc = glGetUniformLocation(prog, "u_misc");
     u_tfactor = glGetUniformLocation(prog, "u_tfactor");
+    u_dither = glGetUniformLocation(prog, "u_dither");
     glUniform1i(glGetUniformLocation(prog, "u_tex0"), 0);
     glUniform1i(glGetUniformLocation(prog, "u_tex1"), 1);
 
@@ -237,15 +247,23 @@ void gfx_texture_free(int t)
     tex_used[t] = 0;
 }
 
-int gfx_target_new(int w, int h)
+int gfx_target_new(int w, int h) { return gfx_target_new_fmt(w, h, GFX_FMT_RGBA8); }
+
+int gfx_target_new_fmt(int w, int h, int fmt)
 {
     if (n_rt >= MAX_RT) { fprintf(stderr, "gfx: out of render targets\n"); exit(1); }
     Target *t = &rts[n_rt];
     t->w = w;
     t->h = h;
+    t->fmt = fmt;
     glGenTextures(1, &t->color);
     glBindTexture(GL_TEXTURE_2D, t->color);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    if (fmt == GFX_FMT_RGB565)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB565, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+    else if (fmt == GFX_FMT_RGB555)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5_A1, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    else
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
@@ -277,7 +295,9 @@ void gfx_target_clear(int rt, int x0, int y0, int x1, int y1, uint32_t argb)
     glScissor(x0, y0, x1 - x0, y1 - y0); /* rows are stored top-down, so D3D y == GL row */
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor((float)((argb >> 16) & 255) / 255.f, (float)((argb >> 8) & 255) / 255.f, (float)(argb & 255) / 255.f, 1.f);
+    if (t->fmt != GFX_FMT_RGBA8) glDisable(GL_DITHER); /* 16-bit fills round, they are not dithered */
     glClear(GL_COLOR_BUFFER_BIT);
+    if (t->fmt != GFX_FMT_RGBA8) glEnable(GL_DITHER);
     glDisable(GL_SCISSOR_TEST);
 }
 
@@ -293,7 +313,16 @@ void gfx_target_write(int rt, const uint8_t *rgba)
     Target *t = &rts[rt];
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, t->color);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    if (t->fmt == GFX_FMT_RGB565) {
+        /* an RGB565 texture takes RGB bytes, not RGBA (OpenGL ES 3.0, table 3.2) */
+        size_t n = (size_t)t->w * (size_t)t->h;
+        uint8_t *rgb = malloc(n * 3);
+        for (size_t i = 0; i < n; i++) memcpy(rgb + 3 * i, rgba + 4 * i, 3);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+        free(rgb);
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    }
     n_uploads++;
 }
 
@@ -356,6 +385,9 @@ void gfx_draw(int rt, const GfxState *s, int prim, const GfxVertex *v, int nv, c
         glBindSampler((GLuint)i, has ? sampler_for(g) : 0);
     }
     glUniform4i(u_misc, s->specular_enable, s->alphatest_enable, s->alphafunc, s->alpharef);
+    int dither = t->fmt != GFX_FMT_RGBA8 && s->dither_enable ? (t->fmt == GFX_FMT_RGB565 ? 1 : 2) : 0;
+    glUniform1i(u_dither, dither);
+    if (t->fmt != GFX_FMT_RGBA8) glDisable(GL_DITHER); /* only the shader's dither, not the driver's */
     glUniform4f(u_tfactor, (float)((s->tfactor >> 16) & 255) / 255.f, (float)((s->tfactor >> 8) & 255) / 255.f,
                 (float)(s->tfactor & 255) / 255.f, (float)(s->tfactor >> 24) / 255.f);
     if (s->blend_enable) {
@@ -387,6 +419,7 @@ void gfx_draw(int rt, const GfxState *s, int prim, const GfxVertex *v, int nv, c
     }
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (t->fmt != GFX_FMT_RGBA8) glEnable(GL_DITHER);
     n_draws++;
     if (prim == GFX_TRIANGLES) n_tris += (unsigned long)(idx ? ni : nv) / 3;
 }
@@ -401,11 +434,11 @@ void gfx_present(int rt)
     glViewport(0, 0, dw, dh);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    /* aspect-fit, flipped vertically (targets are stored top row first) */
-    int w = dw, h = dw * t->h / t->w;
-    if (h > dh) { h = dh; w = dh * t->w / t->h; }
-    int x = (dw - w) / 2, y = (dh - h) / 2;
-    glBlitFramebuffer(0, 0, t->w, t->h, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    /* where the frame goes (aspect-fit, or integer multiples; host_display.c), flipped
+     * vertically (targets are stored top row first) */
+    int x, y, w, h, linear;
+    host_present_rect(t->w, t->h, dw, dh, &x, &y, &w, &h, &linear);
+    glBlitFramebuffer(0, 0, t->w, t->h, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT, linear ? GL_LINEAR : GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 

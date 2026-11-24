@@ -4,6 +4,7 @@
 #include "hle.h"
 #include "layout.h"
 #include "hle_gfx.h"
+#include "hle_file.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -388,6 +389,34 @@ static uint32_t u_MessageBoxA(HleCtx *c)
 }
 
 /* ------------------------------------------------------------------ dialogs */
+/* The launcher ("Startup Menu", template 101): radios 1001 full screen / 1002 windowed
+ * (app.cfg +0, a dword), 1003 16-bit / 1004 32-bit colour (app.cfg +4: 16 or 32). Its
+ * WM_INITDIALOG sets them from app.cfg, or, with no app.cfg (a copy that has never run, such
+ * as a fresh browser import), from the game's defaults: full screen, 16-bit. That default is
+ * replaced by windowed, as the Phase 0 probe did by clicking it, so a fresh copy starts as it
+ * always has here; an app.cfg that asks for full screen is honoured. MBR_FULLSCREEN=0|1 and
+ * MBR_COLOR_DEPTH=16|32 override both. The OK handler only reads the radio states. */
+static void launcher_choice(void)
+{
+    uint32_t attr;
+    int fresh = hf_attributes(".\\app.cfg", &attr) != 0;
+    const char *fs = getenv("MBR_FULLSCREEN"), *cd = getenv("MBR_COLOR_DEPTH");
+    int full = ctrl(1001)->checked;
+    if (fs && *fs) full = atoi(fs) != 0;
+    else if (fresh && full) {
+        full = 0;
+        hle_log("  launcher: no app.cfg, so the default full screen becomes windowed\n");
+    }
+    ctrl(1001)->checked = (uint32_t)full;
+    ctrl(1002)->checked = (uint32_t)!full;
+    if (cd && *cd) {
+        ctrl(1003)->checked = atoi(cd) == 16;
+        ctrl(1004)->checked = atoi(cd) == 32;
+    }
+    hle_log("  launcher: %s, colour %s\n", full ? "full screen" : "windowed",
+            ctrl(1003)->checked ? "16-bit" : ctrl(1004)->checked ? "32-bit" : "as in app.cfg");
+}
+
 static uint32_t u_DialogBoxParamA(HleCtx *c)
 {
     uint32_t tmpl = ARG(1), owner = ARG(2), proc = ARG(3), param = ARG(4);
@@ -402,16 +431,7 @@ static uint32_t u_DialogBoxParamA(HleCtx *c)
     dlg_ended = 0;
     nctrls = 0;
     send(HWND_DLG, WM_INITDIALOG, DLG_CTRL_BASE + 1, param);
-    if (!dlg_ended && tmpl == 101 && ctrl(1001)->checked) {
-        /* The launcher ("Startup Menu") starts on "full screen" (radio 1001) when there is
-         * no app.cfg yet, which is the state of a copy that has never run: a fresh import
-         * in the browser. Exclusive mode is not implemented, so pick "windowed" (1002) as
-         * the Phase 0 probe did by clicking it; the OK handler only reads the two radio
-         * states. With an app.cfg that already says windowed this changes nothing. */
-        ctrl(1001)->checked = 0;
-        ctrl(1002)->checked = 1;
-        hle_log("  launcher: full screen was selected (no app.cfg?); choosing windowed\n");
-    }
+    if (!dlg_ended && tmpl == 101) launcher_choice();
     if (!dlg_ended) {
         /* no user: confirm the launcher the way the Phase 0 probe does */
         send(HWND_DLG, WM_COMMAND, 1, DLG_CTRL_BASE + 1);
