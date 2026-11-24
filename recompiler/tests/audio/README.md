@@ -12,8 +12,10 @@ tests/audio/check_mp3.sh
 ```
 
 compares, byte for byte, the PCM the lifted game writes into its BGM buffer (a native run with
-`MBR_SOUND_STREAM_DUMP`) with what the same code writes on x86 from a pristine image. Result on
-2026-11-24: identical over 70 refills (20.6 MB, 117 s of audio). Modes of the oracle:
+`MBR_SOUND_STREAM_DUMP`) with what the same code writes on x86 from a pristine image. On
+2026-11-24 it printed `compared 10616832 bytes (36 halves, 60.2 s of audio): IDENTICAL` (about
+25 s). The same comparison made by hand over a longer run was identical over 70 refills
+(20.6 MB, 117 s). Modes of the oracle:
 
 | | |
 |---|---|
