@@ -4,7 +4,7 @@ Phase 2 of [`../BROWSER_PORT_PLAN.md`](../BROWSER_PORT_PLAN.md). It turns the us
 
 **Nothing generated here may be committed or shared.** The generated C, the build and the run output are derived from the game and live in `out/`, which `.gitignore` excludes (plan §9). Only this directory's source is tracked.
 
-Current milestones: the wasm build runs in Chrome, Firefox and Safari with game state identical to the native build frame for frame ([`PROGRESS-wasm.md`](PROGRESS-wasm.md)). The native build runs the game in a window: warning screen, title, menus, character select, VS COM matches and replay playback, through a DirectDraw 7 / Direct3D 7 replacement on OpenGL. Frames 60–900 of the start-up are pixel-identical to the Wine reference's screenshots, and the title at frame 1,200 differs in 2 pixels (see [Status](#status) and [`PROGRESS-graphics.md`](PROGRESS-graphics.md)). Milestone 1, start-up to the first `DirectDrawCreateEx` with a call log matching a Wine relay trace, still holds.
+Current milestones: the wasm build runs in Chrome, Firefox and Safari with game state identical to the native build frame for frame ([`PROGRESS-wasm.md`](PROGRESS-wasm.md)). Both builds have sound: DirectSound 8 is emulated, with BGM, voices and effects ([`PROGRESS-audio.md`](PROGRESS-audio.md), and [Sound](#sound) below). The native build runs the game in a window: warning screen, title, menus, character select, VS COM matches and replay playback, through a DirectDraw 7 / Direct3D 7 replacement on OpenGL. Frames 60–900 of the start-up are pixel-identical to the Wine reference's screenshots, and the title at frame 1,200 differs in 2 pixels (see [Status](#status) and [`PROGRESS-graphics.md`](PROGRESS-graphics.md)). Milestone 1, start-up to the first `DirectDrawCreateEx` with a call log matching a Wine relay trace, still holds.
 
 ## Requirements
 
@@ -30,7 +30,7 @@ make build -j10
 make run
 ```
 
-`make run` opens a 640x480 window paced at 60 fps and plays (keyboard: arrows, N M , . J K L, as the game's defaults). It runs until the window is closed or `MBR_EXIT_AT` is reached. It writes the call log to `out/run/hle.log` and `frames.log` plus any dumps to `out/run/frames/`, and prints a summary when it stops:
+`make run` opens a 640x480 window paced at 60 fps and plays, with sound (keyboard: arrows, N M , . J K L, as the game's defaults). It runs until the window is closed or `MBR_EXIT_AT` is reached. It writes the call log to `out/run/hle.log` and `frames.log` plus any dumps to `out/run/frames/`, and prints a summary when it stops:
 
 ```
 stop: exit: MBR_EXIT_AT reached at frame 1300
@@ -67,6 +67,26 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 
 `tools/compare_trace.py` keeps only calls made from the game's `.text` (Wine `ret=` inside the exe) and the messages delivered to the window procedure `0x45d380`, up to the first `DirectDrawCreateEx`. It aligns both sequences by call name (`HeapAlloc` also by size) and lists the calls present on one side only. For the aligned calls it sorts every argument and return-value difference into known causes (handle numbering, heap addresses, HLE thunks, the environment, time zone, stack depth inside callbacks) and prints the rest in full as unexplained. It never copies Wine's string arguments into the report.
 
+## Sound
+
+DirectSound 8 is emulated (`runtime/hle_dsound.c`); design, measurements and checks are in [`PROGRESS-audio.md`](PROGRESS-audio.md).
+
+- **On or off.** `MBR_SOUND=1` turns it on and `MBR_SOUND=0` off. Unset, it is on when the game runs in real time (`make run`, the game page) and off in unpaced runs (`MBR_HEADLESS=1`, `make title`, `tools/web_check.sh`'s first three checks), so every unattended run that existed before sound behaves exactly as it did: `DirectSoundCreate8` fails with `E_INVALIDARG` as in the audio-less Wine reference, and the game shows "Sound card not found." and skips its sound code.
+- **Sound changes the game's timing, not its gameplay.** With sound on, the VS screen before a battle waits for its jingle to end (as on Windows), so a live match draws a different round seed and plays out differently from the same script without sound; replays are not affected. Measured in `PROGRESS-audio.md` ("Fidelity").
+- **Unpaced runs with sound** (`MBR_SOUND=1 MBR_HEADLESS=1`) mix on the virtual clock and open no audio device; with `MBR_SOUND_CAPTURE` they write the exact output, which is identical between runs and between the native and the browser builds.
+- **Checks.** `.venv/bin/python tools/sound_check.py RUN_DIR [--bgm --game DIR --base-game DIR]` checks a run's capture and `sound.log`: every effect against the frame's sound-request table, levels and clipping, and with `--bgm` the BGM sample by sample against macOS's own MP3 decoder (needs `numpy` in `.venv`: `.venv/bin/pip install numpy`). `tests/audio/check_mp3.sh` runs the game's MP3 decoder and BGM refill on real x86 under Wine and compares them with the lifted ones byte for byte ([`tests/audio/README.md`](tests/audio/README.md)).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MBR_SOUND` | on when paced, off when unpaced | `1` emulate DirectSound; `0` fail `DirectSoundCreate8` as the audio-less reference |
+| `MBR_SOUND_OUT` | on when paced | `0`: mix (and capture) without opening the audio device |
+| `MBR_SOUND_LATENCY` | 30 natively, 40 in the browser | ms the device plays behind the game's mix |
+| `MBR_SOUND_AHEAD` | 300 | ms of speculative mix written ahead of that, played through main-thread stalls |
+| `MBR_SOUND_CAPTURE` | | Write the mixed output (44,100 Hz stereo 16-bit) to this WAV file. It is derived from the game: keep it in `out/` |
+| `MBR_SOUND_LOG` | | `1`: `sound.log` next to `frames.log`: buffer creation, play, stop, end, volume, refills, notifications and each frame's sound requests, with the output sample of each |
+| `MBR_SOUND_STREAM_DUMP` | | Debugging: every byte the game unlocks in its BGM buffer, in order |
+| `MBR_SOUND_DEBUG_SNAPSHOT` (`_AFTER`) | | Debugging: guest memory before the first BGM refill after frame N, for `tests/audio/mp3_oracle.c refill` |
+
 ## WebAssembly build (browser)
 
 The same generated C and runtime, compiled with Emscripten. Decisions, measurements and what was verified are in [`PROGRESS-wasm.md`](PROGRESS-wasm.md).
@@ -98,7 +118,7 @@ It serves `web/` at `http://localhost:8642/` and maps `/build/` to `recompiler/o
 - The page loads the JSPI build when the browser has JSPI and the Asyncify build otherwise (`?mode=jspi|asyncify` forces one). It says so plainly when the files have not been imported or the build is missing.
 - Keys are the game's defaults by physical key position: Player 1 arrows and `N M , . J K L` (`N` confirms). The canvas is 640x480, scaled to the window with sharp pixels (`?scale=2` for a fixed size, `?smooth=1` for bilinear).
 - Files the game writes (`cfg.cfg`, `app.cfg`, `_Path.dat`, `Debug.txt`, replays) go to the import module's user area (`mbr/user/ReACT/` in OPFS). The imported files are never modified.
-- There is no sound yet (DirectSound is not implemented), and no gamepad.
+- **Sound** plays once you click or press a key in the page (browsers start audio only after a gesture); until then a button in the bar says so. The game runs meanwhile; nothing it does depends on when audio starts. `?sound=0` turns sound off, `?mute=1` mutes it while the output still runs, `?audioLatency=MS` sets how far the audio plays behind the game (default 40). It goes from the game's mixer on the main thread to an AudioWorklet by message, so no cross-origin isolation is needed. No gamepad yet.
 - OPFS belongs to the origin, port included: import and play on the same host and port.
 
 ### Unattended runs and checks
@@ -132,7 +152,7 @@ tools/web_check.sh chrome jspi --headless
 | `MBR_OVERLAY` | `out/run/overlay` | Every file the game writes goes here; reads check it first. The game folder is never modified |
 | `MBR_LOG` | `out/run/hle.log` | Call log (`-` for stderr) |
 | `MBR_STOP_AT` | empty | Import or GetProcAddress name whose first call ends the run (`DirectDrawCreateEx` gives milestone 1's span) |
-| `MBR_SOUND` | unset | `1`: `DirectSoundCreate8` reports no driver instead of the reference's `E_INVALIDARG` (DirectSound itself is not emulated yet) |
+| `MBR_SOUND` and `MBR_SOUND_*` | | Sound: see [Sound](#sound) |
 | `MBR_TRAP_CONTINUE` | unset | Log unknown indirect-call targets and continue as if they returned 0, instead of stopping |
 | `MBR_INITIAL_ESP` | `0012FF00` | Initial stack pointer (hex); the default puts stack buffers at the same addresses as under Wine |
 | `MBR_HEADLESS` | `0` | `1`: hidden window (GL still renders, dumps work); keyboard only from the script; unpaced by default |
@@ -170,7 +190,7 @@ In the browser the same variables come from the run configuration (`tools/webrun
 | `seeds.txt` | Known entry points that are only reached through pointers (plan §2.5) |
 | `runtime/rt.h`, `rt.c` | CPU state, guest memory, dispatch, traps, x87 helpers, `main()` |
 | `runtime/layout.h` | Guest address-space layout |
-| `runtime/hle_*.c` | Win32/DirectX HLE: core (thunks, log, callbacks, COM), kernel32, user32/gdi32, `hle_ddraw.c` (DirectDraw/Direct3D 7), `hle_frame.c` (limiter override, scripts, dumps), `hle_thread.c` (fibers, guest clock), the rest |
+| `runtime/hle_*.c` | Win32/DirectX HLE: core (thunks, log, callbacks, COM), kernel32, user32/gdi32, `hle_ddraw.c` (DirectDraw/Direct3D 7), `hle_dsound.c` and `hle_sound.h` (DirectSound 8 and the mixer), `hle_frame.c` (limiter override, scripts, dumps), `hle_thread.c` (fibers, guest clock, sound clock), the rest |
 | `runtime/hle_file.h`, `hle_file_posix.c`, `hle_file_web.c` | File backend behind the KERNEL32 file calls: host folders with an overlay (native, Node), or `web/lib/vfs.js` (browser) |
 | `runtime/gfx.h`, `gfx_gl.c` | Renderer, GLES 3.0 / WebGL2 feature level (one shader) |
 | `runtime/host.h`, `host_sdl.c`, `host_web.c` | Window or canvas, GL context, keyboard, clock, frame wait: SDL2 natively, the browser's own APIs in the wasm build |
@@ -178,6 +198,8 @@ In the browser the same variables come from the run configuration (`tools/webrun
 | `runtime/png.c` | PNG writer/reader for dumps and `--imgdiff` |
 | `PROGRESS-graphics.md` | What the graphics milestone did, how it was checked, plan corrections |
 | `PROGRESS-wasm.md` | The WebAssembly build and browser host: decisions, measurements, verification |
+| `PROGRESS-audio.md` | Sound: inventory, design, measurements, fidelity, what to listen for |
+| `tools/sound_check.py`, `tests/audio/` | Capture and BGM checks; the game's MP3 decoder on real x86 |
 | `tools/compare_trace.py` | HLE log vs Wine relay trace |
 | `tools/webrun.mjs`, `web_check.sh`, `wasm_node.mjs` | Unattended browser runs, the browser-vs-native check, the Node runner |
 | `tools/frames_equal.py`, `frame_stats.py` | Row-for-row comparison of two `frames.log` files; frame-time statistics of a browser run |
@@ -204,8 +226,9 @@ In the browser the same variables come from the run configuration (`tools/webrun
 - **Thunks:** every import, `GetProcAddress` result and COM method has a unique address in the thunk range. The guest only ever calls through them.
 - **Call log:** relay-shaped, `Call KERNEL32.CreateFileA(0047d03c "_Path.dat",…) ret=0042dd5d` and `Ret … retval=…`, with strings escaped like Wine's `debugstr_a`/`debugstr_w`. Window and dialog procedure calls are logged like Wine's (`Call window proc 0045D380 (hwnd=…,msg=WM_CREATE,…)`). COM calls are logged as `Call COM IDirectDraw::QueryInterface(…)`.
 - **Callbacks:** `guest_call` pushes arguments and a sentinel return address, runs the guest procedure, checks it returned to the sentinel and preserved `ebx/esi/edi/ebp`. Window creation sends the message sequence Wine sent (`WM_NCCREATE` … `WM_WINDOWPOSCHANGED`, minus IME and macOS-driver resize messages). `DialogBoxParamA` runs the guest dialog procedure: `WM_INITDIALOG`, then `IDOK` if the procedure has not ended the dialog, like the Phase 0 probe.
-- **Return values** follow the reference where the relay trace shows them: `GetVersion` 6.2.9200, code page 1252, standard handles 8/C/10, window handle `0002004A`, and so on. `DirectSoundCreate8` fails with `E_INVALIDARG` as in the audio-less reference; the game then shows "Sound card not found.", which the HLE answers with OK.
-- **COM:** objects live in guest memory (vtable, refcount, class id) and are recycled when released. Interfaces are declared slot by slot with argument sizes; calling a slot without an implementation stops the run and names it. Implemented: DirectInput8 (keyboard from the host and the script, mouse, no joysticks), DirectDraw 1/2/7, surfaces 1/3/4/7, clipper, palette, Direct3D 7 and its device. DirectMusic (probe only) is a stub object.
+- **Return values** follow the reference where the relay trace shows them: `GetVersion` 6.2.9200, code page 1252, standard handles 8/C/10, window handle `0002004A`, and so on. With sound off, `DirectSoundCreate8` fails with `E_INVALIDARG` as in the audio-less reference; the game then shows "Sound card not found.", which the HLE answers with OK.
+- **COM:** objects live in guest memory (vtable, refcount, class id) and are recycled when released. Interfaces are declared slot by slot with argument sizes; calling a slot without an implementation stops the run and names it. Implemented: DirectInput8 (keyboard from the host and the script, mouse, no joysticks), DirectDraw 1/2/7, surfaces 1/3/4/7, clipper, palette, Direct3D 7 and its device, DirectSound 8 with its buffers and notify object. DirectMusic (probe only) is a stub object.
+- **Sound:** buffers are PCM rings in guest memory, in an arena of their own (`0x28000000`–`0x30000000`) so turning sound on moves none of the game's allocations. An integer mixer renders 44,100 Hz stereo on the main thread up to the *sound clock* (real time when paced; unpaced, the virtual clock without its per-query creep), fires notification events as play cursors pass them and wakes the streaming fiber, which the scheduler runs first because the game raised its priority. Events are real auto-/manual-reset objects; `WaitForMultipleObjects` waits for any or all. `MapViewOfFile` (the BGM streamer's window on an MP3 entry) reads a copy into the arena, an awaited read in the browser. The audio device only plays frames already mixed: committed ones and a speculative stretch beyond them that covers main-thread stalls.
 - **Heap:** one allocator for every heap handle. Like Windows' and Wine's heaps, large blocks are separate 64 KB-aligned, zeroed regions at base + 0x20 (threshold 0x7F000 bytes **[A]**: recalled, not measured; the blocks involved are 0xb3530 bytes or more); the game keeps pointers into such blocks in its actor structures, so their low bits must not depend on allocation history. HLE-internal memory (surface pixels, fiber stacks) comes from the same region allocator, outside the game's own heap.
 - **Graphics:** surfaces are CPU buffers in guest memory, uploaded as RGBA8 textures when dirty, or GL render targets when a device draws to them (read back on `Lock`). Every draw is pre-transformed (`XYZRHW`); positions get D3D's pixel-centre mapping (+0.5), depth is clamped rather than clipped (the fighters are drawn at z ≈ 500), and one shader does the two texture stages, specular add and alpha test. The enumerations offer the lists, names and formats the Wine reference offered (the device capability bits are this HLE's choice); the game picks the T&L HAL device, windowed `DDSCL_NORMAL`, and a 640x480 X8R8G8B8 back buffer.
 - **Frame limiter:** `FUN_0040f8a0` is replaced by an override (`RT_IS_OVERRIDE` in `rt.h`, zero cost elsewhere). Per call: frame counter, `frames.log`, script, dumps, message pump, fibers, pacing, present of the back buffer (`0x64837c`), last HRESULT `0x647dd4` = 0.
@@ -237,7 +260,7 @@ Measured on 2026-11-22 against the English v2.0 exe (details in [`PROGRESS-graph
 
 ## Next steps
 
-- DirectSound on host audio (Phase 4); the two BGM streaming fibers.
+- Sound: a person listening (`PROGRESS-audio.md`, "What to listen for"); Safari's output measured (it needs a click on the page).
 - Rebuild the wasm with a current Emscripten and rerun `tools/web_check.sh`.
 - A person playing in the page; settings page and gamepads (Phase 7).
 - Instruction-level differential tests of the lifter are in `tests/`; x87 checks against the probe's FPU logging are still open.

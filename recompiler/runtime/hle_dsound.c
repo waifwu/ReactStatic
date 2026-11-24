@@ -512,14 +512,6 @@ static uint32_t dsb_Lock(HleCtx *c)
     if (flags & DSBLOCK_ENTIREBUFFER) bytes = b->size;
     if (off >= b->size || bytes > b->size || bytes == 0) return DSERR_INVALIDPARAM;
     uint32_t n1 = bytes < b->size - off ? bytes : b->size - off;
-    if (b->fresh && getenv("MBR_SOUND_DEBUG_BGM")) { /* debugging the BGM streamer: its copy source and decode buffers */
-        uint32_t obj = 0xa4cb90u, h0 = rd32(obj + 400), h1 = rd32(obj + 404);
-        SLOG("%u %lld lockdbg off %u bytes %u src %08x len %u rd %u slot %u h0 %08x h1 %08x ret %08x\n", hle_frame_number(),
-             (long long)mix_pos, off, bytes, rd32(0x6960bc), rd32(0x6960d8), rd32(0x6961e0), rd8(obj + 0x18), h0, h1, c->ret);
-        static FILE *df;
-        if (!df) df = fopen(getenv("MBR_SOUND_DEBUG_BGM"), "wb");
-        if (df && h0 && h1) { fwrite(G2H(h0), 1, 294912, df); fwrite(G2H(h1), 1, 294912, df); fflush(df); }
-    }
     wr32(pp1, b->mem + off);
     wr32(pn1, n1);
     if (pp2) wr32(pp2, bytes > n1 ? b->mem : 0);
