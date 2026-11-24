@@ -379,3 +379,12 @@ Two things the module could do better for this host, found while connecting it (
 - **Page settings** (`localStorage` key `mbr.settings.v1`): picture size, smoothing, sound on or off, master volume, audio latency, game speed. The game page applies them when it starts (game speed as `MBR_GAME_SPEED`, sound off as `MBR_SOUND=0`); its own URL parameters win, and unattended runs (`?run=`) ignore them.
 - **Reset to defaults** writes the first start's `app.cfg` (windowed) and the default page settings and keeps `cfg.cfg`. **Export** gives a zip with `ReACT/app.cfg`, `ReACT/cfg.cfg` and `mbr-settings.json`; **import** checks every file (sizes, the game's checksum) before writing anything.
 - Test hook: `window.mbSettings` (load, save, reset, exportZip, importZip, files, state, set).
+
+## 13. Opening movie
+
+The game's attract-mode opening (the base game's `MBOP.mpg`, which the import already copies to `game/MeltyBlood/`) plays in the page with picture and sound. It needs nothing from this folder: the wasm build decodes the file itself (pl_mpeg, in `../recompiler/runtime/movie_plmpeg.c`), reading it through `lib/vfs.js` like the game's other files, and draws it into the game's own canvas. So the movie is scaled and placed exactly like the game's picture, whatever the page does with the canvas, and nothing new is imported or stored. Details in [`../recompiler/README.md`](../recompiler/README.md) ("Opening movie") and `../recompiler/PROGRESS-movie.md`.
+
+- **When**: leave the title screen alone for about two minutes; the logos show again, then the movie. A button press (N, the default confirm key, was tested) skips it to the title; at its end the game shows a demo match.
+- **Sound** goes through the page's sound output like the game's own (section 9): it needs the same first click or key press, and `sound=0` makes the movie silent.
+- **While the movie plays the game presents no frames of its own**, so the page's frame counter and frame-time log pause for its 86 seconds; the canvas keeps updating (the movie is presented from the game's message loop, which sleeps 10 ms per pass and lets the browser run in between).
+- Checked in Chrome 158 (JSPI and Asyncify builds) and Firefox 161: an unattended run through the movie with decoding forced on gives the same `frames.log`, the same mixed sound (byte for byte) and the same movie pictures as the native build. Safari was not run.

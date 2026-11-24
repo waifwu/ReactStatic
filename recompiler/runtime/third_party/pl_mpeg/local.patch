@@ -1,0 +1,29 @@
+--- a/pl_mpeg.h (upstream c871f2b)	2026-11-24 14:19:42
++++ b/pl_mpeg.h (this copy)	2026-11-24 14:19:42
+@@ -4219,12 +4219,12 @@
+ 							? self->samples.left
+ 							: self->samples.right;
+ 						for (int j = 0; j < 32; j++) {
+-							out_channel[out_pos + j] = self->U[j] / -1090519040.0f;
++							out_channel[out_pos + j] = self->U[j] / -1073741824.0f /* LOCAL PATCH: 64 * 2^24 (upstream 65 * 2^24) */;
+ 						}
+ 					#else
+ 						for (int j = 0; j < 32; j++) {
+ 							self->samples.interleaved[((out_pos + j) << 1) + ch] = 
+-								self->U[j] / -1090519040.0f;
++								self->U[j] / -1073741824.0f /* LOCAL PATCH: 64 * 2^24 (upstream 65 * 2^24) */;
+ 						}
+ 					#endif
+ 				} // End of synthesis channel loop
+@@ -4282,7 +4282,10 @@
+ 	}
+ 
+ 	// Postmultiply samples
+-	int scale = 65536 / (adj + 1);
++	// LOCAL PATCH (MELTY BLOOD port, see README.md next to this file): ISO 11172-3
++	// requantizes to (2*code - (levels-1)) / levels; upstream divided by levels+1,
++	// which scaled each subband by levels/(levels+1) (0.75 for 3 levels).
++	int scale = 65536 / adj;
+ 	adj = ((adj + 1) >> 1) - 1;
+ 
+ 	val = (adj - sample[0]) * scale;

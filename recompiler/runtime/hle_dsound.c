@@ -329,6 +329,9 @@ static void mix_voice(Buf *b, int n)
     }
 }
 
+static SndExtraSource extra_source; /* hle_sound.h: the movie's sound */
+void snd_set_extra_source(SndExtraSource fn) { extra_source = fn; spec_dirty = 1; }
+
 static void render(int n)
 {
     memset(acc, 0, sizeof(int32_t) * 2u * (size_t)n);
@@ -336,6 +339,7 @@ static void render(int n)
         Buf *b = &bufs[i];
         if (b->used && b->playing && !b->primary && b->nframes) mix_voice(b, n);
     }
+    if (extra_source) extra_source(acc, t0 + (double)mix_pos / SND_RATE, n);
     for (int i = 0; i < 2 * n; i++) {
         int32_t v = acc[i];
         int32_t a = v < 0 ? -v : v;
@@ -410,6 +414,7 @@ static void speculate(void)
         memset(acc, 0, sizeof(int32_t) * 2u * (size_t)n);
         for (int k = 0; k < nsv; k++)
             if (sv[k].i >= 0 && !mix_spec(&bufs[sv[k].i], &sv[k].pos, n)) sv[k].i = -1;
+        if (extra_source) extra_source(acc, t0 + (double)spec_end / SND_RATE, n);
         for (int i = 0; i < 2 * n; i++) {
             int32_t v = acc[i];
             specb[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);

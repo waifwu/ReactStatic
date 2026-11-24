@@ -140,6 +140,22 @@ The game's own full-screen mode and host fullscreen. Findings, design and measur
 | `MBR_INTEGER_SCALE` | `0` | native: `1` scales by whole multiples only |
 | `MBR_SMOOTH` | `0` | native: `1` bilinear scaling instead of nearest |
 
+## Opening movie
+
+The game plays the base game's `MBOP.mpg` (MPEG-1, 640x480, 30 fps, MP2 sound, 86.4 s) through DirectShow as its attract-mode opening: after the title has been left alone for about two minutes (frame ~8,500 in an unpaced run; ~10,300 with sound on), the logos show again and the movie starts. A key press skips it to the title; when it plays to the end the game shows a CPU demo match. Findings, design and measurements: [`PROGRESS-movie.md`](PROGRESS-movie.md).
+
+- **DirectShow** is emulated in `runtime/hle_dshow.c`: the filter graph and the six interfaces the game uses. The movie's timeline is the HLE's own: its duration comes from the file's timestamps, its position from the sound clock, and `EC_COMPLETE` reaches the game's window when the position passes the end. So every build ends the movie on the same frame, decoder or not.
+- **Picture and sound** come from `runtime/movie_plmpeg.c`, which uses [pl_mpeg](runtime/third_party/pl_mpeg/README.md) (MIT, vendored with a small fix to its MP2 level) to decode the file through the HLE's file layer. The picture replaces the game's surface in the present while the video window is up (so it is scaled with the window or canvas like the game); the sound is mixed into the DirectSound mixer by stream position, so both follow the sound clock. Without DirectSound ("Sound card not found", or `MBR_SOUND=0`) the movie is silent.
+- **While the movie plays the game presents no frames**: its main loop skips the frame limiter and sleeps 10 ms per message-pump pass. `frames.log` therefore jumps across the movie (e.g. frame 8,499 to 8,500 across 86 s), and frame-numbered scripted input (`MBR_INPUT`) cannot act during it; the HLE presents the movie and polls the keyboard from `PeekMessageA`.
+- **Unpaced runs** (`MBR_HEADLESS=1`, `make title`, `tools/web_check.sh`) never open the decoder: the movie runs its length on the virtual clock (about 8,600 pump passes, a second or two of CPU) with a black window.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MBR_MOVIE` | `play` (`end` in a paced run that cannot decode the file) | `play`: run the movie for its length; `end` (or `0`): report it finished as soon as it starts (the game then continues as after a full playback: demo match) |
+| `MBR_MOVIE_KEY` | | Test aid: `SEC[:DIK]` holds key DIK (default `0x31`, N) for 0.2 s from movie position SEC, to test the skip path in unattended runs |
+| `MBR_MOVIE_DECODE` | | Test aid: `1` decodes in unpaced runs too (with `MBR_SOUND=1 MBR_SOUND_CAPTURE=...` the capture holds the movie's sound) |
+| `MBR_MOVIE_DUMP` | | Test aid: comma-separated movie positions in seconds; the picture shown there is written to `MBR_OUT/movie_<ms>.png` (derived from the game: keep it in `out/`) |
+
 ## WebAssembly build (browser)
 
 The same generated C and runtime, compiled with Emscripten. Decisions, measurements and what was verified are in [`PROGRESS-wasm.md`](PROGRESS-wasm.md).

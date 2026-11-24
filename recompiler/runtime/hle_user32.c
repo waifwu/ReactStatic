@@ -5,8 +5,8 @@
 #include "layout.h"
 #include "hle_gfx.h"
 #include "hle_file.h"
-
 #include "hle_launcher.h"
+#include "hle_dshow.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -327,6 +327,7 @@ static uint32_t u_KillTimer(HleCtx *c) { (void)c; return 1; }
 static uint32_t u_PeekMessageA(HleCtx *c)
 {
     uint32_t m = ARG(0), remove = ARG(4) & 1;
+    hle_dshow_poll(); /* the movie: completion message, picture, input (hle_dshow.c) */
     if (!qlen) return 0;
     Msg *q = &queue[qhead];
     wr32(m, q->hwnd); wr32(m + 4, q->msg); wr32(m + 8, q->wp); wr32(m + 12, q->lp);
@@ -366,6 +367,7 @@ static uint32_t u_SendMessageA(HleCtx *c)
 /* the frame limiter's message pump (FUN_0040f8a0 runs PeekMessage/GetMessage/Dispatch) */
 int hle_user32_pump(void)
 {
+    hle_dshow_poll();
     while (qlen) {
         Msg m = queue[qhead];
         qhead = (qhead + 1) % QMAX;
@@ -381,6 +383,8 @@ void hle_user32_post_close(void)
     hle_log("host window closed: WM_CLOSE to the game window\n");
     post(HWND_MAIN, WM_CLOSE, 0, 0);
 }
+
+void hle_user32_post(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) { post(hwnd, msg, wp, lp); } /* hle_dshow.h */
 
 static uint32_t u_PostQuitMessage(HleCtx *c) { post(0, WM_QUIT, ARG(0), 0); return 0; }
 
