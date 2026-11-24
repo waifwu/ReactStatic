@@ -1,5 +1,7 @@
-/* Host platform layer: window, GL context, keyboard, clock. SDL2 API (native macOS
- * through the installed SDL2 / sdl2-compat; Emscripten ships an SDL2 port too). */
+/* Host platform layer: window, GL context, keyboard, clock.
+ *   host_sdl.c  native macOS, SDL2 (the installed SDL2 / sdl2-compat);
+ *   host_web.c  browser: a <canvas> with a WebGL2 context, DOM keyboard events,
+ *               performance.now(), and waits that suspend the wasm stack. */
 #pragma once
 #include <stdint.h>
 
@@ -19,3 +21,11 @@ void host_drawable_size(int *w, int *h);
 double host_now(void);              /* seconds, monotonic */
 void host_sleep(double seconds);
 void host_shutdown(void);
+
+#if defined(__EMSCRIPTEN__)
+/* Browser only. All three suspend the calling wasm stack and return later. */
+void host_frame_wait(void);         /* until the next 60 Hz frame boundary, on a display refresh */
+void host_breathe(void);            /* unpaced runs: give the event loop a turn every ~100 ms */
+void host_frame_mark(unsigned frame, int presented); /* frame-time log and progress for the page */
+void host_canvas_capture(unsigned frame);            /* test aid: PNG of the canvas itself, after a present */
+#endif

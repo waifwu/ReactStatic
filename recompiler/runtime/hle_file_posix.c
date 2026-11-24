@@ -191,12 +191,12 @@ int hf_delete(const char *gp, uint32_t *err)
     return 0;
 }
 
-int hf_wild_match(const char *m, const char *s)
+static int wild_match(const char *m, const char *s) /* DOS wildcards, case-insensitive */
 {
     for (; *m; m++, s++) {
         if (*m == '*') {
             for (const char *t = s;; t++) {
-                if (hf_wild_match(m + 1, t)) return 1;
+                if (wild_match(m + 1, t)) return 1;
                 if (!*t) return 0;
             }
         }
@@ -212,7 +212,7 @@ static void find_scan(HfEnt **ents, int *count, const char *dir, const char *mas
     if (!d) return;
     struct dirent *de;
     while ((de = readdir(d))) {
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") || !hf_wild_match(mask, de->d_name)) continue;
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") || !wild_match(mask, de->d_name)) continue;
         int dup = 0;
         for (int i = 0; i < *count; i++)
             if (!strcasecmp((*ents)[i].name, de->d_name)) dup = 1;

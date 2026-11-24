@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Developer import</title>
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <h1>Developer import</h1>
+  <p class="lede">Fills this browser's storage with the game files without a folder picker, for the test
+  harness (<code>recompiler/tools/webrun.mjs import</code>). The harness serves your own files from this
+  computer at <code>/__dev/files/</code>; they go through the same import worker and checks as the import page.
+  On any other server this page does nothing.</p>
+</header>
+<main><section><pre id="log"></pre></section></main>
+<script type="module">
+// ?src=/__dev/files   where the files are served (ReACT/<name>, MeltyBlood/<name>)
+// ?report=/__dev/result/NAME   POST progress and the outcome there
+import { MANIFEST, entryKey } from '../lib/manifest.js';
+import { planImport, startImport, quickVerify, storageInfo } from '../lib/import-client.js';
+
+const params = new URLSearchParams(location.search);
+const src = params.get('src') || '/__dev/files';
+const report = params.get('report');
+const out = document.getElementById('log');
+const log = (s) => { out.textContent += s + '\n'; };
+const post = (path, data) => report ? fetch(`${report}/${path}`, { method: 'POST', body: JSON.stringify(data), headers: { 'content-type': 'application/json' } }).catch(() => {}) : null;
+
+async function run() {
+  const t0 = performance.now();
+  const before = await quickVerify();
+  const have = new Set(before.files.filter((f) => f.status === 'ok' || f.status === 'warning').map((f) => f.key));
+  let copied = 0;
+  for (const entry of MANIFEST) {
+    const key = entryKey(entry);
+    if (have.has(key)) { log(`${key}: already imported`); continue; }
+    log(`${key}: fetching ${entry.size} bytes…`);
+    await post('__progress', { progress: `fetch ${key}` });
+    const r = await fetch(`${src}/${entry.dir}/${encodeURIComponent(entry.name)}`, { cache: 'no-store' });
+    if (!r.ok) throw new Error(`${key}: the server answered ${r.status}`);
+    const file = new File([await r.blob()], entry.name);
+    const plan = await planImport([{ name: entry.name, size: file.size, path: `${entry.dir}/${entry.name}`, ref: file }]);
+    const mine = plan.copy.filter((c) => c.key === key);
+    if (!mine.length) throw new Error(`${key}: not accepted (${JSON.stringify(plan.rejected)})`);
+    const res = await startImport({ ...plan, copy: mine }).promise;
+    if (res.error) throw new Error(`${key}: ${res.error.name}: ${res.error.message}`);
+    const result = res.results.get(key);
+    if (!result || result.status === 'error') throw new Error(`${key}: ${result ? JSON.stringify(result.problems) : 'no result from the import worker'}`);
+    log(`${key}: ${result.status}`);
+    copied++;
+  }
+  const after = await quickVerify();
+  const bad = after.files.filter((f) => f.status !== 'ok' && f.status !== 'warning').map((f) => `${f.key}: ${f.status} ${f.problems ? JSON.stringify(f.problems) : ''}`);
+  const st = await storageInfo().catch(() => null);
+  const summary = { complete: after.complete, copied, seconds: (performance.now() - t0) / 1000, problems: bad, storage: st, userAgent: navigator.userAgent };
+  log(after.complete ? `All ${MANIFEST.length} files are imported (${copied} copied in ${summary.seconds.toFixed(1)} s).` : `Incomplete:\n${bad.join('\n')}`);
+  await post('__done', summary);
+}
+run().catch(async (e) => { log(`FAILED: ${e.message}`); await post('__done', { failed: true, message: e.message, userAgent: navigator.userAgent }); });
+</script>
+</body>
+</html>

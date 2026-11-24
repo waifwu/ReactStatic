@@ -6,6 +6,14 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+/* the page shows this and the test harness records it: the stop reason is the proof that
+ * a run ended where it should (and not in a trap) */
+EM_JS(void, js_host_stopped, (const char *why, int ok, double calls, double traps, int unimplemented), {
+    if (Module.mbr && Module.mbr.onStop) Module.mbr.onStop(UTF8ToString(why), !!ok, calls, traps, unimplemented);
+});
+#endif
 
 static HleConfig cfg;
 const HleConfig *hle_config(void) { return &cfg; }
@@ -122,6 +130,9 @@ void hle_stop(const char *why)
     fprintf(stderr, "  call log: %s\n", cfg.log_path);
     hle_flush_log();
     int ok = strncmp(why, "reached ", 8) == 0 || strncmp(why, "exit: ", 6) == 0 || strcmp(why, "ExitProcess(0)") == 0;
+#if defined(__EMSCRIPTEN__)
+    js_host_stopped(why, ok, (double)n_calls, (double)rt_trap_count(), n_unimpl);
+#endif
     exit(ok ? 0 : 2);
 }
 

@@ -32,4 +32,3 @@ int hf_delete(const char *guest_path, uint32_t *err);                     /* 0 o
 /* FindFirstFileA: every entry matching the pattern ("dir\\*.RPD"), in a malloc'd array
  * (*ents, free() it). Returns the count. */
 int hf_find(const char *guest_pattern, HfEnt **ents);
-int hf_wild_match(const char *mask, const char *name);                    /* DOS wildcards, case-insensitive */
