@@ -5,6 +5,7 @@
 #include "layout.h"
 #include "hle_gfx.h"
 #include "hle_thread.h"
+#include "hle_dshow.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -71,6 +72,7 @@ static uint32_t o_CoCreateInstance(HleCtx *c)
     char g1[40], g2[40];
     guid_str(ARG(0), g1);
     guid_str(ARG(3), g2);
+    if (guid_eq(ARG(0), "{e436ebb3-524f-11ce-9f53-0020af0ba770}")) return hle_dshow_create(ARG(3), ARG(4)); /* hle_dshow.c */
     hle_log("  CoCreateInstance %s %s -> generic stub object\n", g1, g2);
     wr32(ARG(4), com_new(&cls_unknown, 0));
     return 0;

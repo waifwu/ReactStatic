@@ -15,6 +15,7 @@
 #include "layout.h"
 #include "gfx.h"
 #include "hle_gfx.h"
+#include "hle_dshow.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -1285,7 +1286,7 @@ static uint32_t present_surface(int si)
     if (hle_gfx_init() != 0) return DD_OK;
     surf_make_target(s); /* a CPU-only surface gets uploaded into a target once */
     if (s->cpu_dirty) surf_sync_gpu(s);
-    gfx_present(s->rt);
+    if (!hle_dshow_present()) gfx_present(s->rt); /* the movie's video window covers the game's */
     hle_gfx_swap();
     return DD_OK;
 }

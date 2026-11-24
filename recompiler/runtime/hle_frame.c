@@ -16,6 +16,7 @@
  * the waiting differs (pace), because a browser frame ends by suspending the wasm stack. */
 #include "hle.h"
 #include "hle_gfx.h"
+#include "hle_dshow.h"
 #include "hle_sound.h"
 #include "hle_thread.h"
 #include "gfx.h"
@@ -294,8 +295,8 @@ static int run_script(void)
 const uint8_t *hle_input_keys(void)
 {
     static uint8_t k[256];
-    const uint8_t *h = host_keys();
-    for (int i = 0; i < 256; i++) k[i] = (uint8_t)(h[i] | inj_keys[i]);
+    const uint8_t *h = host_keys(), *mk = hle_dshow_keys(); /* mk: MBR_MOVIE_KEY (hle_dshow.c), usually NULL */
+    for (int i = 0; i < 256; i++) k[i] = (uint8_t)(h[i] | inj_keys[i] | (mk ? mk[i] : 0));
     return k;
 }
 
@@ -594,6 +595,7 @@ void hle_frame_report(FILE *f)
     fprintf(f, "  frames: %u; %s\n", frame_no, s);
     hle_heap_report(f);
     thr_report(f);
+    hle_dshow_report(f);
 }
 
 static void finish(const char *why, int dump)
