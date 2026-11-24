@@ -22,8 +22,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* vfs.js numbers its descriptors upwards without reuse, and the game opens and closes an
+ * archive for every entry it loads; so descriptors here are slots of this table. */
 #define MAX_FD 256
-static struct { int used; double pos; } fds[MAX_FD];
+static struct { int used; int vfd; double pos; } fds[MAX_FD];
 
 EM_JS(int, js_fs_open, (const char *path, int write, int create, int exclusive, int truncate, uint32_t *err), {
     try {
@@ -123,14 +125,16 @@ int hf_open(const char *gp, uint32_t access, uint32_t disp, uint32_t *err, char 
      * disposition that creates or truncates, opens for writing */
     int writing = (access & 0x40000000u) || disp == 1 || disp == 2 || disp == 5;
     int create = disp == 1 || disp == 2 || disp == 4;
-    int fd = js_fs_open(gp, writing, create, disp == 1, disp == 2 || disp == 5, err);
-    if (fd < 0) return -1;
-    if (fd >= MAX_FD) {
-        js_fs_close(fd);
+    int fd = 0;
+    while (fd < MAX_FD && fds[fd].used) fd++;
+    if (fd == MAX_FD) {
         *err = 4; /* ERROR_TOO_MANY_OPEN_FILES */
         return -1;
     }
+    int vfd = js_fs_open(gp, writing, create, disp == 1, disp == 2 || disp == 5, err);
+    if (vfd < 0) return -1;
     fds[fd].used = 1;
+    fds[fd].vfd = vfd;
     fds[fd].pos = 0;
     snprintf(where, where_n, "vfs:%s", gp);
     return fd;
@@ -139,8 +143,8 @@ int hf_open(const char *gp, uint32_t access, uint32_t disp, uint32_t *err, char 
 uint32_t hf_read(int fd, uint32_t buf, uint32_t n)
 {
     if (fd < 0 || fd >= MAX_FD || !fds[fd].used || !n) return 0;
-    double r = js_fs_read_sync(fd, buf, n, fds[fd].pos);
-    if (r == -2) r = js_fs_read_async(fd, buf, n, fds[fd].pos);
+    double r = js_fs_read_sync(fds[fd].vfd, buf, n, fds[fd].pos);
+    if (r == -2) r = js_fs_read_async(fds[fd].vfd, buf, n, fds[fd].pos);
     if (r < 0) return 0;
     fds[fd].pos += r;
     return (uint32_t)r;
@@ -150,7 +154,7 @@ int hf_write(int fd, uint32_t buf, uint32_t n, uint32_t *written)
 {
     *written = 0;
     if (fd < 0 || fd >= MAX_FD || !fds[fd].used) return -1;
-    if (js_fs_write(fd, buf, n, fds[fd].pos) < 0) return -1;
+    if (js_fs_write(fds[fd].vfd, buf, n, fds[fd].pos) < 0) return -1;
     fds[fd].pos += n;
     *written = n;
     return 0;
@@ -159,7 +163,7 @@ int hf_write(int fd, uint32_t buf, uint32_t n, uint32_t *written)
 int hf_size(int fd, uint64_t *size)
 {
     if (fd < 0 || fd >= MAX_FD || !fds[fd].used) return -1;
-    double s = js_fs_size(fd);
+    double s = js_fs_size(fds[fd].vfd);
     if (s < 0) return -1;
     *size = (uint64_t)s;
     return 0;
@@ -171,7 +175,7 @@ int hf_seek(int fd, int64_t dist, int whence, uint64_t *pos)
     double base = 0;
     if (whence == 1) base = fds[fd].pos;
     else if (whence == 2) {
-        base = js_fs_size(fd);
+        base = js_fs_size(fds[fd].vfd);
         if (base < 0) return -1;
     }
     double p = base + (double)dist;
@@ -193,7 +197,7 @@ void hf_close(int fd)
 {
     if (fd < 0 || fd >= MAX_FD || !fds[fd].used) return;
     fds[fd].used = 0;
-    js_fs_close(fd);
+    js_fs_close(fds[fd].vfd);
 }
 
 int hf_attributes(const char *gp, uint32_t *attr)

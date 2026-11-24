@@ -38,7 +38,7 @@
 // in your Safari and the files go into its storage for http://localhost:<port>.
 
 import { spawn } from 'node:child_process';
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startServer, sendFile, safeJoin } from '../../web/tools/serve.mjs';
@@ -163,8 +163,8 @@ if (browser === 'chrome') {
   proc = spawn(BIN.chrome, [
     ...(opt.headless ? ['--headless=new'] : []), `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
     '--disable-extensions', '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
-    '--disable-backgrounding-occluded-windows', '--window-size=900,700', url,
-  ], { stdio: 'ignore' });
+    '--disable-backgrounding-occluded-windows', '--window-size=900,700', '--enable-logging=stderr', '--v=0', url,
+  ], { stdio: ['ignore', 'ignore', openSync(join(outDir, 'browser.log'), 'w')] }); // the page's console ends up in browser.log
 } else if (browser === 'firefox') {
   mkdirSync(profile, { recursive: true });
   // no first-run pages, no session restore prompt after the harness kills the process

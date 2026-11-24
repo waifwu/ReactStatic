@@ -209,6 +209,20 @@ async function main() {
     };
   }
 
+  // How a run ends. exit() in the runtime calls onExit and throws an ExitStatus through
+  // the wasm frames; with other stacks suspended (guest threads) only the throw may arrive,
+  // and it surfaces wherever the game was last resumed from: callMain, a fiber's promise,
+  // an event callback or a promise job. A wasm trap (out-of-bounds access, unreachable,
+  // stack overflow) arrives the same ways. All of them end up in `thrown`.
+  const finishRun = (code) => { if (exitCode === null) { exitCode = code; resolveExit(); } };
+  const thrown = (e) => {
+    if (e && e.name === 'ExitStatus') { finishRun(e.status); return; }
+    stderr.push(`fatal: ${e && e.stack || e}`);
+    finishRun(136);
+  };
+  window.addEventListener('error', (e) => thrown(e.error || e.message));
+  window.addEventListener('unhandledrejection', (e) => thrown(e.reason));
+
   status('Starting…');
   let Module;
   try {
@@ -227,20 +241,15 @@ async function main() {
           M.FS.writeFile(path, text);
         }
       }],
-      onExit: (code) => { exitCode = code; resolveExit(); },
-      onAbort: (what) => { stderr.push(`abort: ${what}`); if (exitCode === null) { exitCode = 134; resolveExit(); } },
+      onExit: (code) => finishRun(code),
+      onAbort: (what) => { stderr.push(`abort: ${what}`); finishRun(134); },
     });
   } catch (e) {
     await fail(`The game build could not be started: ${esc(e && e.message || e)}`);
     return;
   }
   timing.buildLoadMs = performance.now() - tb;
-  // a guest thread other than the main one ended the run or trapped
-  Module.mbrFiberFailed = (e) => {
-    if (e && e.name === 'ExitStatus') return;
-    stderr.push(`fiber failed: ${e && e.stack || e}`);
-    if (exitCode === null) { exitCode = 135; resolveExit(); }
-  };
+  Module.mbrFiberFailed = thrown; // a guest thread other than the main one ended the run or trapped
   const tStart = performance.now();
   timing.toStartMs = tStart - t0;
   let firstFrame = null;
@@ -248,9 +257,9 @@ async function main() {
   host.onFrame = (frame, presented, t) => { if (firstFrame === null) { firstFrame = t; $('canvas').focus(); } onFrame(frame, presented, t); };
   try {
     const r = Module.callMain([]);
-    if (r && typeof r.then === 'function') r.catch((e) => { if (!(e && e.name === 'ExitStatus')) Module.mbrFiberFailed(e); });
+    if (r && typeof r.then === 'function') r.catch(thrown);
   } catch (e) {
-    if (!(e && e.name === 'ExitStatus')) Module.mbrFiberFailed(e);
+    thrown(e);
   }
   await exited;
   if (host.removeKeyboard) host.removeKeyboard();

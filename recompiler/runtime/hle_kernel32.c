@@ -66,6 +66,13 @@ static uint32_t k_ReadFile(HleCtx *c)
     if (!p || p->fd < 0) { SETERR(6); return 0; }
     uint32_t done = hf_read(p->fd, buf, n);
     if (pread_) wr32(pread_, done);
+    static int log_reads = -1; /* MBR_LOG_READS=1: one line per read with a checksum of the data, to compare file backends */
+    if (log_reads < 0) log_reads = getenv("MBR_LOG_READS") != NULL;
+    if (log_reads) {
+        uint32_t sum = 2166136261u;
+        for (uint32_t i = 0; i < done; i++) sum = (sum ^ rd8(buf + i)) * 16777619u;
+        hle_log("  read %s: %u of %u bytes, fnv %08x (thread %d)\n", p->path, done, n, sum, thr_current());
+    }
     return 1;
 }
 
