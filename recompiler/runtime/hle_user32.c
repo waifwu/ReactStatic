@@ -4,6 +4,7 @@
 #include "hle.h"
 #include "layout.h"
 #include "hle_gfx.h"
+#include "hle_launcher.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -388,38 +389,56 @@ static uint32_t u_MessageBoxA(HleCtx *c)
 }
 
 /* ------------------------------------------------------------------ dialogs */
+/* The small control API hle_launcher.c uses to answer the launcher like a user would. */
+uint32_t hle_dlg_checked(uint32_t id) { return ctrl(id)->checked; }
+void hle_dlg_set_checked(uint32_t id, uint32_t v) { ctrl(id)->checked = v; }
+void hle_dlg_set_text(uint32_t id, const char *s) { snprintf(ctrl(id)->text, sizeof ctrls[0].text, "%s", s); }
+uint32_t hle_dlg_command(uint32_t id) { return send(HWND_DLG, WM_COMMAND, id, DLG_CTRL_BASE + id); }
+
 static uint32_t u_DialogBoxParamA(HleCtx *c)
 {
     uint32_t tmpl = ARG(1), owner = ARG(2), proc = ARG(3), param = ARG(4);
-    if (dlg_active) { hle_log("  nested dialog not supported\n"); return 0xFFFFFFFFu; }
-    hle_log("  dialog template %s%u, proc %08x\n", tmpl < 0x10000 ? "#" : "", tmpl < 0x10000 ? tmpl : 0, proc);
-    /* what Wine sent to the owner when the modal dialog disabled it */
-    send(owner, WM_CANCELMODE, 0, 0);
-    send(owner, WM_KILLFOCUS, 0, 0);
-    send(owner, WM_ENABLE, 0, 0);
+    /* A dialog opened from a dialog (the launcher's "Detailed configuration") runs with the
+     * outer one's state set aside; both use HWND_DLG, which is fine while modal. */
+    struct { uint32_t proc, result; int active, ended, n; Ctrl c[CMAX]; } *outer = NULL;
+    if (dlg_active) {
+        outer = malloc(sizeof *outer);
+        if (!outer) return 0xFFFFFFFFu;
+        outer->proc = dlg_proc; outer->result = dlg_result; outer->active = dlg_active; outer->ended = dlg_ended;
+        outer->n = nctrls;
+        memcpy(outer->c, ctrls, sizeof ctrls);
+    }
+    hle_log("  dialog template %s%u, proc %08x%s\n", tmpl < 0x10000 ? "#" : "", tmpl < 0x10000 ? tmpl : 0, proc,
+            outer ? " (nested)" : "");
+    if (!outer) {
+        /* what Wine sent to the owner when the modal dialog disabled it */
+        send(owner, WM_CANCELMODE, 0, 0);
+        send(owner, WM_KILLFOCUS, 0, 0);
+        send(owner, WM_ENABLE, 0, 0);
+    }
     dlg_proc = proc;
     dlg_active = 1;
     dlg_ended = 0;
     nctrls = 0;
     send(HWND_DLG, WM_INITDIALOG, DLG_CTRL_BASE + 1, param);
-    if (!dlg_ended && tmpl == 101 && ctrl(1001)->checked) {
-        /* The launcher ("Startup Menu") starts on "full screen" (radio 1001) when there is
-         * no app.cfg yet, which is the state of a copy that has never run: a fresh import
-         * in the browser. Exclusive mode is not implemented, so pick "windowed" (1002) as
-         * the Phase 0 probe did by clicking it; the OK handler only reads the two radio
-         * states. With an app.cfg that already says windowed this changes nothing. */
-        ctrl(1001)->checked = 0;
-        ctrl(1002)->checked = 1;
-        hle_log("  launcher: full screen was selected (no app.cfg?); choosing windowed\n");
-    }
+    /* the launcher's choices: stored settings, test overrides (hle_launcher.c) */
+    if (!dlg_ended && tmpl < 0x10000) hle_launcher_dialog(tmpl);
     if (!dlg_ended) {
-        /* no user: confirm the launcher the way the Phase 0 probe does */
+        /* no user: confirm the dialog the way the Phase 0 probe does */
         send(HWND_DLG, WM_COMMAND, 1, DLG_CTRL_BASE + 1);
     }
-    dlg_active = 0;
     if (!dlg_ended) hle_stop("dialog did not end after IDOK");
+    uint32_t result = dlg_result;
+    if (outer) {
+        dlg_proc = outer->proc; dlg_result = outer->result; dlg_active = outer->active; dlg_ended = outer->ended;
+        nctrls = outer->n;
+        memcpy(ctrls, outer->c, sizeof ctrls);
+        free(outer);
+        return result;
+    }
+    dlg_active = 0;
     send(owner, WM_ENABLE, 1, 0);
-    return dlg_result;
+    return result;
 }
 
 static uint32_t u_EndDialog(HleCtx *c)

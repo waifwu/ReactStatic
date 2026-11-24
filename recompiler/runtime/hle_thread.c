@@ -16,6 +16,7 @@
 #define _XOPEN_SOURCE 700
 #define _DARWIN_C_SOURCE
 #include "hle.h"
+#include "hle_launcher.h"
 #include "hle_thread.h"
 #include "hle_sound.h"
 #include "host.h"
@@ -150,7 +151,7 @@ void hle_clock_frame(void)
 {
     clock_init();
     if (!clock_virtual) return;
-    vframe += 1.0 / 60.0;
+    vframe += 1.0 / hle_game_rate(); /* 1/60 s unless the launcher's game speed was changed */
     if (vclock < vframe) {
         vclock = vframe; /* the snap absorbs this frame's creep */
     } else {

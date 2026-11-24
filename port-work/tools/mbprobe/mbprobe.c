@@ -21,6 +21,16 @@
  *   MBPROBE_OUT        output folder (default: .\probe_out next to mbr.exe)
  *   MBPROBE_AUTO_OK    1 = auto-confirm the launcher (default 1)
  *   MBPROBE_FULLSCREEN 1 = pick full screen in the launcher (default 0 = windowed)
+ *   MBPROBE_LAUNCHER   comma-separated control IDs of the launcher (dialog 101) to click
+ *                      instead of the default "windowed (or MBPROBE_FULLSCREEN), 16-bit"
+ *                      pair, e.g. 1002,1004 (windowed, 32-bit color). See
+ *                      recompiler/PROGRESS-settings.md for every control.
+ *   MBPROBE_DETAIL     comma-separated control IDs to click in "Detailed configuration"
+ *                      (dialog 106), e.g. 1041,1044,1053; "-" opens it and clicks nothing.
+ *                      When set (or with MBPROBE_DETAIL_SPEED), the probe opens dialog 106
+ *                      from the launcher, clicks these, sets the game speed, confirms it
+ *                      with OK, then confirms the launcher
+ *   MBPROBE_DETAIL_SPEED  game speed typed into dialog 106's "Game speed (1-1000)" field
  *   MBPROBE_DUMP_EVERY dump the render target every N frames (default 0 = off)
  *   MBPROBE_DUMP_AT    comma-separated frame numbers to dump
  *   MBPROBE_HASH       1 = hash .data each frame in 256 KB chunks, 2 = only while the game
@@ -421,6 +431,8 @@ static FILE *log_main, *log_frames, *log_pages;
 static uint32_t cfg_pages;
 static struct { uint32_t addr; int size; } watches[8];
 static int watches_n;
+static char cfg_launcher[256], cfg_detail[256];
+static int cfg_detail_speed = -1;
 static int cfg_auto_ok = 1, cfg_fullscreen = 0, cfg_dump_every = 0, cfg_hash = 0, cfg_fpu_pc = 0;
 static unsigned cfg_exit_at = 0;
 static unsigned dump_at[64];
@@ -523,6 +535,11 @@ static void load_settings(void)
     CreateDirectoryA(out_dir, NULL);
     cfg_auto_ok = env_int("MBPROBE_AUTO_OK", 1);
     cfg_fullscreen = env_int("MBPROBE_FULLSCREEN", 0);
+    n = GetEnvironmentVariableA("MBPROBE_LAUNCHER", cfg_launcher, sizeof cfg_launcher);
+    if (!n || n >= sizeof cfg_launcher) cfg_launcher[0] = 0;
+    n = GetEnvironmentVariableA("MBPROBE_DETAIL", cfg_detail, sizeof cfg_detail);
+    if (!n || n >= sizeof cfg_detail) cfg_detail[0] = 0;
+    cfg_detail_speed = env_int("MBPROBE_DETAIL_SPEED", -1);
     cfg_dump_every = env_int("MBPROBE_DUMP_EVERY", 0);
     cfg_hash = env_int("MBPROBE_HASH", 0);
     cfg_exit_at = (unsigned)env_int("MBPROBE_EXIT_AT", 0);
@@ -877,16 +894,59 @@ typedef INT_PTR (WINAPI *PFN_DialogBoxParamA)(HINSTANCE, LPCSTR, HWND, DLGPROC, 
 static PFN_DialogBoxParamA real_DialogBoxParamA;
 static DLGPROC launcher_proc;
 
+/* Click every control ID in a comma-separated list (BM_CLICK, posted in order). */
+static void click_list(HWND dlg, const char *list, const char *what)
+{
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", list);
+    for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+        int id = atoi(tok);
+        HWND h = id ? GetDlgItem(dlg, id) : NULL;
+        if (h) PostMessageA(h, BM_CLICK, 0, 0);
+        logf_main("%s: click %d%s", what, id, h ? "" : " (no such control)");
+    }
+}
+
+static HWND launcher_dlg;
+static DLGPROC detail_proc;
+
 static INT_PTR CALLBACK launcher_wrap(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 {
     INT_PTR r = launcher_proc(dlg, msg, wp, lp);
     if (msg == WM_INITDIALOG) {
-        HWND mode = GetDlgItem(dlg, cfg_fullscreen ? 1001 : 1002);
-        HWND depth = GetDlgItem(dlg, 1003);
-        if (mode) PostMessageA(mode, BM_CLICK, 0, 0);
-        if (depth) PostMessageA(depth, BM_CLICK, 0, 0);
+        launcher_dlg = dlg;
+        if (cfg_launcher[0]) {
+            click_list(dlg, cfg_launcher, "launcher");
+        } else {
+            HWND mode = GetDlgItem(dlg, cfg_fullscreen ? 1001 : 1002);
+            HWND depth = GetDlgItem(dlg, 1003);
+            if (mode) PostMessageA(mode, BM_CLICK, 0, 0);
+            if (depth) PostMessageA(depth, BM_CLICK, 0, 0);
+            logf_main("launcher: chose %s, 16-bit color", cfg_fullscreen ? "full screen" : "windowed");
+        }
+        if (cfg_detail[0] || cfg_detail_speed >= 0) {
+            /* open "Detailed configuration"; its wrapper confirms the launcher afterwards */
+            PostMessageA(dlg, WM_COMMAND, MAKEWPARAM(1039, BN_CLICKED), (LPARAM)GetDlgItem(dlg, 1039));
+            logf_main("launcher: posted Detailed configuration");
+        } else {
+            PostMessageA(dlg, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)GetDlgItem(dlg, IDOK));
+            logf_main("launcher: posted OK");
+        }
+    }
+    return r;
+}
+
+static INT_PTR CALLBACK detail_wrap(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
+{
+    INT_PTR r = detail_proc(dlg, msg, wp, lp);
+    if (msg == WM_INITDIALOG) {
+        if (cfg_detail[0] && strcmp(cfg_detail, "-")) click_list(dlg, cfg_detail, "detail");
+        if (cfg_detail_speed >= 0) {
+            SetDlgItemInt(dlg, 1057, (UINT)cfg_detail_speed, FALSE);
+            logf_main("detail: game speed %d", cfg_detail_speed);
+        }
         PostMessageA(dlg, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)GetDlgItem(dlg, IDOK));
-        logf_main("launcher: chose %s, 16-bit color, posted OK", cfg_fullscreen ? "full screen" : "windowed");
+        logf_main("detail: posted OK");
     }
     return r;
 }
@@ -899,6 +959,13 @@ static INT_PTR WINAPI hook_DialogBoxParamA(HINSTANCE inst, LPCSTR tmpl, HWND par
         launcher_proc = proc;
         INT_PTR r = real_DialogBoxParamA(inst, tmpl, parent, launcher_wrap, lp);
         logf_main("launcher returned %ld", (long)r);
+        return r;
+    }
+    if (cfg_auto_ok && IS_INTRESOURCE(tmpl) && id == 106 && proc && launcher_dlg) {
+        detail_proc = proc;
+        INT_PTR r = real_DialogBoxParamA(inst, tmpl, parent, detail_wrap, lp);
+        logf_main("detail returned %ld; posting the launcher's OK", (long)r);
+        PostMessageA(launcher_dlg, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)GetDlgItem(launcher_dlg, IDOK));
         return r;
     }
     return real_DialogBoxParamA(inst, tmpl, parent, proc, lp);
