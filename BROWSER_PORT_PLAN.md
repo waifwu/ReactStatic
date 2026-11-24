@@ -15,6 +15,8 @@ Claims are tagged **[V]** (verified: address, file offset or command output give
 - *the `replay` folder line in Appendix A;*
 - *the Phase 2 progress note in §5 (recompiler, first milestone).*
 
+*Added 2026-11-23 from four parallel work sessions (merged into `main`; each has its own detailed record): the "2026-11-23" bullets in §2.2 and §2.5, the texture-conversion and pixel-centre changes in §4.3 and §8, the §8 x87 row's last sentence, and the 2026-11-23 progress notes for Phases 0–3 in §5. The records are `recompiler/PROGRESS-graphics.md`, `recompiler/PROGRESS-lifter-tests.md`, `port-work/PROGRESS-oracle.md` and `web/PROGRESS.md`; where this plan and a record disagree, the record is newer.*
+
 ---
 
 ## 0. Summary
@@ -115,6 +117,13 @@ Loose paths the exe also opens **[V]** (strings): `.\cfg.cfg`, `.\app.cfg`, `.\_
   - Stage 1: `DISABLE` or `MODULATE(TEXTURE, CURRENT)` with `TEXCOORDINDEX=1`.
   - Clamp addressing; point or linear filtering.
 - **[V]** 16-bit mode handling (`RGB565`/`RGB555` strings); texture-format enumeration.
+- **[V] 2026-11-23, what actually runs** (windowed, in the Wine trace and in the native build):
+  - The display, primary and back buffer are **X8R8G8B8**. The "RGB555 16-bit", "16-bit Z" and "ARGB1555" lines in `Debug.txt` are only the enumeration picks the game prints.
+  - **No Z-buffer surface is created** and `ZENABLE` stays 0.
+  - Textures are created with explicit formats: A4R4G4B4 (most), A8R8G8B8 and, from character select on, A1R5G5B5.
+  - The draws are pre-transformed but not flat: fighters and their shadows are drawn at z ≈ 484–533 with rhw = 1/500. The renderer must **clamp depth to [0,1], not clip it**, or every fighter disappears.
+  - `SetPalette`, surface `GetDC`, `Flip`, `Clear` and `DrawPrimitive` are never called in the runs so far. With a 32-bit display `SetPalette` is skipped too, so its condition below is more likely "an 8-bit display" **[A]**.
+  - The DirectX version probe in the launcher also uses DirectDraw 1 and 2 and surfaces 3 and 4, which the HLE answers.
 - **[V]** Textures are DDraw surfaces filled through `Lock(NULL, &desc, DDLOCK_WAIT)` at `0x4116bc`.
 - **[V]** Full-`.text` disassembly finds only three `call [reg+0x64]` sites: that texture `Lock`, and two joystick `Poll` calls (`0x41871c`, `0x418750`). No `mov reg, [reg+0x64]` is followed by a call through that register. The other draw slots (+0x74 to +0x80) have 6 call sites: 5 on surfaces and one (`0x4190fe`) on the object at `0x696064` in the movie code. None is on the device. So there is **no `DrawPrimitive`** or strided/vertex-buffer variant, and `DrawIndexedPrimitive` (+0x68) is the only draw call.
 - **[A]** Texture pixel formats are color-keyed or ARGB1555/4444 (`SetColorKey` is called, see above). `GetDC` + GDI `TextOutA` is used for debug text only.
@@ -159,6 +168,7 @@ Loose paths the exe also opens **[V]** (strings): `.\cfg.cfg`, `.\app.cfg`, `.\_
 | `FUN_004194c0` | `0x419900` | BGM streamer (DirectSound notify) |
 | `FUN_0041ac20` | `0x41b3c0` | BGM / voice streamer (DirectSound notify, raised priority) |
 
+- **[V] 2026-11-23:** the observed order contradicts the role labels in the table. `0x4039e0` starts on entering character select, and `0x414cf0` starts at the battle load. The labels look swapped, or both loaders serve both scenes. These are the only two threads that run in a VS COM match without sound.
 - **[V]** Ghidra did **not** recognise the thread entries as functions. The recompiler must seed function discovery from `CreateThread` arguments, window and dialog procedures, and COM enumeration callbacks.
 - **[V]** A scan for instructions that push or store a `.text` address as an immediate finds 30 such code pointers. Besides the 5 thread entries they include:
   - the COM callbacks `0x40a290`, `0x40a300`, `0x40a460`, `0x412a40` (§2.2) and `0x4184e0` (§2.4);
@@ -278,9 +288,7 @@ Approaches C and D share the HLE layer (§4.3), so starting with D carries littl
 ### 4.3 HLE layer
 - **Graphics.** Model DDraw surfaces as CPU buffers plus a GL texture with a dirty flag.
   - Format conversion:
-    - 565 → `RGB565` (native).
-    - 1555 → swizzle to `RGBA5551`.
-    - 4444 → swizzle to `RGBA4444`.
+    - As built (2026-11-23): every texture is converted to RGBA8 on the CPU when it is uploaded. That is exact for 4444; 1555 and 565 use round(v·255/31). One upload path serves all formats.
     - Color key → alpha.
   - The back buffer is a 640×480 framebuffer object (render target size observed in the Phase 0 reference run **[V]**).
   - Present = scaled blit to the canvas (integer or aspect-fit, nearest or linear option).
@@ -426,13 +434,20 @@ Effort figures are rough, for one experienced engineer **[A]**.
       - hash the player structures with the ID mask, or translate the IDs, instead of hashing them raw;
       - compare with `--segments`: inserted frames at intros and round changes are expected, unmatched frames elsewhere are failures;
       - other structures may hold the same kind of IDs; check each new state range the same way (paired dumps, constant-shift test).
+  - **Progress, 2026-11-23: oracle brought to the acceptance bar [V].** Full record, tables and evidence: `port-work/PROGRESS-oracle.md` and `port-work/tools/stateset/README.md`.
+    - **Replays:** 13 archived. 11 (#3–#13) reproduce their recording frame for frame in the verified state, three of them over 3 rounds, with VS HUMAN matches, 12 characters and 9 stages. #1 cannot be checked (its recording was not hashed) and #2 fails (hashed before the ID masks existed).
+    - **State set v6:** 19 regions, about 1.33 MB: all 4 actor slots, 1,000 EFFECT and 5,000 EFFECT2 objects, the RNG, a per-actor history, the sound-request table and ten blocks of battle globals, with masks for allocated IDs, volatile fields and mode-dependent fields. The probe reads it through `MBPROBE_STATESET`.
+    - **Corrections to the notes above:** the actor slots start at `0x7bfee8`, not `0x7bfeec`. The RNG is the CRT `rand()` state at `0x487714`, reseeded from the replay header at each round start. The pages that differed between runs around `0x699000`–`0x6ac000` are draw lists (render output), and `0x7be000` and `0x7ca000`–`0x7cd000` are real state.
+    - **FPU precision changes gameplay** (§8): 53-bit replays desync at 24-bit after 286–1,040 battle frames, and the two replays recorded at 24-bit play back at 24-bit and desync at 53-bit. A probe option now forces 24-bit on the main thread. Windows' real mode has still not been measured.
+    - **Inserted frames explained:** the round-intro fade advances by wall-clock time, which gives the 1–2 frames, and the post-KO countdown is skipped by any live key press, which happens while recording but not during playback and gives the ~95–180 frames. Two playbacks of one replay differ only at intro fades.
+    - **Limiter caveat for §2.1:** when `FUN_004438e0` returns 0 the main loop skips both the limiter and the render, so per-frame hashing at the limiter misses ticks if the game-speed setting is non-zero.
+    - **Audio:** nothing was installed. Options are a newer Wine build with the new WoW64 mode, CrossOver, a newer Game Porting Toolkit, a stand-in `dsound.dll` in the probe that captures PCM, or a Windows PC.
+    - **Limits:** v6 itself has not been run end to end, and the archived logs use the hash version of their time. The state set covers `.data`, not the heap. The 24-bit set is two replays.
   - **Still to do in Phase 0:**
-    - optional: explain why playback inserts 1–2 frames after round intros and ~95–98 at round changes (probably loading or waiting that only happens in playback **[A]**);
-    - more replays toward the ≥ 10 target: other characters and stages, VS HUMAN with both players scripted, and 3-round matches;
-    - widening the state set beyond the player structures (find which other pages hold gameplay state) and the RNG;
-    - a probe option that sets 24-bit precision after `CreateDevice`, to mimic Windows;
+    - decide the target FPU precision; one run on a Windows PC would settle what the original does;
+    - re-run the playbacks of #8–#13 with the current state set (v7 since the Phase 3 replay fix) for a uniform reference set;
+    - audio in the reference (needs the user's go-ahead for any download);
     - joystick injection, if any replay or test needs a pad;
-    - audio in the reference;
     - the Boxedwine spike.
 - **Replay oracle:**
   - Collect `.rpd` replays (record some covering every character and stage, plus any shipped ones).
@@ -449,6 +464,11 @@ Effort figures are rough, for one experienced engineer **[A]**.
 - **Import page:** a folder picker (`showDirectoryPicker` or `<input webkitdirectory>`) copies files into OPFS, verifies them against the size/hash manifest in §1.2, and shows storage use.
 - Include a `.p` table lister (Appendix B) for diagnostics.
 - **Accept:** all files present in OPFS; an archive self-check (table sum = file size) passes for every `.p`.
+- **Progress, 2026-11-23: built and tested [V].** Everything is in `web/`; usage and the module interface are in `web/README.md`, measurements and limits in `web/PROGRESS.md`.
+  - **What exists:** the import page (folder picker, `webkitdirectory` and drag-and-drop paths, a Worker copying with synchronous access handles, resume, cancel, quota errors), a manifest of all 16 files with sizes and SHA-256, the `.p` self-check, the file-access module for the wasm host (case-insensitive Windows paths, block cache, a writable user area with zip export and import), and `web/tools/extract.sh` (Appendix A with checks).
+  - **Verified:** 39 Node tests and 20 browser tests pass in Chrome 157, Firefox 160 and Safari 27. The real 2 GB import ran in automated Chromium in 13.6 s (144 MiB/s) with every hash and table check passing.
+  - **Not verified:** folder pickers and drag-and-drop operated by a person; the real 2 GB import in Firefox and Safari; persistence being granted.
+  - **Corrections:** the import set is 16 files and 2,053,257,367 bytes (§1.2's total leaves out `mbr.exe`). All 14 archives are packed back to back in table order, which the self-check now requires. The 1 MB block cache (§4.3) only helps the main-thread host; with synchronous access handles raw reads take 1.5–14 µs. Creating an OPFS file is always asynchronous, so the user area is kept in memory and written behind, and a host that never yields must flush at frame boundaries. Firefox and Safari give only exclusive synchronous handles, so a second tab cannot open the archives while a Worker-hosted game runs (§4.4). `navigator.storage.persist()` answered `false` or prompted, so plan for the data being evictable (§8).
 
 ### Phase 2: Recompiler (4–8 weeks, the main effort)
 - PE loader, discovery, lifter, dispatch table, x87/FPU model, CRT shortcuts, override table.
@@ -474,7 +494,7 @@ Effort figures are rough, for one experienced engineer **[A]**.
   - **Lifting [V]:**
     - All 1,213 functions are lifted. One instruction is refused: `out 0x12, eax` at `0x463500`, in `0x4634d0` (reached only through the `0x473e20` table).
     - Its bytes `E7 12 A6 00 00` follow three `push`es where a `call` (`E8`) would fit. It is probably a corrupted call in code that never runs **[A]**; it traps if reached.
-    - No SSE/MMX/cmov in the lifted code; the 5.9 % of `.text` that is not decoded is not covered by this. The instruction mix is integer, x87 (including `fsin/fcos/fpatan/fyl2x/f2xm1/fscale/fnsave/frstor`), string ops, `cpuid`, `rdtsc`.
+    - No SSE/MMX/cmov in the lifted code; the 5.9 % of `.text` that is not decoded is not covered by this. The instruction mix is integer, x87 (including `fsin/fcos/fptan/fpatan/fyl2x/f2xm1/fscale/fnsave/frstor`), string ops, `cpuid`, `rdtsc`.
   - **Model decisions (plan §4.1 refined):**
     - Registers live in C locals within a function and are synced to a global context around calls.
     - Flags are C locals, computed only where a liveness pass finds them live. A `jcc`/`setcc` right after its setter becomes a direct comparison.
@@ -518,10 +538,29 @@ Effort figures are rough, for one experienced engineer **[A]**.
     - instruction-level differential tests;
     - the wasm build;
     - the scripted-run and 100 %-reachable acceptance criteria above.
+- **Progress, 2026-11-23: lifter differential tests [V].** Suite in `recompiler/tests/` (`make -C recompiler/tests`); full record in `recompiler/PROGRESS-lifter-tests.md`.
+  - **Oracle:** a 32-bit test program run under the installed Wine, so the snippets execute as real x86 through Rosetta 2, including 80-bit x87. It was validated against hand-derived answers before use.
+  - **Result:** 11,621 snippets and 326,855 inputs, 0 failures. 338 of the 341 operand forms in the lifted code are tested; `cpuid`, `rdtsc` and `out` are not. The integer side is exact, including all 273 fused-condition kinds the game uses. 7,762 inputs fall in documented x87 deviation classes.
+  - **Two lifter bugs fixed, both x87:** precision control was wrongly applied to transcendental results (it applies to add, subtract, multiply, divide and square root only), and `f2xm1` lost accuracy for small arguments.
+  - **Corrections to the note above:** the CRT sets 53-bit precision at start-up, and 64-bit precision is selected only on the FDIV-bug path, so the 64-bit approximation does not affect this game. What does matter is that values wider than a double (transcendental results, `fldpi`, 80-bit CRT constants) never exist in the lifted registers. `fptan` also occurs (1 site, `0x40d300`).
+  - **Measured exposure:** no m32 difference in 262,144 samples per transcendental instruction, and 0 differences in 1,310,720 evaluations of the game's 9 `fsin`→`_ftol` sites with its own constants. 24-bit precision is reproduced by double rounding, which can differ by about 2⁻²⁹ per operation when an operand has more than 24 significant bits; exact 24-bit arithmetic needs a lifter change and is only worth it if 24-bit becomes the target.
+- **Progress, 2026-11-23: merged build [V].** With the graphics and lifter branches merged, `make gen build` succeeds on `main`, `make title` gives the same pixel results as before the merge, and the native record → native playback test still diverged after 147 battle frames. So the two x87 fixes did not explain the replay divergence, which was then found and fixed (Phase 3 note below).
+  - **A third lifter bug, found by that work and fixed:** a function that pulls in code below its entry (for example `0x453950: mov ecx, 0xa4cb90; jmp 0x41a890`) was emitted in address order and started at the lowest block, skipping the entry's own instructions. Six functions were affected: the constructor and destructor wrappers of the global object at `0xa4cb90`, and four CRT functions. The object was never constructed. The lifter now jumps to the entry first, with a regression test in `recompiler/tests/`.
 
 ### Phase 3: Graphics HLE (2–4 weeks)
 - DDraw surfaces, texture formats, `Lock/Unlock`, the D3D7 subset from §2.2, present, GDI `TextOutA` on surfaces.
 - **Accept:** screenshot diff against the reference at the title, character select, VS screen, an in-battle frame and story text. Mean per-pixel ΔE below a threshold, with no missing sprites or wrong blends.
+- **Progress, 2026-11-23: the native build runs the game [V].** Source in `recompiler/runtime/`; full record in `recompiler/PROGRESS-graphics.md`, usage in `recompiler/README.md`.
+  - **What exists:** DirectDraw 1/2/7 and Direct3D 7 on an OpenGL renderer kept to GLES 3.0 / WebGL2 features (one shader), an SDL2 window, the `FUN_0040f8a0` override (frame counter, scripts, dumps, hashing, pacing, present), guest threads as cooperative fibers, and a virtual guest clock for unpaced runs. `MBR_EPOCH` pins the wall clock, because the game seeds its RNG from the date.
+  - **Verified:** the run reaches the title with 62,427 HLE calls and no traps or unimplemented slots. Frames 60, 180, 300, 600 and 900 are pixel-identical to the reference, and frame 1,200 differs in 2 of 307,200 pixels by one level. The reference's own input scripts run unchanged through menus, the replay browser, character select, a full VS COM match, the win screen and SAVE REPLAY (697 of 1,213 functions entered). Paced it holds 60.00 fps; unpaced about 680 fps. Two runs with the same `MBR_EPOCH` and a fresh overlay give identical `frames.log` files.
+  - **The first fidelity bug, found and fixed (2026-11-23) [V].** Before the fix, a reference-recorded replay played back frame for frame for 166 battle frames and then diverged, and a match recorded and played back natively diverged after 147.
+    - **Cause:** no gameplay value differed. Each actor holds 11 heap pointers into its character data at `+0x2b8..+0x2e3` (these are the fields the Phase 0 notes took for 16-bit "(ID, value)" pairs). Windows and Wine give every heap block of about 0x7F000 bytes or more its own 64 KB-aligned region and return base + 0x20, so the low half of such a pointer is the same in every run. The HLE heap packed large blocks at 8-byte granularity, so the low halves depended on allocation history, which differs between a recording and a playback. The HLE now places large blocks the Windows way; the 0x7F000 threshold is recalled, not measured **[A]**.
+    - **Result, repeated independently on the merged build:** native recording against native playback matches 4,444 of 4,445 battle frames in the player structures (the unmatched frame is at the round change), and native playback of the reference-recorded replay VS04 matches the reference playback on 4,634 of 4,634.
+    - **Also reported by that session, not repeated:** replay #8 (VS HUMAN, 3 rounds) played natively matches the reference playback on 11,420 of 11,421 battle frames on every piece but four, and a second seed matches 4,301 of 4,381, its unmatched block being the KO countdown that the script's own inputs skip.
+    - **State set v7** adds masks for the archive-context handles and table pointers and the CPU-clock text, which differ between the reference's own runs. Archived reference logs are v3–v6 and have not been regenerated.
+    - **Still untested natively:** replays other than VS04 and #8, and the two 24-bit replays, because the native build has no option to switch the FPU to 24-bit yet.
+  - **Not verified:** no battle frame has been compared pixel for pixel, because no reference battle screenshot shares a seed with a native run. Native character select runs 24 frames behind the reference at one point and the loading screen is 24 frames shorter; the cause is not established.
+  - **Not done:** DirectSound (the BGM threads never start), fullscreen, GDI text on surfaces, the Emscripten build, and live keyboard input (wired, not exercised).
 
 ### Phase 4: Audio and input HLE (2 weeks)
 - DSound mixing and streaming with notifications; WAV playback; volume and pan.
@@ -601,7 +640,7 @@ Effort figures are rough, for one experienced engineer **[A]**.
 ## 8. Risks and unknowns
 | Risk | Impact | Mitigation |
 |---|---|---|
-| **x87 precision.** The game's window uses `DDSCL_NORMAL` (`0x8`) only, with no `DDSCL_FPUPRESERVE` **[V: Wine trace]**. On Windows, Direct3D 7 normally switches the creating thread to single (24-bit) precision in that case. Under GPTK Wine the main thread runs at `0x027F` (53-bit) at every frame of the warning and title screens **[V: probe]**. That is because Wine's `ddraw.dll` only switches precision around its own calls and restores the app's word afterwards **[V: disassembly]**. All 31 `fldcw` writes in the exe are in the CRT (`0x468826`–`0x4721e1`; `_ftol` and math helpers save and restore the word), so the game itself doesn't reset it. Real Windows therefore most likely runs gameplay at 24-bit while the Wine reference runs at 53-bit **[A]** | Replay desync if float math feeds gameplay, and the Wine reference could disagree with replays recorded on Windows | Model the full x87 control word in the lifter (precision, plus the rounding changes `_ftol` makes). Settle 24- versus 53-bit by playing original Windows-recorded replays under both settings in Phase 6, or with one run on a Windows PC |
+| **x87 precision.** The game's window uses `DDSCL_NORMAL` (`0x8`) only, with no `DDSCL_FPUPRESERVE` **[V: Wine trace]**. On Windows, Direct3D 7 normally switches the creating thread to single (24-bit) precision in that case. Under GPTK Wine the main thread runs at `0x027F` (53-bit) at every frame of the warning and title screens **[V: probe]**. That is because Wine's `ddraw.dll` only switches precision around its own calls and restores the app's word afterwards **[V: disassembly]**. All 31 `fldcw` writes in the exe are in the CRT (`0x468826`–`0x4721e1`; `_ftol` and math helpers save and restore the word), so the game itself doesn't reset it. Real Windows therefore most likely runs gameplay at 24-bit while the Wine reference runs at 53-bit **[A]** | Replay desync if float math feeds gameplay, and the Wine reference could disagree with replays recorded on Windows | Model the full x87 control word in the lifter (precision, plus the rounding changes `_ftol` makes). Settle 24- versus 53-bit by playing original Windows-recorded replays under both settings in Phase 6, or with one run on a Windows PC. **Measured 2026-11-23: precision changes gameplay.** The damage formula `FUN_0044fa50` truncates float products with `_ftol`, and a hit can do one point more damage at 24-bit than at 53-bit. Every 53-bit replay tested desyncs when played at 24-bit and the reverse, so the port must pick one mode, and the target is still undecided |
 | Indirect-branch coverage (vtables, callbacks, thread entries Ghidra missed) | Traps at runtime | Seeded discovery; trap-and-log; interpreter fallback for leftover blocks |
 | Loader threads may rely on true parallelism (e.g. the main thread spins on a flag without yielding) | Deadlock under cooperative fibers | Treat `Sleep`, `WaitFor*`, `PeekMessage` and the limiter as yield points; if needed, run a loader to completion inside `CreateThread`; Worker fallback |
 | Asyncify overhead or size | Frame drops on browsers without JSPI (Safari before 27) | Restrict instrumentation to the call graph that reaches yield points; JSPI where available; Worker fallback |
@@ -609,7 +648,7 @@ Effort figures are rough, for one experienced engineer **[A]**.
 | ~2 GB of OPFS storage | Quota prompts or eviction on some browsers | Import only files the Phase 0 trace shows are read; request `navigator.storage.persist()`; show usage |
 | Encoded entry bodies (`.EX3`, `.TXT`) | None for the port (the game decodes them); only matters for tools | Decompile the reader if tools are ever needed |
 | Opening movie codec (MPEG-4 via DirectShow); subtitled file location unknown | Missing intro | Skip in v1; transcode to H.264/WebM at import later |
-| GPU differences (point sampling, half-texel offsets of D3D7 pixel centers) | Blurry or misaligned sprites | Apply D3D's −0.5 pixel-center offset in the vertex shader; pixel diffs in Phase 3 |
+| GPU differences (point sampling, half-texel offsets of D3D7 pixel centers) | Blurry or misaligned sprites | Add +0.5 to the D3D position before converting to GL coordinates (D3D samples pixel *i* at *i*, GL at *i* + 0.5; the opposite sign shifts everything by a pixel). Done 2026-11-23: start-up frames are pixel-identical to the reference |
 | Browser input latency | Fighting-game feel | Poll the gamepad at the frame boundary; low-latency canvas (`desynchronized: true`); measure in Phase 5 |
 
 ---
