@@ -64,6 +64,11 @@ def make(rng):
                      inputs(rng, 40, lambda rng, inp: inp.regs.__setitem__(1, rng.choice((0, 0, 1, 0x80000000, 0xFFFFFFFF))))))
     S.append(Snippet('ctl/tail jump to another function', 'ctl', ['call {L}f', 'mov esi, eax'], inputs(rng, 20),
                      tail='{L}g:\nadd eax, 100\nret\n.balign 16, 0xcc\n{L}f:\ncall {L}g\nadd eax, ebx\njmp {L}g'))
+    # mbr.exe 0x453950 (`mov ecx, obj; jmp ctor_body`): the callee's jump target lies below
+    # its entry, so the lifted function holds a block at a lower address than its entry and
+    # must still start at the entry (regression test: it used to start at the lower block)
+    S.append(Snippet('ctl/entry above a pulled-in lower block', 'ctl', ['call {L}w', 'mov esi, eax'], inputs(rng, 20),
+                     tail='{L}body:\nmov eax, ecx\nadd eax, edx\nret\n.balign 16, 0xcc\n{L}w:\nmov ecx, 0x12345\njmp {L}body'))
     S.append(Snippet('ctl/recursion (factorial mod 2^32)', 'ctl', ['and eax, 15', 'push eax', 'call {L}f', 'add esp, 4'],
                      inputs(rng, 20), tail='{L}f:\nmov eax, [esp+4]\ncmp eax, 1\njbe {L}r\ndec eax\npush eax\ncall {L}f\n'
                                            'add esp, 4\nimul eax, [esp+4]\nret\n{L}r:\nmov eax, 1\nret'))

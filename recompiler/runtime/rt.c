@@ -289,10 +289,16 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
 /* ------------------------------------------------------------------ CPU misc */
 void hle_cpuid(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
 {
-    /* What the Wine reference reported in Debug.txt: GenuineIntel, family 6 model 12
-     * stepping 0, and one feature line, "Memory Type Range Registers". The game's name
-     * table (0x47af28) is off by one from bit 4 on: "Page Size Extension" and "Time Stamp
-     * Counter" are a single entry, so that line is EDX bit 11, not MTRR's bit 12. */
+    /* What the game reads (all CPUID uses are the information routines at 0x416e90-0x416f48;
+     * none selects a code path):
+     *  - leaf 0: vendor "GenuineIntel" (reference Debug.txt);
+     *  - leaf 1: EAX family 6 model 12 stepping 0 (Debug.txt); EDX bit 4 (TSC) gates the
+     *    clock measurement 0x4172f0 ("CPU Clock: 1.00x GHz" on the reference's system page);
+     *  - leaf 0x80000000 / 0x80000001: when extended leaves exist (as on the Rosetta/Wine
+     *    reference), 0x416f10 takes the feature list from 0x80000001.EDX. An x86-64 Intel
+     *    CPU reports SYSCALL (11), NX (20) and LM (29) there; the game's name table
+     *    (0x47af28) is off by one from bit 4 and has empty names for 20 and 29, so this
+     *    prints exactly the reference's single line "Memory Type Range Registers". */
     uint32_t leaf = *a;
     if (leaf == 0) {
         *a = 1;
@@ -303,7 +309,13 @@ void hle_cpuid(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
         *a = 0x000006C0;
         *b = 0;
         *c = 0;
-        *d = 1u << 11; /* prints as "Memory Type Range Registers" (see above) */
+        *d = (1u << 0) | (1u << 4); /* FPU, TSC */
+    } else if (leaf == 0x80000000u) {
+        *a = 0x80000001u;
+        *b = *c = *d = 0;
+    } else if (leaf == 0x80000001u) {
+        *a = *b = *c = 0;
+        *d = (1u << 11) | (1u << 20) | (1u << 29); /* SYSCALL, NX, LM */
     } else {
         *a = *b = *c = *d = 0;
     }
@@ -467,3 +479,21 @@ int main(int argc, char **argv)
 }
 
 unsigned long rt_trap_count(void) { return n_traps; }
+
+#if defined(RT_WATCH)
+void rt_watch_check(uint32_t a)
+{
+    static uint32_t last, prev_fn;
+    static int init;
+    if (!g_mem) return;
+    uint32_t v = rd32(RT_WATCH);
+    if (!init || v != last) {
+        extern unsigned hle_frame_number(void);
+        fprintf(stderr, "watch %08x: %08x -> %08x between entering %08x and entering %08x (frame %u, fs %08x)\n",
+                (uint32_t)RT_WATCH, last, v, prev_fn, a, hle_frame_number(), cpu.fs_base);
+        last = v;
+        init = 1;
+    }
+    prev_fn = a;
+}
+#endif

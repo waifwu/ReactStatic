@@ -33,7 +33,7 @@ make run
 
 ```
 stop: exit: MBR_EXIT_AT reached at frame 1300
-  HLE calls: 62427, unknown-target traps: 0, unimplemented imports called: 0
+  HLE calls: 62430, unknown-target traps: 0, unimplemented imports called: 0
   frames: 1300; surfaces created 119, freed 12, live 107; locks 4144; draws 3571 (22906 triangles); texture uploads 317
 ```
 
@@ -45,7 +45,7 @@ MBR_HEADLESS=1 MBR_INPUT=../port-work/scripts/menu_explore.txt make run
 
 `make title` runs to frame 1,300 headless, dumps frames 60–1,200, and diffs them against the reference screenshots (`REF_SHOTS`, by default `../port-work/shots`). `out/mbr_native --imgdiff REF.png TEST.png [DIFF.png]` compares any two PNGs (mean and maximum channel difference, share of differing pixels, PSNR, and a diff image).
 
-`make build EXTRA_CFLAGS=-DRT_COVERAGE` also counts the distinct guest functions entered; `-DRT_TRACE` keeps the last 64 entered functions and prints them on any trap.
+`make build EXTRA_CFLAGS=-DRT_COVERAGE` also counts the distinct guest functions entered; `-DRT_TRACE` keeps the last 64 entered functions and prints them on any trap; `-DRT_WATCH=0xADDR` prints, at guest function entries, every change of the dword at ADDR with the functions between which it happened (a poor man's watchpoint: lldb's hardware watchpoints did not fire reliably on the guest mapping). Rebuild with `make -B build` when changing these flags.
 
 ### Compare with Wine
 
@@ -86,8 +86,12 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 | `MBR_OUT` | `out/run/frames` | Folder for `frames.log`, `frame_NNNNNN.png` dumps and `mem_*.bin` memory dumps |
 | `MBR_EXIT_AT` | `0` | End the run cleanly (exit code 0) after this frame |
 | `MBR_DUMP_AT` / `MBR_DUMP_EVERY` | | Dump the render target at these frames (comma-separated) / every N frames |
-| `MBR_INPUT` | | Keyboard script, the probe's format (`press`/`down`/`up`/`dump`/`dumpmem`/`waitfor`/`exit`; see `port-work/tools/mbprobe/mbprobe.c`) |
+| `MBR_INPUT` | | Keyboard script, the probe's format (`press`/`down`/`up`/`dump`/`dumpmem`/`waitfor`/`guard`/`exit`; `waitfor ADDR:4 !V max skip`; see `port-work/tools/mbprobe/mbprobe.c`) |
 | `MBR_HASH`, `MBR_HASH_RANGES`, `MBR_HASH_MASK` | | Per-frame hashes in `frames.log`, same semantics and output as the probe's `MBPROBE_HASH*`, so `port-work/tools/compare_hashes.py` reads both |
+| `MBR_STATESET` | | The oracle's state-set file (`port-work/tools/stateset/stateset.txt`): hash its ranges with its masks, as the probe's `MBPROBE_STATESET` does |
+| `MBR_WATCH` | | Up to 8 `ADDR:SIZE` values logged as extra `frames.log` columns (as `MBPROBE_WATCH`), e.g. `0x88babc:4,0xa47354:1` (replay tick, round index) |
+| `MBR_DUMPMEM`, `MBR_DUMPMEM_AT` | | Dump `ADDR:LEN[,ADDR:LEN]` of game memory to `mem_FRAME_ADDR.bin` at these frames, without changing the script's timing |
+| `MBR_LOG_BIGALLOC` | | Print every `HeapAlloc` of 64 KB or more with its address range (debugging heap placement) |
 | `MBR_EPOCH` | | Pin the wall clock to this Unix time plus the guest clock. The game seeds its RNG from the date, so this, with a fresh `MBR_OVERLAY`, makes runs repeat exactly |
 | `MBR_LOG_FRAMES` | `3` | Log every HLE call until this frame, then each entry point only for its first `MBR_LOG_REPEAT` (20) calls |
 | `MBR_LOG_WINDOW` | | `A-B`: log frames A..B in full again, including every draw's state |
@@ -135,7 +139,8 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 - **Callbacks:** `guest_call` pushes arguments and a sentinel return address, runs the guest procedure, checks it returned to the sentinel and preserved `ebx/esi/edi/ebp`. Window creation sends the message sequence Wine sent (`WM_NCCREATE` … `WM_WINDOWPOSCHANGED`, minus IME and macOS-driver resize messages). `DialogBoxParamA` runs the guest dialog procedure: `WM_INITDIALOG`, then `IDOK` if the procedure has not ended the dialog, like the Phase 0 probe.
 - **Return values** follow the reference where the relay trace shows them: `GetVersion` 6.2.9200, code page 1252, standard handles 8/C/10, window handle `0002004A`, and so on. `DirectSoundCreate8` fails with `E_INVALIDARG` as in the audio-less reference; the game then shows "Sound card not found.", which the HLE answers with OK.
 - **COM:** objects live in guest memory (vtable, refcount, class id) and are recycled when released. Interfaces are declared slot by slot with argument sizes; calling a slot without an implementation stops the run and names it. Implemented: DirectInput8 (keyboard from the host and the script, mouse, no joysticks), DirectDraw 1/2/7, surfaces 1/3/4/7, clipper, palette, Direct3D 7 and its device. DirectMusic (probe only) is a stub object.
-- **Graphics:** surfaces are CPU buffers in the guest heap, uploaded as RGBA8 textures when dirty, or GL render targets when a device draws to them (read back on `Lock`). Every draw is pre-transformed (`XYZRHW`); positions get D3D's pixel-centre mapping (+0.5), depth is clamped rather than clipped (the fighters are drawn at z ≈ 500), and one shader does the two texture stages, specular add and alpha test. The enumerations offer the lists, names and formats the Wine reference offered (the device capability bits are this HLE's choice); the game picks the T&L HAL device, windowed `DDSCL_NORMAL`, and a 640x480 X8R8G8B8 back buffer.
+- **Heap:** one allocator for every heap handle. Like Windows' and Wine's heaps, large blocks are separate 64 KB-aligned, zeroed regions at base + 0x20 (threshold 0x7F000 bytes **[A]**: recalled, not measured; the blocks involved are 0xb3530 bytes or more); the game keeps pointers into such blocks in its actor structures, so their low bits must not depend on allocation history. HLE-internal memory (surface pixels, fiber stacks) comes from the same region allocator, outside the game's own heap.
+- **Graphics:** surfaces are CPU buffers in guest memory, uploaded as RGBA8 textures when dirty, or GL render targets when a device draws to them (read back on `Lock`). Every draw is pre-transformed (`XYZRHW`); positions get D3D's pixel-centre mapping (+0.5), depth is clamped rather than clipped (the fighters are drawn at z ≈ 500), and one shader does the two texture stages, specular add and alpha test. The enumerations offer the lists, names and formats the Wine reference offered (the device capability bits are this HLE's choice); the game picks the T&L HAL device, windowed `DDSCL_NORMAL`, and a 640x480 X8R8G8B8 back buffer.
 - **Frame limiter:** `FUN_0040f8a0` is replaced by an override (`RT_IS_OVERRIDE` in `rt.h`, zero cost elsewhere). Per call: frame counter, `frames.log`, script, dumps, message pump, fibers, pacing, present of the back buffer (`0x64837c`), last HRESULT `0x647dd4` = 0.
 - **Threads:** each `CreateThread` becomes a cooperative fiber with its own host stack, guest stack, CPU state and TEB. Fibers switch at `Sleep`, waits, `ExitThread` and the limiter. The guest clock (QPC, `GetTickCount`, `timeGetTime`, `rdtsc`, `Sleep`) is real time when paced, and virtual (1/60 s per frame) when not.
 
@@ -151,13 +156,12 @@ Measured on 2026-11-22 against the English v2.0 exe (details in [`PROGRESS-graph
   - **Scripts:** the reference's `menu_explore.txt` and `vs_com_record5.txt` run unchanged: menus, replay browser, character select, a full VS COM match, the win screen and SAVE REPLAY (697 functions entered).
   - **Scene lengths** match the reference recording for the title (962 frames), menus (508), character select (459) and win screen (522). Loading takes 27 frames against 51.
   - **Battle state:** battle frame 0 is byte-identical to the reference in the player structures, outside the masked ID fields.
-  - **Replay playback:** a reference-recorded replay plays back frame for frame for 166 battle frames, then diverges. A replay recorded natively also diverges when played back natively, after 147 battle frames, so the bug reproduces without Wine (open; Phase 6).
+  - **Replays (2026-11-23):** a match recorded natively plays back natively frame for frame (4,443 of 4,445 battle frames on the full state set, the two others being battle frame 0 and a round change, as in the reference). The reference-recorded VS04 plays back natively matching the reference playback on 4,634 of 4,634 battle frames. Replay #8 (3 rounds) matches the reference playback on 11,420 of 11,421 frames on every state-set piece except four that hold handles, heap pointers or masks that changed between state-set versions. See `PROGRESS-graphics.md`.
   - **Pacing:** 60.00 fps paced (frames 60–348). Unpaced it runs about 680 fps, and repeats exactly with `MBR_EPOCH`. Closing the window ends the run cleanly: `WM_CLOSE` → `WM_DESTROY` → the game's `WM_QUIT` → exit code 0.
   - **Debug.txt** matches the reference in the DirectX, DirectDraw and Direct3D sections.
 
 ## Next steps
 
-- Find the replay-playback divergence: native record → native playback diverges at battle frame 147 (`PROGRESS-graphics.md`).
 - DirectSound on host audio (Phase 4); the two BGM streaming fibers.
 - Emscripten build: a fiber backend for `hle_thread.c`, the `#version 300 es` shader path.
 - Instruction-level differential tests of the lifter (iced-x86 can encode test snippets) and x87 checks against the probe's FPU logging.

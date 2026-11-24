@@ -1,4 +1,4 @@
-# Phase 0 oracle state set, version 6 (2026-11-23). Read by the probe (MBPROBE_STATESET) and
+# Phase 0 oracle state set, version 7 (2026-11-23). Read by the probe (MBPROBE_STATESET) and
 # meant to be read by the port's own hasher the same way. Evidence and method: README.md
 # next to this file.
 #
@@ -38,7 +38,7 @@ mask 0x789d00 0x4 0x34 4
 mask 0x789d18 0x8 0x34 4
 mask 0x789d24 0x8 0x34 4
 mask 0x789dcc 0x4      # millisecond time stamp (FUN_00412ba0); differs in pp
-mask 0x789e55 0x1
+mask 0x789e51 0x9      # "1.005 GHz" on the system-information page: measured with rdtsc over Sleep(200) (0x4172f0); 1.002/1.003/1.005 GHz across reference runs, the unit follows the value (v1-v6 masked only the last digit)
 mask 0x78b5fc 0x4      # frame counter, +1 with 0x9e0d90 on every unslowed frame: counts the wall-clock-driven intro-fade frames, so it differs between two playbacks of the same replay
 mask 0x78b605 0x1      # replay mode: 2 recording, 1 playback
 mask 0x78b608 0x4      # frame time in ms (FUN_00412ba0, main loop); differs in pp
@@ -49,7 +49,12 @@ range 0x7be6a0 0x1848 0x400
 mask 0x7be6a0 0x1      # game mode: VS (recording) vs replay (playback)
 mask 0x7be6b0 0x10     # per-player input source; differs rec/play
 mask 0x7be6c0 0x4      # heap pointer (e.g. 0x0254ee18 vs 0x0254ed68): differs between runs; v5 masked only its low byte
-mask 0x7bf488 0x2
+# .p archive contexts, 5 x 0x11c from 0x7bf138 (FUN_0042d820): +0x0 is the CreateFileA handle, +0x118 the
+# malloc'd entry table. Environment numbering, not gameplay: across reference runs the handles read 0xcc or
+# 0xd0 (context 2) and 0xc8 or 0xcc (context 4), the table pointer of context 2 differs in 7 of 10 runs, and the
+# port's handles and heap differ from Wine's. v1-v6 masked only 0x7bf488 (2 bytes).
+mask 0x7bf138 0x4 0x11c 5
+mask 0x7bf250 0x4 0x11c 5
 mask 0x7bf6c4 0x1
 
 # --- Player actors: 4 slots of 0x29c0 from 0x7bfee8 (the code's loops start at 0x7bfee8 and

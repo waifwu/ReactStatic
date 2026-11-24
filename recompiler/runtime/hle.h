@@ -73,6 +73,7 @@ void guest_commit(uint32_t lo, uint32_t hi);
 uint32_t hle_alloc(uint32_t size);            /* zeroed, 16-aligned, HLE data region, never freed */
 uint32_t hle_heap_alloc(uint32_t size, int zero); /* guest heap (same allocator as HeapAlloc), 8-aligned */
 void hle_heap_free(uint32_t p);
+void hle_heap_report(FILE *f);
 uint32_t hle_strdup(const char *s);
 const char *gstr(uint32_t a);                 /* host view of a guest C string ("" for NULL) */
 void gput_str(uint32_t dst, const char *s, uint32_t max); /* copy with truncation, NUL-terminated */
