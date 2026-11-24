@@ -9,7 +9,7 @@ Everything was measured on one machine: Apple M2, macOS 27.0, Chrome 158, Firefo
 | Item | Status |
 |---|---|
 | Native: BGM, voices and effects through title, menus, character select and a full match | **Done.** The scripted VS COM match (`vs_com_record5.txt`) runs with sound to its end: 263 buffers, 444 plays, 5 BGM tracks. In its capture every effect starts on the first sample of the frame whose sound-request table asks for it, and every checkable BGM sample matches an independent decode of the MP3 entry within 2 LSB (below, "Checks of the sound itself"). Played in real time through the Mac's audio device: **0 underruns** over the whole match |
-| 30 minutes of looping BGM without underrun or gap | **Done on the virtual clock** (capture of 1,826 s at character select: 78.9 million samples verified against the decode, 28 seamless loops, 0 stale blocks). **Real time:** see "30 minutes in real time" (run on the device, numbers there) |
+| 30 minutes of looping BGM without underrun or gap | **Done on the virtual clock** (capture of 1,826 s at character select: 78.9 million samples verified against the decode, 28 seamless loops, 0 stale blocks). **Real time** on the Mac's device: 1,828 s, 1,077 refills, 0 stale blocks, 0 clipped samples; **one dropout of 0.14 s** at 853.7 s, caused by my own 10-way parallel rebuild starving the game of CPU (a 493 ms stall, beyond the 300 ms speculation). See "30 minutes in real time" |
 | Browser: the same in Chrome, Firefox and Safari | **Chrome and Firefox: done.** The capture of a sound-on match is byte-identical to native in both, with both builds (JSPI and Asyncify). In real time, with the output muted (the worklet runs, the speakers get gain 0): **0 underruns** in both over a whole match. **Safari: not run.** Its correctness run needs a second 2 GB import into Safari's storage for this port, and its output cannot start without a real click in the page, which the harness cannot give |
 | Fidelity questions answered with numbers | **Done** ("Fidelity"). Sound changes the game's timing (the VS screen waits for its jingle), and through it a live match's random seed. It does not change gameplay: replays play back frame for frame with sound on |
 | Sound off exactly as before; `web_check.sh`, `make title`, lifter suite pass | **Done.** Sound off (the unpaced default) gives `frames.log`, frame dumps and the call log identical to the binary before this work. `make title`: unchanged. `make -C tests`: PASS, 326,875 inputs, 0 failures. `web_check.sh`: all checks identical in Chrome and Firefox, JSPI and Asyncify, including a new fourth check with sound on |
@@ -135,6 +135,19 @@ Measured, whole scripted match (`vs_com_record5.txt`) in real time:
 \* The Chrome run used 30 ms before the browser's default became 40 ms.
 
 The game also stalled up to 291 ms during these runs. Browser runs were muted (gain 0 and the browsers' own mute), so the counters are real while nothing was heard. Main-thread frame rate during the browser runs: 58.9 fps overall, loading included.
+
+### 30 minutes in real time
+
+`charsel_30min` (the menu path to character select, then 108,000 frames of its looping BGM), paced, on the Mac's own device, audible, started 12:47:58.
+
+| | |
+|---|---|
+| Mixed | 1,828.0 s; 1,077 notifications, 1,080 refills, 0 stale blocks; minimum refill margin 0.262 s; 0 clipped samples (peak 31,489) |
+| Device | 314,902 callbacks; device on average 29.9 ms behind the mix (target 30); drift ratio 0.9985–1.0018; 181 speculations |
+| Underruns | **25 callbacks, all at 853.66–853.80 s: 6,225 frames (0.14 s) of silence**, then none |
+| Cause | Frames 51,107–51,109 took 117, 149 and 493 ms (the only frames over 125 ms after start-up). They fall at 13:02:10–13:02:12, when I started `make build -j10` in the same checkout (its first object file is stamped 13:02:35). The stall outlasted the 300 ms speculation, so the device played 0.14 s of silence and resumed in time |
+
+Other work ran alongside it: two paced browser runs, unpaced native runs, a wasm build and the Wine decoder check, besides that rebuild. Apart from the rebuild none of them caused an underrun. So the real-time half of the 30-minute criterion is met for the game alone, and the run also shows the limit: a main-thread stall longer than `MBR_SOUND_AHEAD` (300 ms) is heard as a gap. `MBR_SOUND_AHEAD=600` would have covered this one.
 
 ### 5. Browser: messages, not shared memory
 
