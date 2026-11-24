@@ -20,6 +20,7 @@
 // ?src=/__dev/files   where the files are served (ReACT/<name>, MeltyBlood/<name>)
 // ?report=/__dev/result/NAME   POST progress and the outcome there
 // ?clear=1            instead: delete everything this site stored (imported files and user area)
+// ?trim=0             store every archive whole (lib/ptrim.js is skipped)
 import { MANIFEST, entryKey } from '../lib/manifest.js';
 import { planImport, startImport, quickVerify, storageInfo, clearData } from '../lib/import-client.js';
 
@@ -45,7 +46,12 @@ async function run() {
   const before = await quickVerify();
   const have = new Set(before.files.filter((f) => f.status === 'ok' || f.status === 'warning').map((f) => f.key));
   let copied = 0;
-  for (const entry of MANIFEST) {
+  const trim = params.get('trim') !== '0';
+  // One file per worker call (the whole set would not fit in memory as Blobs), so
+  // import the archives in the game's search order: each one is then trimmed with
+  // every archive searched before it already stored (lib/ptrim.js).
+  const rank = (e) => (!e.lookup ? 3e3 : e.lookup.table === 'main' ? e.lookup.slot : e.lookup.table === 'bgm' ? 1e3 + e.lookup.slot : 2e3);
+  for (const entry of [...MANIFEST].sort((a, b) => rank(a) - rank(b))) {
     const key = entryKey(entry);
     if (have.has(key)) { log(`${key}: already imported`); continue; }
     log(`${key}: fetching ${entry.size} bytes…`);
@@ -53,21 +59,21 @@ async function run() {
     const r = await fetch(`${src}/${entry.dir}/${encodeURIComponent(entry.name)}`, { cache: 'no-store' });
     if (!r.ok) throw new Error(`${key}: the server answered ${r.status}`);
     const file = new File([await r.blob()], entry.name);
-    const plan = await planImport([{ name: entry.name, size: file.size, path: `${entry.dir}/${entry.name}`, ref: file }]);
+    const plan = await planImport([{ name: entry.name, size: file.size, path: `${entry.dir}/${entry.name}`, ref: file }], { trim });
     const mine = plan.copy.filter((c) => c.key === key);
     if (!mine.length) throw new Error(`${key}: not accepted (${JSON.stringify(plan.rejected)})`);
     const res = await startImport({ ...plan, copy: mine }).promise;
     if (res.error) throw new Error(`${key}: ${res.error.name}: ${res.error.message}`);
     const result = res.results.get(key);
     if (!result || result.status === 'error') throw new Error(`${key}: ${result ? JSON.stringify(result.problems) : 'no result from the import worker'}`);
-    log(`${key}: ${result.status}`);
+    log(`${key}: ${result.status}, stored ${result.storedSize} of ${result.size} bytes`);
     copied++;
   }
   const after = await quickVerify();
   const bad = after.files.filter((f) => f.status !== 'ok' && f.status !== 'warning').map((f) => `${f.key}: ${f.status} ${f.problems ? JSON.stringify(f.problems) : ''}`);
   const st = await storageInfo().catch(() => null);
-  const summary = { complete: after.complete, copied, seconds: (performance.now() - t0) / 1000, problems: bad, storage: st, userAgent: navigator.userAgent };
-  log(after.complete ? `All ${MANIFEST.length} files are imported (${copied} copied in ${summary.seconds.toFixed(1)} s).` : `Incomplete:\n${bad.join('\n')}`);
+  const summary = { complete: after.complete, copied, seconds: (performance.now() - t0) / 1000, problems: bad, storage: st, storedBytes: after.storedBytes, userAgent: navigator.userAgent };
+  log(after.complete ? `All ${MANIFEST.length} files are imported (${copied} copied in ${summary.seconds.toFixed(1)} s; ${after.storedBytes} bytes stored).` : `Incomplete:\n${bad.join('\n')}`);
   await post('__done', summary);
 }
 run().catch(async (e) => { log(`FAILED: ${e.message}`); await post('__done', { failed: true, message: e.message, userAgent: navigator.userAgent }); });

@@ -16,10 +16,19 @@
 // Everything except reads of imported files is synchronous in both modes,
 // because the user area lives in memory. Mounting and flushing are async.
 // See web/README.md "File-access module" for the full interface.
+//
+// Trimmed archives (lib/ptrim.js): an archive stored without the entries the game
+// can never read keeps its original size and offsets here. Reads are mapped onto
+// the shorter stored copy; bytes that were not stored read as 0, and every read the
+// caller asks for that touches them is counted in info.gapReads (it should stay 0).
+// At mount, trimmed copies are checked to hold everything the game can read with
+// the archives stored now.
 
 import { BlockCache, blockSpan, blockBounds, DEFAULT_BLOCK_SIZE, DEFAULT_CACHE_BYTES } from './blockcache.js';
 import { resolveWinPath, matchWildcard, splitPattern, foldCase, DEFAULT_MOUNTS, DEFAULT_CWD } from './paths.js';
 import { GAME_DIR, USER_DIR, entryKey, MANIFEST } from './manifest.js';
+import { OffsetMap, trimPlan, coverageProblems } from './ptrim.js';
+import { readCheckedTable } from './pfile.js';
 import { DEFAULT_ROOT, getRoot, getDir, readState, listTree, writeWholeFile, removeIfExists, openSyncRead } from './opfs.js';
 import { writeZip, readZip, ZipError } from './zip.js';
 
@@ -92,7 +101,7 @@ export class GameFs {
     this.deleted = new Map(); // folded key -> original-case path parts, to remove from OPFS
     this.fds = new Map();
     this.nextFd = 3;
-    this.info = { handleMode: null, sharedReaders: null, userWriteMethod: null, warnings: [] };
+    this.info = { handleMode: null, sharedReaders: null, userWriteMethod: null, warnings: [], trimmed: 0, storedBytes: 0, gapReads: 0, gapReadList: [] };
     this._flushChain = Promise.resolve();
     this._flushTimer = null;
     this.closed = false;
@@ -110,9 +119,17 @@ export class GameFs {
     for (const mt of this.mounts) this._gameDir(foldCase(mt.dir));
     for (const s of stored) {
       const relKey = [...s.parts, s.name].join('/');
-      if (!state.files[relKey] || state.files[relKey].size !== s.size) continue; // partial or stale
+      const r = state.files[relKey];
+      if (!r || (r.storedSize ?? r.size) !== s.size) continue; // partial or stale
+      let map = null;
+      if (r.segments) {
+        try { map = new OffsetMap(r.segments, r.size); } catch { continue; } // a damaged record: treat as not imported
+        if (map.storedSize !== s.size) continue;
+        this.info.trimmed++;
+      }
+      this.info.storedBytes += s.size;
       const key = foldCase(relKey);
-      const rec = { id: id++, key, name: s.name, size: s.size, handle: s.handle };
+      const rec = { id: id++, key, name: s.name, size: map ? r.size : s.size, map, segments: r.segments || null, handle: s.handle };
       this.game.set(key, rec);
       for (let i = 1; i <= s.parts.length; i++) {
         const dkey = foldCase(s.parts.slice(0, i).join('/'));
@@ -126,6 +143,7 @@ export class GameFs {
         throw new VfsError('ENOENT', `not imported: ${missing.map(entryKey).join(', ')} (open the import page first)`);
       }
     }
+    await this._checkTrimmed(manifest);
     if (this.mode === 'async') {
       for (const g of this.game.values()) g.file = await g.handle.getFile();
     } else {
@@ -135,6 +153,29 @@ export class GameFs {
     // The game cannot create folders (no CreateDirectory import) and needs replay\ (plan §2.6).
     for (const mt of this.mounts) if (foldCase(mt.dir) === 'react') this._mkdirUser([mt.dir, 'replay']);
     this._scheduleFlush();
+  }
+
+  /**
+   * Trimmed copies must hold every entry the game can read with the archives stored
+   * now. They may not when one archive was trimmed while an archive searched before
+   * it held names that the copy stored now lacks (lib/ptrim.js). Checked only when
+   * every archive with a lookup role is present.
+   */
+  async _checkTrimmed(manifest) {
+    const roles = manifest.filter((e) => e.kind === 'p' && e.lookup);
+    const gs = roles.map((e) => this.game.get(foldCase(entryKey(e))));
+    if (!roles.length || gs.some((g) => !g) || !gs.some((g) => g.map)) return;
+    const archives = [];
+    for (let i = 0; i < roles.length; i++) {
+      const file = await gs[i].handle.getFile();
+      const table = await readCheckedTable(async (o, l) => new Uint8Array(await file.slice(o, o + l).arrayBuffer()), gs[i].size);
+      archives.push({ key: entryKey(roles[i]), lookup: roles[i].lookup, table, size: gs[i].size });
+    }
+    const stored = new Map(roles.map((e, i) => [entryKey(e), gs[i].segments]));
+    const bad = coverageProblems(trimPlan(archives), stored);
+    if (bad.length) {
+      throw new VfsError('ENOENT', `stored copies lack entries the game can read: ${bad.map((b) => b.key).join(', ')} (import them again on the import page)`);
+    }
   }
 
   _gameDir(dkey) {
@@ -332,15 +373,29 @@ export class GameFs {
   readSync(fd, dst, position) {
     const f = this._fd(fd);
     if (f.kind === 'user') return readUser(f.node, dst, position);
-    return this._readGameSync(f.g, dst, position);
+    const n = this._readGameSync(f.g, dst, position);
+    this._noteGap(f.g, position, n);
+    return n;
   }
 
   /** Async read; works in both modes. Same contract as readSync. */
   async read(fd, dst, position) {
     const f = this._fd(fd);
     if (f.kind === 'user') return readUser(f.node, dst, position);
-    if (this.mode === 'sync') return this._readGameSync(f.g, dst, position);
-    return this._readGameAsync(f.g, dst, position);
+    const n = this.mode === 'sync' ? this._readGameSync(f.g, dst, position) : await this._readGameAsync(f.g, dst, position);
+    this._noteGap(f.g, position, n);
+    return n;
+  }
+
+  /** Count a read the caller asked for that touches bytes a trimmed copy does not hold. */
+  _noteGap(g, position, n) {
+    if (!g.map || n <= 0 || g.map.covers(position, position + n)) return;
+    this.info.gapReads++;
+    if (!g.gapWarned) {
+      g.gapWarned = true;
+      console.error(`vfs: the game read bytes ${position}-${position + n} of ${g.key}, which the trimmed import did not store (they read as 0). Please report this; importing with trimming off avoids it.`);
+    }
+    if (this.info.gapReadList.length < 20) this.info.gapReadList.push({ file: g.key, offset: position, length: n });
   }
 
   /** Convenience: read(path, offset, length) -> Uint8Array (shorter at EOF). */
@@ -378,7 +433,7 @@ export class GameFs {
     if (!this.cache || this.cache.shouldBypass(span)) {
       if (this.mode !== 'sync') throw new NeedsAsync();
       if (this.cache) this.cache.stats.bypass++;
-      return syncReadFull(g, dst.subarray(0, span.end - span.start), span.start);
+      return readVirtualSync(g, dst.subarray(0, span.end - span.start), span.start);
     }
     const missing = this.cache.missing(g.id, span);
     if (missing.length) {
@@ -387,7 +442,7 @@ export class GameFs {
       for (const i of missing) {
         const { start, end } = blockBounds(i, g.size, this.blockSize);
         const b = new Uint8Array(end - start);
-        syncReadFull(g, b, start);
+        readVirtualSync(g, b, start);
         this.cache.put(g.id, i, b);
       }
     } else this.cache.stats.hits++;
@@ -399,7 +454,7 @@ export class GameFs {
     if (!span) return 0;
     if (!this.cache || this.cache.shouldBypass(span)) {
       if (this.cache) this.cache.stats.bypass++;
-      const b = new Uint8Array(await g.file.slice(span.start, span.end).arrayBuffer());
+      const b = await readVirtualAsync(g, span.start, span.end);
       dst.set(b);
       return b.length;
     }
@@ -419,7 +474,7 @@ export class GameFs {
       while (j + 1 < missing.length && missing[j + 1] === missing[j] + 1) j++;
       const start = blockBounds(missing[i], g.size, this.blockSize).start;
       const end = blockBounds(missing[j], g.size, this.blockSize).end;
-      const buf = new Uint8Array(await g.file.slice(start, end).arrayBuffer());
+      const buf = await readVirtualAsync(g, start, end);
       for (let k = i; k <= j; k++) {
         const b = blockBounds(missing[k], g.size, this.blockSize);
         this.cache.put(g.id, missing[k], buf.slice(b.start - start, b.end - start));
@@ -678,6 +733,42 @@ function ensureCapacity(node, size) {
   const d = new Uint8Array(cap);
   d.set(node.data.subarray(0, node.length));
   node.data = d;
+}
+
+/**
+ * Bytes [at, at + dst.length) of an imported file as the game sees it, read through
+ * its sync handle. For a trimmed copy the range is mapped onto the stored bytes (one
+ * contiguous stored read: kept ranges are stored in file order); bytes that were not
+ * stored read as 0. Returns the count (short only at the end of the file).
+ */
+function readVirtualSync(g, dst, at) {
+  if (!g.map) return syncReadFull(g, dst, at);
+  const end = Math.min(at + dst.length, g.size);
+  if (end <= at) return 0;
+  const { s0, s1, pieces } = g.map.span(at, end);
+  if (pieces.length === 1 && pieces[0].v0 === at && pieces[0].v1 === end) return syncReadFull(g, dst.subarray(0, end - at), s0);
+  dst.fill(0, 0, end - at);
+  if (pieces.length) {
+    const tmp = new Uint8Array(s1 - s0);
+    syncReadFull(g, tmp, s0);
+    for (const p of pieces) dst.set(tmp.subarray(p.s0 - s0, p.s0 - s0 + (p.v1 - p.v0)), p.v0 - at);
+  }
+  return end - at;
+}
+
+/** Async twin of readVirtualSync through the File snapshot: returns the bytes [start, end). */
+async function readVirtualAsync(g, start, end) {
+  if (!g.map) return new Uint8Array(await g.file.slice(start, end).arrayBuffer());
+  end = Math.min(end, g.size);
+  if (end <= start) return new Uint8Array(0);
+  const { s0, s1, pieces } = g.map.span(start, end);
+  if (pieces.length === 1 && pieces[0].v0 === start && pieces[0].v1 === end) return new Uint8Array(await g.file.slice(s0, s1).arrayBuffer());
+  const out = new Uint8Array(end - start);
+  if (pieces.length) {
+    const tmp = new Uint8Array(await g.file.slice(s0, s1).arrayBuffer());
+    for (const p of pieces) out.set(tmp.subarray(p.s0 - s0, p.s0 - s0 + (p.v1 - p.v0)), p.v0 - start);
+  }
+  return out;
 }
 
 function syncReadFull(g, dst, at) {

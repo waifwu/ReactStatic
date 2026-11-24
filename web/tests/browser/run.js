@@ -12,6 +12,7 @@ import { mountGameFs } from '../../lib/vfs.js';
 import { readZip } from '../../lib/zip.js';
 import { detectFeatures } from '../../lib/features.js';
 import { makeTestSet } from '../fixtures/test-set.js';
+import { makeTrimSet, planOf, storedCopy } from '../fixtures/trim-set.js';
 import { corrupt, fakeBytes, sampleP } from '../fixtures/gen-p.js';
 import { sha256Hex } from '../../lib/sha256.js';
 import { benchReads } from './bench-reads.js';
@@ -282,6 +283,106 @@ async function main() {
     const names = []; for await (const [n] of dir.entries()) names.push(n);
     assert(!names.includes('02.p') && !names.includes('mbr.exe'), `failed copies removed: ${names}`);
     return { exeProblem: files['ReACT/mbr.exe'].problems[0], tableProblem: files['ReACT/02.p'].problems[0] };
+  });
+
+  await t('trimmed import: archives stored without what the game cannot read', async () => {
+    const ts = makeTrimSet();
+    const TM = ts.manifest;
+    const tplan = planOf(ts);
+    const root = newRoot('trim');
+    const { plan, res, files } = await importAll(root, TM, candidatesOf(ts));
+    assert(!res.error && !res.cancelled, `worker: ${res.error && res.error.message}`);
+    const expectStored = TM.reduce((s, e) => s + tplan.get(entryKey(e)).storedSize, 0);
+    eq(plan.storeBytes, expectStored, 'planned stored bytes');
+    assert(plan.storeBytes < plan.copyBytes, 'trimming stores less');
+    for (const e of TM) {
+      const r = files[entryKey(e)];
+      eq(r.status, 'ok', `${e.name} status`);
+      eq([r.size, r.storedSize, r.trimmed], [e.size, tplan.get(entryKey(e)).storedSize, !!tplan.get(entryKey(e)).segments], `${e.name} sizes`);
+      const stored = await (await (await getDir(await getRoot(root), ['game', e.dir])).getFileHandle(e.name)).getFile();
+      eq(stored.size, tplan.get(entryKey(e)).storedSize, `${e.name} stored size in OPFS`);
+    }
+    const v = await quickVerify({ root, manifest: TM });
+    assert(v.complete, `quickVerify: ${JSON.stringify(v.files.map((f) => [f.key, f.status, f.problems]))}`);
+    eq(v.storedBytes, expectStored, 'quickVerify stored bytes');
+    // Reads through the file layer equal the source wherever the game can read.
+    const fs = await mountGameFs({ root, manifest: TM, blockSize: 4096, cacheBytes: 32 * 1024, autoFlushMs: null });
+    for (const [i, e] of TM.entries()) {
+      const src = ts.files[i].bytes;
+      eq(fs.size(`C:\\${e.dir}\\${e.name}`), src.length, `${e.name} size seen`);
+      for (const [a, b] of tplan.get(entryKey(e)).ranges) {
+        const got = await fs.readAt(`C:\\${e.dir}\\${e.name}`, a, b - a);
+        assert(got.length === b - a && got.every((x, k) => x === src[a + k]), `${e.name} bytes ${a}-${b}`);
+      }
+    }
+    eq(fs.info.gapReads, 0, 'reads of dropped bytes');
+    await fs.unmount();
+    // The re-hash checks the stored bytes against their own hash.
+    const r = await startDeepVerify({ root, manifest: TM }).promise;
+    for (const [k, x] of r.results) eq(x.status, 'ok', `deep ${k}`);
+    const a2 = TM.find((e) => e.name === 'A2.p');
+    const d = await getDir(await getRoot(root), ['game', a2.dir]);
+    const storedA2 = new Uint8Array(await (await (await d.getFileHandle('A2.p')).getFile()).arrayBuffer());
+    const bad = storedA2.slice(); bad[bad.length - 1] ^= 1;
+    await writeWholeFile(d, 'A2.p', bad);
+    const r2 = await startDeepVerify({ root, manifest: TM }).promise;
+    eq(r2.results.get(entryKey(a2)).status, 'error', 'tampered trimmed copy');
+    await writeWholeFile(d, 'A2.p', storedA2);
+    // Another A1.p (without X.BIN) makes A2.p's dropped x.bin readable: flagged, and the mount refuses.
+    const poor = makeTrimSet({ variant: 'poorA1' });
+    const PM = [poor.manifest[0], ...TM.slice(1)];
+    const pr = await importAll(root, PM, [candidatesOf(poor)[0]]);
+    eq(pr.files['ReACT/A1.p'].status, 'ok', 'poorer A1 imported');
+    const v2 = await quickVerify({ root, manifest: PM });
+    const fa2 = v2.files.find((f) => f.key === 'ReACT/A2.p');
+    eq(fa2.status, 'error', 'A2 flagged');
+    assert(fa2.problems.some((p) => p.check === 'trimmed copy'), `A2 problem: ${JSON.stringify(fa2.problems)}`);
+    let refused = null;
+    try { await mountGameFs({ root, manifest: PM, autoFlushMs: null }); } catch (e) { refused = e.code; }
+    eq(refused, 'ENOENT', 'mount refused');
+    // Importing A2.p again fixes it: it is planned against the A1.p stored now.
+    const pr2 = await importAll(root, PM, candidatesOf(ts).filter((c) => c.name === 'A2.p'));
+    eq(pr2.files['ReACT/A2.p'].status, 'ok', 'A2 re-imported');
+    assert((await quickVerify({ root, manifest: PM })).complete, 'complete again');
+    return { stored: expectStored, whole: plan.copyBytes };
+  });
+
+  await t('trimmed import with small chunks: kept ranges that straddle chunk boundaries', async () => {
+    const ts = makeTrimSet();
+    const TM = ts.manifest;
+    const tplan = planOf(ts);
+    const root = newRoot('trimchunk');
+    const { res, files } = await importAll(root, TM, candidatesOf(ts), { chunkSize: 997 });
+    assert(!res.error && !res.cancelled, `worker: ${res.error && res.error.message}`);
+    for (const [i, e] of TM.entries()) {
+      eq(files[entryKey(e)].status, 'ok', `${e.name} status`);
+      const want = storedCopy(ts, i, tplan);
+      const got = new Uint8Array(await (await (await (await getDir(await getRoot(root), ['game', e.dir])).getFileHandle(e.name)).getFile()).arrayBuffer());
+      assert(got.length === want.stored.length && got.every((b, k) => b === want.stored[k]), `${e.name}: stored bytes`);
+      if (want.record.segments) eq(files[entryKey(e)].trimmed, true, `${e.name} trimmed`);
+    }
+    const r = await startDeepVerify({ root, manifest: TM }).promise;
+    for (const [k, x] of r.results) eq(x.status, 'ok', `deep ${k}`);
+  });
+
+  await t('trimming one file at a time: an archive imported before the ones it depends on keeps more', async () => {
+    const ts = makeTrimSet();
+    const TM = ts.manifest;
+    const root = newRoot('trim1');
+    const order = ['A2.p', 'A1.p', 'B1.p', 'M2.p', 'M1.p', 'N.p'];
+    for (const n of order) {
+      const r = await importAll(root, TM, candidatesOf(ts).filter((c) => c.name === n));
+      eq(r.files[`${TM.find((e) => e.name === n).dir}/${n}`].status, 'ok', `${n} imported`);
+    }
+    const v = await quickVerify({ root, manifest: TM });
+    assert(v.complete, 'complete');
+    const full = planOf(ts);
+    const best = TM.reduce((s, e) => s + full.get(entryKey(e)).storedSize, 0);
+    assert(v.storedBytes > best, `stored ${v.storedBytes} should exceed the best case ${best} (A2 and M2 kept extra)`);
+    const fs = await mountGameFs({ root, manifest: TM, autoFlushMs: null });
+    eq(fs.info.gapReads, 0, 'gap reads');
+    await fs.unmount();
+    return { stored: v.storedBytes, best };
   });
 
   // a set with one large archive, for cancel / kill / throughput

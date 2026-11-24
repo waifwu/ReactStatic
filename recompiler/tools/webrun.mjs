@@ -231,7 +231,7 @@ if (cmd === 'clear') {
 }
 if (cmd === 'import') {
   console.log(`${result.userAgent}`);
-  console.log(result.complete ? `import complete: ${result.copied} copied in ${result.seconds.toFixed(1)} s` : `import incomplete:\n${result.problems.join('\n')}`);
+  console.log(result.complete ? `import complete: ${result.copied} copied in ${result.seconds.toFixed(1)} s; ${result.storedBytes != null ? result.storedBytes.toLocaleString('en-US') : '?'} bytes stored` : `import incomplete:\n${result.problems.join('\n')}`);
   process.exit(result.complete ? 0 : 1);
 }
 const s = result;
@@ -243,5 +243,6 @@ const t = s.timing;
 console.log(`  page script at ${t.pageScriptStartMs === undefined ? '-' : t.pageScriptStartMs.toFixed(0)} ms after navigation; mount ${t.mountMs.toFixed(0)} ms, build load ${t.buildLoadMs.toFixed(0)} ms, first frame ${t.firstFrameMs === null ? '-' : t.firstFrameMs.toFixed(0)} ms after the page script (${t.firstFrameSinceNavigationMs ? t.firstFrameSinceNavigationMs.toFixed(0) : '-'} ms after navigation), run ${(t.runMs / 1000).toFixed(2)} s (${(s.frames * 1000 / t.runMs).toFixed(1)} fps overall)`);
 if (s.memory) console.log(`  memory: ${s.memory.totalMiB} MiB wasm memory; non-zero pages: guest ${s.memory.guestMiB.toFixed(1)} MiB (highest address ${s.memory.highestGuestAddress.toString(16)}), host ${s.memory.hostMiB.toFixed(1)} MiB`);
 console.log(`  reads: ${s.reads.readsSync} from cache, ${s.reads.readsAsync} awaited (${s.reads.readWaitMs.toFixed(0)} ms suspended), ${(s.reads.bytesRead / 1048576).toFixed(1)} MiB; fiber switches ${s.fibers}`);
+if (s.reads.trimmed !== undefined) console.log(`  imported files: ${s.reads.trimmed} trimmed, ${s.reads.storedBytes.toLocaleString('en-US')} bytes stored; reads of dropped bytes: ${s.reads.gapReads}${s.reads.gapReads ? ` ${JSON.stringify(s.reads.gapReadList)}` : ''}`);
 console.log(`results in ${outDir} (${seconds.toFixed(1)} s)`);
 process.exit(s.exitCode === 0 ? 0 : 1);

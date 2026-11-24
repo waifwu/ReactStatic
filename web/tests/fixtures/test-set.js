@@ -9,6 +9,9 @@ import { sampleP, fakeBytes } from './gen-p.js';
 /**
  * Returns { manifest, files: [{ dir, name, bytes }] }.
  * scale multiplies archive body sizes (scale 1 gives a few KB per archive).
+ * The archives' `lookup` roles are left out, so every file is stored whole
+ * (lib/ptrim.js); the invented archives all use the same entry names, and with
+ * the roles most of them would be dropped. Tests of trimming build their own set.
  */
 export function makeTestSet({ scale = 1, bigName = null, bigBytes = 0 } = {}) {
   const files = MANIFEST.map((e, i) => {
@@ -19,7 +22,7 @@ export function makeTestSet({ scale = 1, bigName = null, bigBytes = 0 } = {}) {
     } else bytes = fakeBytes((e.kind === 'exe' ? 3000 : 2000) * scale + i, 500 + i);
     return { dir: e.dir, name: e.name, bytes };
   });
-  const manifest = MANIFEST.map((e, i) => Object.freeze({
+  const manifest = MANIFEST.map(({ lookup, ...e }, i) => Object.freeze({
     ...e,
     size: files[i].bytes.length,
     sha256: sha256Hex(files[i].bytes),

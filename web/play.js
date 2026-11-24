@@ -374,7 +374,8 @@ async function main() {
     exitCode, stop: host.stop, frames: host.frames,
     // performance.now() counts from the navigation start: *SinceNavigation includes loading the page itself
     timing: { ...timing, firstFrameMs: firstFrame === null ? null : firstFrame - t0, firstFrameSinceNavigationMs: firstFrame, pageScriptStartMs: t0, runMs: tEnd - tStart },
-    reads: { ...host.stats, cache: fs.cache ? { ...fs.cache.stats } : null },
+    reads: { ...host.stats, cache: fs.cache ? { ...fs.cache.stats } : null,
+      trimmed: fs.info.trimmed, storedBytes: fs.info.storedBytes, gapReads: fs.info.gapReads, gapReadList: fs.info.gapReadList },
     fibers: Module.mbrFibers ? Module.mbrFibers.switches : 0,
     crossOriginIsolated: self.crossOriginIsolated === true,
     devicePixelRatio: window.devicePixelRatio,

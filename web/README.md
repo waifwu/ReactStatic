@@ -17,6 +17,7 @@ Status, measurements and what was not verified: [`PROGRESS.md`](PROGRESS.md).
 | `index.html`, `app.js`, `style.css` | The import page |
 | `lib/manifest.js` | The 16 required files: sizes, SHA-256, hash policy, and the pure checks |
 | `lib/pfile.js` | `.p` archive table decoder and self-check (plan §2.6, Appendix B) |
+| `lib/ptrim.js` | Which bytes of each archive the game can read, and the offset map for trimmed copies (see "Trimmed archives") |
 | `lib/sha256.js` | Incremental SHA-256 (see "Hashing") |
 | `lib/import-worker.js` | The Worker that copies, hashes and checks files with sync access handles |
 | `lib/import-client.js` | Main-thread import API: pickers, plan, run, verify, storage, clear |
@@ -28,10 +29,11 @@ Status, measurements and what was not verified: [`PROGRESS.md`](PROGRESS.md).
 | `tools/extract.sh` | Appendix A as a runnable script: your disc images and patch to the files |
 | `tools/check-real.mjs` | Check extracted files on disk against the manifest (Node) |
 | `tools/plist.mjs` | `.p` table lister (Node, diagnostics; do not commit its output) |
+| `tools/check-trim.mjs` | What the import stores of your files on disk, and a check of game file-access traces against it (Node) |
 | `tools/serve.mjs` | Dependency-free static server; maps `/build/` to `../recompiler/out/web/` |
 | `tests/node/` | Node unit tests |
 | `tests/browser/`, `tests/run-browser.mjs`, `tests/summarize-report.mjs` | Browser tests on real OPFS, their runner, and a report-to-tables script; `tests/browser/probe-writable.html` isolates the Safari `createWritable` bug |
-| `tests/fixtures/` | Generators for synthetic `.p` archives and a synthetic file set; an in-memory OPFS stand-in |
+| `tests/fixtures/` | Generators for synthetic `.p` archives, a synthetic file set (stored whole) and a small set for trimming; an in-memory OPFS stand-in |
 | `tests/dev-import.html` | Developer aid: imports your files without a folder picker when the test harness (`recompiler/tools/webrun.mjs import`) serves them |
 
 No build step and no npm dependencies. Everything is plain ES modules. A bundler would add nothing a static file server can't do, and workers load as module workers (`new Worker(url, { type: 'module' })`, supported by all three browsers).
@@ -102,6 +104,26 @@ The import worker:
 So a file left half-written (tab closed, crash, cancel, killed worker) never counts, and the file-access module hides it. A cancelled or failed copy is also deleted to free its space. An unreadable or corrupt state file counts as empty, so everything is re-imported.
 
 **Resuming.** Picking the same folders again skips every file that has a good record and the right stored size. Only missing or failed files are copied.
+
+### Trimmed archives
+
+The import stores only the parts of the `.p` archives the game can ever read: 1,438,959,206 of the 2,053,257,367 bytes picked (70.1 %). `data03.p` is reduced to its table. Plan §1.2 has the evidence; `lib/ptrim.js` has the model.
+
+- **Which bytes are kept.** The game finds an entry by searching archives in a fixed order (the manifest's `lookup`: the general table's slots, the music table's slots, or `none` for `data03.p`). The first archive holding the name wins, so an entry is dropped when an archive searched before it has the same name. The kept parts are:
+  - the header and table;
+  - every entry no earlier archive hides;
+  - for the music archives, the 64 KB before each kept track, because the game maps music from a 64 KB-aligned offset.
+- **How it is stored.** The kept ranges are written back to back, in file order. The completion record then has:
+  - `size`: the original size, which the game sees;
+  - `storedSize`;
+  - `segments`: the kept ranges as `[offset, length]`;
+  - `storedSha256`: for the re-hash.
+
+  `sha256` is still the hash of the whole source file, checked against the manifest as before: the import reads and hashes everything and writes only the kept part. It is not faster.
+- **Reading.** `lib/vfs.js` shows a trimmed archive at its original size and offsets and maps every read onto the stored copy. Bytes that were not stored read as 0. A read the game asks for that touches them is counted in `fs.info.gapReads` (with the first 20 in `gapReadList`), and the first one per file is logged to the console as an error. The game page's run summary includes the count. It should always be 0.
+- **Order matters.** What an archive may drop depends on the archives searched before it. The worker therefore reads every archive's table first: from the picked files, or from copies already stored. An archive that is neither counts as empty, which only keeps more. The developer import (`tests/dev-import.html`), which copies one file at a time, goes in search order for that reason.
+- **Mixing copies.** If an archive searched earlier is later replaced by a copy with fewer names, a trimmed archive can lack an entry the game can now read. The status check marks it (`trimmed copy: … import this file again`), and `mountGameFs` refuses to mount until it is imported again.
+- **Opting out.** `planImport(candidates, { trim: false })` stores every file whole, and the developer import accepts `?trim=0`. Records without `segments`, from imports made before trimming existed, still mount as whole files. Clearing the game files and importing again reclaims their space.
 
 ## 4. The manifest and verification
 
@@ -218,6 +240,7 @@ All paths are Windows paths: either slash, any case, relative to `cwd`, `.` and 
 - **Imported files are never modified.** They can be opened with write access, because some code asks for it out of habit, but every write, truncate, delete or rename on them fails with `EACCES`. The user area cannot shadow them: `open(create)` on an imported name opens the imported file, and a zip entry with that name is rejected.
 - **`replay\` always exists.** It is created in the user area at mount. The game cannot create it, and recording fails silently without it (plan §2.6).
 - **Lookups are case-insensitive.** New user files keep the case the game used (`vs00_0.rpd`), and `*.RPD` finds them.
+- **Trimmed archives read like the originals.** See "Trimmed archives" above: sizes and offsets are the original ones, and `info.trimmed`, `info.storedBytes` and `info.gapReads` report the trimming.
 - **The cache covers imported files only.** They are immutable while mounted, so the cache never needs invalidating. Reads that cover more than half the cache bypass it, so a large read cannot evict everything else. One example is a BGM window (plan §2.3).
 
 ### Block size and cache
@@ -263,11 +286,13 @@ They cover:
 - Windows path resolution and wildcards;
 - block-cache arithmetic;
 - zip round trips (including `unzip -t`, and a `zip -fd` archive with data descriptors);
-- the whole file-access module in both modes, against an in-memory OPFS stand-in.
+- the whole file-access module in both modes, against an in-memory OPFS stand-in;
+- trimming: the search-order model (case, zero-size entries, the music table, missing archives), the offset map, reads of trimmed copies in both modes, and the refusal of copies trimmed against another archive.
 
 **Browser tests** run on real OPFS with synthetic fixtures. They cover:
 
 - the import from `File`s and from directory handles, resume, cancel, a killed worker, corrupt and mismatching files;
+- trimmed imports through the real worker: stored sizes, reads, the re-hash, a copy trimmed against another archive, and one-file-at-a-time imports;
 - the page driven through its test hook;
 - both VFS modes and lock behaviour;
 - the re-hash;
@@ -304,7 +329,7 @@ node web/tools/check-real.mjs ".../drive_c/Games/MeltyBloodReACT" ".../drive_c/G
 3. Click **Choose folder…** and pick the output folder. If the browser can't pick a parent folder, pick `react` first, then `mb`. You can also drop both folders on the drop zone.
 4. Check the table: 16 rows "Will copy", and no notes about wrong sizes.
 5. Press **Import**. The copy takes a few seconds to a minute depending on the disk, and shows per-file and overall progress. You can cancel; finished files are kept.
-6. The page should end with "All files are imported and checked", with 16 rows "Imported". **Storage** should show about 2.05 GB used.
+6. The page should end with "All files are imported and checked … 1,438,959,206 B … stored", with 16 rows "Imported". **Storage** should show about 1.44 GB used (archives are trimmed: see "Trimmed archives").
 7. Optionally press **Re-hash stored files**, and **Keep my data** to request persistent storage.
 8. To remove the data again, use **Clear imported game files…** or **Clear everything…**.
 

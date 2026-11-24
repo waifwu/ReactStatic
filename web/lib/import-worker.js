@@ -2,7 +2,9 @@
 // hashing and checking them on the way, off the main thread.
 //
 // Messages in:
-//   { type: 'import', root, chunkSize?, jobs: [{ entry, file }] }   entry = manifest entry, file = File
+//   { type: 'import', root, chunkSize?, jobs: [{ entry, file }], manifest?, trim? }
+//       entry = manifest entry, file = File; manifest = every manifest entry (for the
+//       archives' lookup roles); trim: false stores every file whole
 //   { type: 'deep-verify', root, entries: [entry] }                  re-hash what is stored
 //   { type: 'cancel' }
 // Messages out:
@@ -14,9 +16,19 @@
 // record for it. The record is deleted before the file is opened for writing
 // and written only after the copy is flushed, closed and verified, so a
 // half-written file (crash, tab closed, cancel) never counts.
+//
+// Trimming (lib/ptrim.js): an archive with a lookup role is stored without the
+// entries the game can never read. The whole source is still read and hashed (its
+// SHA-256 is checked against the manifest as before); only the kept ranges are
+// written, back to back. The record then has `size` (the original size, which the
+// game sees), `storedSize`, `segments` and `storedSha256` (of the stored bytes, for
+// the re-hash). Before copying, every archive's table is read, from the picked
+// files or from stored copies, because what an archive may drop depends on the
+// archives searched before it; an archive that is neither counts as empty.
 
 import { Sha256 } from './sha256.js';
-import { checkPArchive } from './pfile.js';
+import { checkPArchive, readCheckedTable } from './pfile.js';
+import { trimPlan } from './ptrim.js';
 import { verifyEntry, entryKey, GAME_DIR } from './manifest.js';
 import { getRoot, getDir, readState, writeState, removeIfExists, getFileIfExists, describeStorageError, openSyncRead } from './opfs.js';
 
@@ -60,18 +72,49 @@ function makeProgress(bytesTotal) {
   };
 }
 
-async function runImport({ root: rootName, jobs, chunkSize = DEFAULT_CHUNK }) {
+async function runImport({ root: rootName, jobs, chunkSize = DEFAULT_CHUNK, manifest, trim = true }) {
   const root = await getRoot(rootName);
   const bytesTotal = jobs.reduce((s, j) => s + j.file.size, 0);
   const progress = makeProgress(bytesTotal);
+  const plan = trim ? await planTrims(root, jobs, manifest || jobs.map((j) => j.entry)) : new Map();
   for (const { entry, file } of jobs) {
     if (cancelled) throw new Cancelled();
-    const result = await importOne(root, entry, file, chunkSize, progress);
+    const result = await importOne(root, entry, file, chunkSize, progress, plan.get(entryKey(entry)) || null);
     self.postMessage({ type: 'file', key: entryKey(entry), result });
     progress.finishFile(file.size);
     if (result.cancelled) throw new Cancelled();
     if (result.fatal) throw Object.assign(new Error(result.fatal.message), { name: result.fatal.name });
   }
+}
+
+const fileReader = (file) => async (o, l) => new Uint8Array(await file.slice(o, o + l).arrayBuffer());
+
+/** What to store of each archive (lib/ptrim.js trimPlan), from every table we can read now. */
+async function planTrims(root, jobs, manifest) {
+  const roles = manifest.filter((e) => e.kind === 'p' && e.lookup);
+  if (!roles.length) return new Map();
+  const state = await readState(root);
+  const archives = [];
+  for (const e of roles) {
+    const key = entryKey(e);
+    const job = jobs.find((j) => entryKey(j.entry) === key);
+    let table = null;
+    let size = e.size;
+    try {
+      if (job) {
+        size = job.file.size;
+        table = await readCheckedTable(fileReader(job.file), size);
+      } else if (state.files[key]) {
+        // A stored copy keeps the header and table at their original offsets.
+        size = state.files[key].size;
+        const dir = await getDir(root, [GAME_DIR, e.dir]);
+        const fh = dir && (await getFileIfExists(dir, e.name));
+        if (fh) table = await readCheckedTable(fileReader(await fh.getFile()), size);
+      }
+    } catch { table = null; }
+    archives.push({ key, lookup: e.lookup, table, size });
+  }
+  return trimPlan(archives);
 }
 
 async function setRecord(root, key, record) {
@@ -80,7 +123,7 @@ async function setRecord(root, key, record) {
   await writeState(root, state);
 }
 
-async function importOne(root, entry, file, chunkSize, progress) {
+async function importOne(root, entry, file, chunkSize, progress, trim) {
   const key = entryKey(entry);
   const stats = { readMs: 0, hashMs: 0, writeMs: 0, totalMs: 0 };
   const t0 = performance.now();
@@ -95,6 +138,12 @@ async function importOne(root, entry, file, chunkSize, progress) {
     ah.truncate(0);
     const hash = new Sha256();
     const size = file.size;
+    // Kept ranges [virtual start, length] and where each starts in the stored copy.
+    const segs = trim && trim.segments ? trim.segments : null;
+    const segStored = [];
+    if (segs) { let s = 0; for (const [, len] of segs) { segStored.push(s); s += len; } }
+    const storedHash = segs ? new Sha256() : null;
+    let seg = 0;
     let pos = 0;
     // Overlap the next read with hashing and writing the current chunk.
     let pending = size > 0 ? file.slice(0, Math.min(chunkSize, size)).arrayBuffer() : null;
@@ -110,13 +159,20 @@ async function importOne(root, entry, file, chunkSize, progress) {
       hash.update(buf);
       stats.hashMs += performance.now() - t;
       t = performance.now();
-      const n = ah.write(buf, { at: pos });
-      stats.writeMs += performance.now() - t;
-      if (n !== buf.length) {
-        const e = new Error(`short write at ${pos}: ${n} of ${buf.length} bytes (disk or quota full?)`);
-        e.name = 'QuotaExceededError';
-        throw e;
+      if (!segs) writeAll(ah, buf, pos);
+      else {
+        // Write the parts of [pos, next) that are kept, in order.
+        while (seg < segs.length && segs[seg][0] + segs[seg][1] <= pos) seg++;
+        for (let k = seg; k < segs.length && segs[k][0] < next; k++) {
+          const a = Math.max(pos, segs[k][0]);
+          const b = Math.min(next, segs[k][0] + segs[k][1]);
+          if (b <= a) continue;
+          const piece = buf.subarray(a - pos, b - pos);
+          writeAll(ah, piece, segStored[k] + (a - segs[k][0]));
+          storedHash.update(piece);
+        }
       }
+      stats.writeMs += performance.now() - t;
       pos = next;
       progress.report(key, pos, size);
     }
@@ -124,25 +180,32 @@ async function importOne(root, entry, file, chunkSize, progress) {
     ah.flush();
     stats.writeMs += performance.now() - t;
     const storedSize = ah.getSize();
+    const expectStored = segs ? trim.storedSize : size;
+    if (storedSize !== expectStored) {
+      throw Object.assign(new Error(`stored ${storedSize} bytes, expected ${expectStored} (disk or quota full?)`), { name: 'QuotaExceededError' });
+    }
     let pcheck;
     if (entry.kind === 'p') {
+      // The header and table are stored at their original offsets, so the check runs
+      // on the stored copy against the original size, trimmed or not.
       pcheck = await checkPArchive((off, len) => {
         const b = new Uint8Array(len);
         const n = ah.read(b, { at: off });
         return b.subarray(0, n);
-      }, storedSize);
+      }, size);
     }
     ah.close();
     ah = null;
     const sha256 = hash.hex();
-    const verdict = verifyEntry(entry, { size: storedSize, sha256, pcheck });
+    const verdict = verifyEntry(entry, { size, sha256, pcheck });
     stats.totalMs = performance.now() - t0;
     progress.report(key, size, size, true);
-    const result = { ...verdict, size: storedSize, sha256, pcheck: pcheck && summarizeP(pcheck), stats };
+    const trimInfo = segs ? { segments: segs, storedSha256: storedHash.hex(), readable: trim.readable, entries: trim.entries, readableBytes: trim.readableBytes } : {};
+    const result = { ...verdict, size, storedSize, sha256, pcheck: pcheck && summarizeP(pcheck), stats, trimmed: !!segs };
     if (verdict.status !== 'error') {
       // 2. Only now does the file count as present.
       await setRecord(root, key, {
-        size: storedSize, sha256, status: verdict.status, problems: verdict.problems,
+        size, storedSize, sha256, ...trimInfo, status: verdict.status, problems: verdict.problems,
         pcheck: result.pcheck, importedAt: new Date().toISOString(), source: file.name,
       });
       keep = true;
@@ -165,6 +228,15 @@ async function importOne(root, entry, file, chunkSize, progress) {
   }
 }
 
+function writeAll(ah, buf, at) {
+  const n = ah.write(buf, { at });
+  if (n !== buf.length) {
+    const e = new Error(`short write at ${at}: ${n} of ${buf.length} bytes (disk or quota full?)`);
+    e.name = 'QuotaExceededError';
+    throw e;
+  }
+}
+
 function summarizeP(pc) {
   return { ok: pc.ok, count: pc.count, flags: pc.flags, errors: pc.errors };
 }
@@ -172,7 +244,8 @@ function summarizeP(pc) {
 async function runDeepVerify({ root: rootName, entries, chunkSize = DEFAULT_CHUNK }) {
   const root = await getRoot(rootName, { create: false });
   const state = await readState(root);
-  const bytesTotal = entries.reduce((s, e) => s + (state.files[entryKey(e)] ? e.size : 0), 0);
+  const storedOf = (e) => { const r = state.files[entryKey(e)]; return r ? (r.storedSize ?? r.size) : 0; };
+  const bytesTotal = entries.reduce((s, e) => s + storedOf(e), 0);
   const progress = makeProgress(bytesTotal);
   for (const entry of entries) {
     if (cancelled) throw new Cancelled();
@@ -199,23 +272,31 @@ async function runDeepVerify({ root: rootName, entries, chunkSize = DEFAULT_CHUN
         pos += n;
         progress.report(key, pos, size);
       }
+      // A trimmed copy: the game sees rec.size bytes; the stored bytes have their own hash.
+      const trimmed = !!rec.segments;
+      const virtualSize = trimmed ? rec.size : size;
       let pcheck;
       if (entry.kind === 'p') {
-        pcheck = await checkPArchive((off, len) => { const b = new Uint8Array(len); const n = ah.read(b, { at: off }); return b.subarray(0, n); }, size);
+        pcheck = await checkPArchive((off, len) => { const b = new Uint8Array(len); const n = ah.read(b, { at: off }); return b.subarray(0, n); }, virtualSize);
       }
       const sha256 = hash.hex();
-      const verdict = verifyEntry(entry, { size, sha256, pcheck });
-      if (sha256 !== rec.sha256) {
-        verdict.problems.push({ check: 'stored copy', expected: rec.sha256, found: sha256, severity: 'error' });
+      const verdict = verifyEntry(entry, { size: virtualSize, sha256: trimmed ? rec.sha256 : sha256, pcheck });
+      const expectStored = trimmed ? rec.storedSha256 : rec.sha256;
+      if (trimmed && size !== rec.storedSize) {
+        verdict.problems.push({ check: 'stored size', expected: String(rec.storedSize), found: String(size), severity: 'error' });
         verdict.status = 'error';
       }
-      self.postMessage({ type: 'file', key, result: { ...verdict, size, sha256, pcheck: pcheck && summarizeP(pcheck) } });
+      if (sha256 !== expectStored) {
+        verdict.problems.push({ check: 'stored copy', expected: expectStored, found: sha256, severity: 'error' });
+        verdict.status = 'error';
+      }
+      self.postMessage({ type: 'file', key, result: { ...verdict, size: virtualSize, storedSize: size, sha256: trimmed ? rec.sha256 : sha256, pcheck: pcheck && summarizeP(pcheck), trimmed } });
     } catch (e) {
       if (e instanceof Cancelled) throw e;
       self.postMessage({ type: 'file', key, result: { status: 'error', problems: [{ check: 'read', expected: 'readable', found: describeStorageError(e), severity: 'error' }] } });
     } finally {
       if (ah) try { ah.close(); } catch {}
-      progress.finishFile(entry.size);
+      progress.finishFile(storedOf(entry));
     }
   }
 }

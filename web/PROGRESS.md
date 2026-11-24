@@ -160,6 +160,39 @@ At 60 fps a frame is 16.7 ms. Async-mode cold reads therefore cost a noticeable 
      - `unmount()` releases the handles even when its flush fails.
    - Three Node tests added (found in review, not in the field).
 
+## Trimmed storage (2026-11-24)
+
+The import now stores only what the game can read of each archive (README "Trimmed archives", plan §1.2): **1,438,959,206 of 2,053,257,367 bytes (70.1 %)**.
+
+**Built:**
+- `lib/ptrim.js`: the search-order model and the offset map;
+- each archive's lookup role in `lib/manifest.js`;
+- the worker writes only the kept ranges, while still hashing the whole source;
+- `vfs.js` maps reads onto the stored copy and counts reads of dropped bytes;
+- the status check, the mount and the re-hash understand trimmed records;
+- the page shows the bytes it will store;
+- `tests/dev-import.html` imports in search order;
+- `tools/check-trim.mjs`.
+
+**Verified:**
+
+| What | How | Result |
+|---|---|---|
+| Model against the Python version (`port-work/tools/archive_reads.py`) | `tools/check-trim.mjs` on the real files | Same readable entries and bytes for all 14 archives |
+| Model against real reads | 45 file-access traces of the recompiled game (`MBR_FILE_TRACE`: every input script, idle, Arcade, Story), replayed by `check-trim.mjs` | All 21,077 archive reads and music views lie in the kept ranges |
+| Node tests | `node --test web/tests/node/` | 57 pass (10 new: model rules, offset map, reads of trimmed copies in both modes, refused mounts) |
+| Browser tests | `node web/tests/run-browser.mjs chrome firefox --bench=0` | 19 pass in each (3 new: a trimmed import through the real worker, with re-hash and a copy trimmed against another archive; 997-byte chunks, stored bytes compared exactly; one file at a time) |
+| Real import, Chrome 158 headless | `recompiler/tools/webrun.mjs import` into a cleared profile | 16 files in 20.6 s; 1,438,959,206 bytes stored, as planned |
+| The game on the trimmed import, Chrome | `recompiler/tools/web_check.sh chrome jspi --headless` | Title 1,300/1,300 frames, scripted match 7,672/7,672, replay 8,715/8,715 (and 4,634/4,634 against the reference playback), match with sound 8,785/8,785 with the audio capture byte-identical; 10 archives trimmed and 0 reads of dropped bytes in every run |
+| Real import and the game, Firefox 161 headless | the same two commands with `--browser firefox` / `firefox` | 16 files in 20.4 s, 1,438,959,206 bytes stored; the same four runs identical to native (audio capture byte-identical), 0 reads of dropped bytes |
+
+**Not verified:**
+- Safari: neither the browser tests nor a real import with trimming were run there.
+- A real import through the page's folder picker, as opposed to the developer import.
+- The re-hash on the real trimmed import (only on the synthetic set).
+- Trimmed reads in sync mode (a Worker host) on real OPFS: only against the Node stand-in. The game page uses async mode.
+- The opening movie in a paced run on the trimmed import. `MBOP.mpg` is stored whole, so nothing about it changed.
+
 ## Not verified
 
 - **The native pickers and drag and drop, operated by a person.** The real import used Playwright's directory upload into the `webkitdirectory` input, which is the same code as a person picking a folder from `FileList` onward. Nobody clicked through a real `showDirectoryPicker()` dialog or the Firefox or Safari folder dialogs, or dropped folders.
@@ -204,6 +237,6 @@ At 60 fps a frame is 16.7 ms. Async-mode cold reads therefore cost a noticeable 
   - sync Worker: use `readSync()`, and call `flush()` at frame boundaries.
 
   Either way, map `VfsError.win32` onto `SetLastError`, and turn the `open()` flags into CreateFileA dispositions.
-- **Plan §1.2 open question** (which base-game entries ReACT reads). If the Phase 0 trace shows a small subset, the manifest could mark `data0x.p` as partially needed. The import itself would not change.
+- **Plan §1.2 question, answered and acted on** (which base-game entries ReACT reads). The import now stores only what the game can read; see "Trimmed storage" above.
 - **Manual pass** (README §8) in Firefox and Safari with the native folder dialogs and drag and drop, and one with a nearly full disk, to see the quota message.
 - **Opening movie.** `MBOP.mpg` is imported and verified but unused. Transcoding it is Phase 7.

@@ -17,6 +17,8 @@ Claims are tagged **[V]** (verified: address, file offset or command output give
 
 *Added 2026-11-23 from four parallel work sessions (merged into `main`; each has its own detailed record): the "2026-11-23" bullets in §2.2 and §2.5, the texture-conversion and pixel-centre changes in §4.3 and §8, the §8 x87 row's last sentence, and the 2026-11-23 progress notes for Phases 0–3 in §5. The records are `recompiler/PROGRESS-graphics.md`, `recompiler/PROGRESS-lifter-tests.md`, `port-work/PROGRESS-oracle.md` and `web/PROGRESS.md`; where this plan and a record disagree, the record is newer.*
 
+*Added 2026-11-24 (not independently re-checked): the "Which entries the game can read" answer in §1.2, including trimmed storage, and the §8 storage row.*
+
 ---
 
 ## 0. Summary
@@ -83,7 +85,26 @@ All 14 archives were extracted with the Appendix A recipe and listed with the Ap
 
 Loose paths the exe also opens **[V]** (strings): `.\cfg.cfg`, `.\app.cfg`, `.\_ex.cfg`, `_Path.dat`, `.\replay\*.RPD` / `vs%02d_%01d.rpd`, `.\data\%s.dat|.cpf|.wmt|_c.txt|_win.txt`, `.\bg\bg%02d.dat`, `.\grp\…\*.bmp`, `.\effect\*.wav`, `.\story\…`. Many of these probably resolve inside the `.p` archives **[A]**. An access trace in Phase 0 settles it.
 
-**Open question:** which base-game `data0x.p` entries ReACT actually reads. If it is a small subset, the import step can skip most of the 562 MB **[A]**.
+**Which entries the game can read (answered 2026-11-24).** The question was which base-game `data0x.p` entries ReACT reads. It is answered from the code and checked with traced runs; `port-work/tools/archive_reads.py` holds the model and does the mapping.
+- **The lookup [V].** `FUN_0043db20` registers the archives in two tables.
+  - **General table (15 slots):** slot 1 `00ft.p`, 2 `07.p`, 3–9 `00.p`–`06.p`, 11 `data02.p`, 12 `data01.p`.
+  - **BGM table (5 slots):** slot 2 `10.p`, slot 4 `data00.p`. Only `FUN_00453c20` searches it, for `.\bgm\%02d.mp3`.
+  - **Search rule:** every general lookup (`FUN_00407800` through the per-archive read `FUN_0042db20`, `FUN_00438ca0`, `FUN_00438cd0`) searches from slot 0 up and takes the first archive holding the name. A zero-size hit counts as not found, but no archive has a zero-size entry. Names are compared by their last path component, case-insensitively (`CharUpperA` + `_strcmpi`).
+  - **So:** an entry can never be read if an archive searched earlier has the same name. The base archives are searched last.
+- **data03.p [V].** It is never opened. `FUN_00445e20` only checks with `GetFileAttributesA` that `data00`–`03.p` and `MBOP.mpg` exist, and shows "not installed" if one is missing.
+- **MBOP.mpg.** The opening movie's back end (`recompiler/runtime/movie_plmpeg.c`) plays it, so it is needed whole. The traces below do not show this, because unattended runs never open the movie decoder.
+- **Never readable [V]:** 614,405,484 bytes of archive entries (30 % of the import set).
+  - Base game: 291,567,833 B, of which `data03.p` is 138,791,886, `data01.p` 103,251,661, `data00.p` 32,834,470 and `data02.p` 16,689,816.
+  - ReACT's own archives: 322,837,651 B, mostly `01.p` (274,987,136 B of character data that the English patch's `07.p`/`00ft.p` replace).
+  - With only readable entries, archive tables, `MBOP.mpg` and `mbr.exe`, the import would be 1,438,851,883 B instead of 2,053,257,367. As built it is 1,438,959,206 B, because it also keeps 107,323 B of music lead-ins (below).
+- **Read in practice [V].** 43 traced runs of the recompiled build, with sound emulated so sounds and BGM load:
+  - **Runs:** every input script in `port-work/scripts/` (VS COM and VS HUMAN matches, replay playback, menus, and `trace_arcade.txt` / `trace_story.txt` for one Arcade and one Story run) plus 40,000 idle frames, all made with `port-work/tools/trace_reads.sh`.
+  - **Check:** no read fell outside the readable set.
+  - **Base game:** 11 BGM tracks from `data00.p` (50 MB), 13 sounds and voices from `data01.p` (1.2 MB), and 18 story backgrounds, faces and text-window images from `data02.p` (3.5 MB, Story and Arcade mode).
+  - **The rest is not exercised, not proven unused.** These are the remaining readable base entries: character portraits and win voices, old stage files, endings and story text.
+    - Some fit name formats in the exe and are probably read by other characters, stages or story routes: the win voices (`.\effect\win_voice\%s_win%02d.wav`), effect voices (`.\effect\%s%02d.wav`) and story backgrounds (`.\story\bg\bg%02d.bmp`).
+    - The base portraits (`SEL_ARC`, `CUT_ARC_1`, `WIN_ARC01` and the like) do not fit the exe's `sel_%s_0_s`, `cut_%s%02d_%0d` and `win_%s%02d_%0d` formats. Whether any name the game builds, including names from its data files, reaches them was not determined.
+- **What the import saves (built 2026-11-24).** No archive can be left out as a file: `data00`–`02.p` and every ReACT archive are opened at start-up, and `data03.p` must exist. So the import stores each archive with the never-readable entries removed (`data03.p` keeps only its table), and `web/lib/vfs.js` maps reads onto the shorter copy. The music archives also keep the 64 KB before each kept track, because `FUN_0041a1a0` maps music from a 64 KB-aligned offset. Stored: 1,438,959,206 of 2,053,257,367 B (70.1 %). How it works, and what was checked, is in `web/README.md` ("Trimmed archives") and `web/PROGRESS.md`.
 
 ---
 
@@ -659,7 +680,7 @@ Effort figures are rough, for one experienced engineer **[A]**.
 | Loader threads may rely on true parallelism (e.g. the main thread spins on a flag without yielding) | Deadlock under cooperative fibers | Treat `Sleep`, `WaitFor*`, `PeekMessage` and the limiter as yield points; if needed, run a loader to completion inside `CreateThread`; Worker fallback |
 | Asyncify overhead or size | Frame drops on browsers without JSPI (Safari before 27) | Restrict instrumentation to the call graph that reaches yield points; JSPI where available; Worker fallback |
 | HLE enumeration answers (display modes, devices, Z-buffer and texture formats) differ from a real driver | The game picks a path the HLE doesn't implement, or a different pixel format from the reference | Offer what the Phase 0 trace shows being selected; unimplemented slots trap with their name |
-| ~2 GB of OPFS storage | Quota prompts or eviction on some browsers | Import only files the Phase 0 trace shows are read; request `navigator.storage.persist()`; show usage |
+| ~1.44 GB of OPFS storage (2.05 GB picked) | Quota prompts or eviction on some browsers | What the game can never read is not stored (§1.2); request `navigator.storage.persist()`; show usage |
 | Encoded entry bodies (`.EX3`, `.TXT`) | None for the port (the game decodes them); only matters for tools | Decompile the reader if tools are ever needed |
 | Opening movie codec (MPEG-4 via DirectShow); subtitled file location unknown | Missing intro | Skip in v1; transcode to H.264/WebM at import later |
 | GPU differences (point sampling, half-texel offsets of D3D7 pixel centers) | Blurry or misaligned sprites | Add +0.5 to the D3D position before converting to GL coordinates (D3D samples pixel *i* at *i*, GL at *i* + 0.5; the opposite sign shifts everything by a pixel). Done 2026-11-23: start-up frames are pixel-identical to the reference |

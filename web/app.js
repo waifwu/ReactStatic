@@ -75,7 +75,11 @@ function rowsFromVerify(v) {
   rows = new Map();
   for (const f of v.files) {
     let detail = problemText(f.problems);
-    if (!detail && f.record) detail = `SHA-256 ${f.record.sha256.slice(0, 16)}…` + (f.record.pcheck ? `, ${f.record.pcheck.count} archive entries` : '');
+    if (!detail && f.record) {
+      detail = `SHA-256 ${f.record.sha256.slice(0, 16)}…` + (f.record.pcheck ? `, ${f.record.pcheck.count} archive entries` : '');
+      // A trimmed copy: only what the game can read is stored (lib/ptrim.js).
+      if (f.record.segments) detail += `; stored ${f.record.storedSize.toLocaleString('en-US')} B (${f.record.readable} entries the game can read)`;
+    }
     rows.set(f.key, { status: f.status, detail });
   }
 }
@@ -113,7 +117,7 @@ function updatePickSummary() {
   const p = lastPlan;
   const parts = [`${candidates.length} files picked`];
   if (p) {
-    parts.push(`${p.copy.length} to copy (${fmtBytes(p.copyBytes)})`);
+    parts.push(`${p.copy.length} to copy (${fmtBytes(p.copyBytes)}${p.storeBytes < p.copyBytes ? `; ${fmtBytes(p.storeBytes)} will be stored` : ''})`);
     if (p.skip.length) parts.push(`${p.skip.length} already imported`);
     if (p.missing.length) parts.push(`${p.missing.length} still missing`);
     if (p.ignored) parts.push(`${p.ignored} other files ignored`);
@@ -166,8 +170,8 @@ async function runImport({ chunkSize } = {}) {
   lastPlan = plan;
   if (!plan.copy.length) { setMessage('Nothing to copy.'); return { cancelled: false, results: new Map() }; }
   const s = await storageInfo();
-  if (s.quota != null && s.usage != null && s.quota - s.usage < plan.copyBytes) {
-    setMessage(`Warning: the browser reports ${fmtBytes(s.quota - s.usage)} free for this site but ${fmtBytes(plan.copyBytes)} is needed. The import may stop with a storage error.`, 'error');
+  if (s.quota != null && s.usage != null && s.quota - s.usage < plan.storeBytes) {
+    setMessage(`Warning: the browser reports ${fmtBytes(s.quota - s.usage)} free for this site but ${fmtBytes(plan.storeBytes)} is needed. The import may stop with a storage error.`, 'error');
   } else setMessage('');
   if (s.canPersist && !s.persisted) requestPersistence().then(refreshStorage).catch(() => {});
   $('progress').hidden = false;
@@ -193,7 +197,7 @@ async function runImport({ chunkSize } = {}) {
   await refresh();
   if (res.error) setMessage(`Import stopped: ${res.error.message}`, 'error');
   else if (res.cancelled) setMessage('Import cancelled. Files that finished are kept; the interrupted one was removed and will be copied again next time.');
-  else if (lastVerify && lastVerify.complete) setMessage(`All files are imported and checked (${res.seconds.toFixed(1)} s).`, 'ok');
+  else if (lastVerify && lastVerify.complete) setMessage(`All files are imported and checked (${res.seconds.toFixed(1)} s; ${fmtBytes(lastVerify.storedBytes)} stored).`, 'ok');
   else {
     const bad = [...res.results.entries()].filter(([, r]) => r.status === 'error');
     setMessage(bad.length ? `Import finished with problems: ${bad.map(([k, r]) => `${k} (${problemText(r.problems)})`).join('; ')}` : 'Import finished; some files are still missing (see the table).', 'error');

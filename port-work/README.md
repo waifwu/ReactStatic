@@ -17,6 +17,8 @@ This is the working folder for Phase 0 of `../BROWSER_PORT_PLAN.md`. It holds a 
 | `tools/survey_dumps.py` | Byte-level survey of paired whole-`.data` dumps: what changes, what differs, constant-delta (ID) test, nearest Ghidra symbol |
 | `tools/build_stateset.py` | Drafts state-set ranges and masks from surveys |
 | `tools/stateset/` | **The oracle state set** (`stateset.txt`) and its evidence (`README.md`) |
+| `tools/archive_reads.py` | Which `.p` entries the game can ever read (its archive search order, statically) and which a set of runs did read, from `MBR_FILE_TRACE` traces of the recompiled build |
+| `tools/trace_reads.sh` | Runs the recompiled build once per input script (plus an idle run), sound on, with a file-access trace each, for `archive_reads.py` |
 | `tools/play_twice.sh`, `diff_mem.py`, `analyze_dumps.py` | Earlier tools: two playbacks of a slot, byte diff of two dumps, recording/playback ID analysis |
 | `scripts/` | Input scripts (`press`/`down`/`up`/`dump`/`dumpmem`/`waitfor`/`guard`/`exit`). `scripts/oracle/` holds the generated record and playback scripts of the oracle replays |
 | `replays/` | Archived replays: `.rpd` files, recording and playback logs, `compare_*.txt` results (index in `PROGRESS-oracle.md`) |

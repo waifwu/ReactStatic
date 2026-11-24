@@ -161,3 +161,16 @@ export async function checkPArchive(readAt, fileSize, opts = {}) {
   if (opts.names) res.table = table;
   return res;
 }
+
+/**
+ * The decoded table (names included) of an archive whose header and table pass the
+ * self-check against `fileSize`, or null. `readAt(offset, length)` may return a
+ * promise. Used to plan trimmed storage (lib/ptrim.js), which needs every table.
+ */
+export async function readCheckedTable(readAt, fileSize) {
+  if (fileSize < P_HEADER_SIZE) return null;
+  const count = pEntryCount(await readAt(0, P_HEADER_SIZE));
+  if (count > pMaxCount(fileSize)) return null;
+  const table = decodePTable(await readAt(0, pTableBytes(count)));
+  return checkPTable(table, fileSize).ok ? table : null;
+}

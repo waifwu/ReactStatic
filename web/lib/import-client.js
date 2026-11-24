@@ -4,7 +4,8 @@
 // and the browser tests both call these functions.
 
 import { MANIFEST, matchCandidates, verifyEntry, diffStored, entryKey, GAME_DIR } from './manifest.js';
-import { checkPArchive } from './pfile.js';
+import { checkPArchive, readCheckedTable } from './pfile.js';
+import { trimPlan, coverageProblems } from './ptrim.js';
 import { DEFAULT_ROOT, getRoot, getDir, readState, listTree, removeIfExists, describeStorageError } from './opfs.js';
 
 // ---------------------------------------------------------------- candidates
@@ -71,13 +72,38 @@ async function toFile(ref) {
   return typeof ref.getFile === 'function' ? ref.getFile() : ref;
 }
 
+// ---------------------------------------------------------------- trimming
+
+const fileReader = (file) => async (o, l) => new Uint8Array(await file.slice(o, o + l).arrayBuffer());
+
+/**
+ * lib/ptrim.js trimPlan for the archives with a lookup role. sources: Map(key ->
+ * { file, size }) where `size` is the size the game sees (a trimmed stored copy
+ * still holds its header and table at the original offsets). Archives without a
+ * source count as empty.
+ */
+async function planFor(manifest, sources) {
+  const archives = [];
+  for (const e of manifest) {
+    if (e.kind !== 'p' || !e.lookup) continue;
+    const src = sources.get(entryKey(e));
+    let table = null;
+    if (src) try { table = await readCheckedTable(fileReader(src.file), src.size); } catch { table = null; }
+    archives.push({ key: entryKey(e), lookup: e.lookup, table, size: src ? src.size : e.size });
+  }
+  return trimPlan(archives);
+}
+
 // ---------------------------------------------------------------- status
 
 /**
  * What is stored, judged against the manifest without re-hashing: completion
  * record present and not failed, stored size equal to the record and the
- * manifest, and (for .p files) the table self-check re-run on the stored copy.
- * Returns { files: [{ entry, key, status: 'ok'|'warning'|'error'|'missing', problems, record }], extra: [path], complete }.
+ * manifest, (for .p files) the table self-check re-run on the stored copy, and
+ * for trimmed copies that they still hold everything the game can read given the
+ * other archives stored now (lib/ptrim.js coverageProblems).
+ * Returns { files: [{ entry, key, status: 'ok'|'warning'|'error'|'missing', problems, record }],
+ *           extra: [path], complete, storedBytes }.
  */
 export async function quickVerify({ root: rootName = DEFAULT_ROOT, manifest = MANIFEST } = {}) {
   const root = await getRoot(rootName);
@@ -87,10 +113,13 @@ export async function quickVerify({ root: rootName = DEFAULT_ROOT, manifest = MA
   const { present, extra } = diffStored(manifest, stored);
   const byKey = new Map(present.map((p) => [entryKey(p.entry), p.stored]));
   const files = [];
+  const sources = new Map();
+  let storedBytes = 0;
   for (const entry of manifest) {
     const key = entryKey(entry);
     const rec = state.files[key];
     const s = byKey.get(key);
+    if (s) storedBytes += s.size;
     if (!rec) {
       files.push({ entry, key, status: 'missing', problems: s ? [{ check: 'present', expected: 'completed import', found: `incomplete copy (${s.size} bytes, no completion record)`, severity: 'error' }] : [], record: null });
       continue;
@@ -99,29 +128,46 @@ export async function quickVerify({ root: rootName = DEFAULT_ROOT, manifest = MA
       files.push({ entry, key, status: 'error', problems: [{ check: 'present', expected: 'stored file', found: 'completion record exists but the file is gone', severity: 'error' }], record: rec });
       continue;
     }
+    // A trimmed copy (rec.segments) is shorter than the file the game sees (rec.size).
+    const vsize = rec.segments ? rec.size : s.size;
+    const expectStored = rec.storedSize ?? rec.size;
     let pcheck;
     if (entry.kind === 'p') {
       const file = await s.handle.getFile();
-      pcheck = await checkPArchive(async (o, l) => new Uint8Array(await file.slice(o, o + l).arrayBuffer()), file.size);
+      pcheck = await checkPArchive(fileReader(file), vsize);
+      if (expectStored === s.size) sources.set(key, { file, size: vsize });
     }
-    const v = verifyEntry(entry, { size: s.size, sha256: rec.sha256, pcheck });
-    if (rec.size !== s.size) {
-      v.problems.push({ check: 'stored size', expected: String(rec.size), found: String(s.size), severity: 'error' });
+    const v = verifyEntry(entry, { size: vsize, sha256: rec.sha256, pcheck });
+    if (expectStored !== s.size) {
+      v.problems.push({ check: 'stored size', expected: String(expectStored), found: String(s.size), severity: 'error' });
       v.status = 'error';
     }
     files.push({ entry, key, status: v.status, problems: v.problems, record: rec });
   }
+  // Trimmed copies must hold every entry the game can read with the archives stored now.
+  const roles = manifest.filter((e) => e.kind === 'p' && e.lookup);
+  if (roles.length && roles.every((e) => sources.has(entryKey(e)))) {
+    const plan = await planFor(manifest, sources);
+    const segs = new Map(files.filter((f) => f.record && f.record.segments).map((f) => [f.key, f.record.segments]));
+    for (const { key, missing } of coverageProblems(plan, segs)) {
+      const f = files.find((x) => x.key === key);
+      f.problems.push({ check: 'trimmed copy', expected: 'every entry the game can read', found: `bytes ${missing[0]}-${missing[1]} were left out because an archive searched before it, as imported then, had those names; import this file again`, severity: 'error' });
+      f.status = 'error';
+    }
+  }
   const extraPaths = extra.map((x) => `${x.dir}/${x.name}`);
-  return { files, extra: extraPaths, complete: files.every((f) => f.status === 'ok' || f.status === 'warning') };
+  return { files, extra: extraPaths, complete: files.every((f) => f.status === 'ok' || f.status === 'warning'), storedBytes };
 }
 
 // ---------------------------------------------------------------- import
 
 /**
  * Plan: which manifest entries to copy from which candidate, which are already
- * done (skipped), which are missing or wrong. Pure apart from reading state.
+ * done (skipped), which are missing or wrong. Pure apart from reading state and the
+ * archive tables. copyBytes is what will be read, storeBytes what will be stored
+ * (smaller when archives are trimmed; trim: false stores every file whole).
  */
-export async function planImport(candidates, { root = DEFAULT_ROOT, manifest = MANIFEST, force = false } = {}) {
+export async function planImport(candidates, { root = DEFAULT_ROOT, manifest = MANIFEST, force = false, trim = true } = {}) {
   const { matches, ignored } = matchCandidates(manifest, candidates);
   const status = await quickVerify({ root, manifest });
   const done = new Map(status.files.filter((f) => f.status === 'ok' || f.status === 'warning').map((f) => [f.key, f]));
@@ -134,6 +180,22 @@ export async function planImport(candidates, { root = DEFAULT_ROOT, manifest = M
     else plan.missing.push({ key, entry: m.entry });
   }
   plan.copyBytes = plan.copy.reduce((s, c) => s + c.entry.size, 0);
+  plan.manifest = manifest;
+  plan.trim = trim;
+  plan.storeBytes = plan.copyBytes;
+  if (trim && plan.copy.some((c) => c.entry.lookup)) {
+    // Same inputs as the worker will use: the picked files, else the stored copies.
+    const sources = new Map();
+    for (const c of plan.copy) sources.set(c.key, { file: await toFile(c.candidate.ref), size: c.entry.size });
+    for (const f of status.files) {
+      if (sources.has(f.key) || !f.record || (f.status !== 'ok' && f.status !== 'warning')) continue;
+      const dir = await getDir(await getRoot(root), [GAME_DIR, f.entry.dir]);
+      const fh = dir && (await dir.getFileHandle(f.entry.name).catch(() => null));
+      if (fh) sources.set(f.key, { file: await fh.getFile(), size: f.record.size });
+    }
+    const tp = await planFor(manifest, sources);
+    plan.storeBytes = plan.copy.reduce((s, c) => s + (tp.has(c.key) ? tp.get(c.key).storedSize : c.entry.size), 0);
+  }
   return plan;
 }
 
@@ -159,7 +221,7 @@ export function startImport(plan, { root = DEFAULT_ROOT, chunkSize, onProgress, 
         }
       };
       w.onerror = (e) => { if (!worker) w.terminate(); resolve({ cancelled: false, error: { name: 'WorkerError', message: e.message || 'import worker failed to start' }, results }); };
-      w.postMessage({ type: 'import', root, jobs, chunkSize });
+      w.postMessage({ type: 'import', root, jobs, chunkSize, manifest: plan.manifest && plan.manifest.map((e) => ({ ...e })), trim: plan.trim !== false });
     });
   })();
   return { promise, cancel: () => w.postMessage({ type: 'cancel' }), worker: w };

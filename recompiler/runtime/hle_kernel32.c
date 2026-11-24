@@ -52,11 +52,31 @@ static Handle *handle_get(uint32_t h)
 }
 
 /* ------------------------------------------------------------------ files (backend: hle_file.h) */
+/* MBR_FILE_TRACE=path: one tab-separated line per file access, complete for the whole run
+ * (the call log stops logging repeated calls after the start-up frames). Fields:
+ *   FRAME open  GUEST_PATH ACCESS ok|err=N      FRAME attr GUEST_PATH ok|missing
+ *   FRAME read  GUEST_PATH OFFSET BYTES_READ    FRAME view GUEST_PATH OFFSET SIZE
+ *   FRAME find  PATTERN    MATCHES
+ * ../port-work/tools/archive_reads.py maps the reads to .p archive entries. */
+static FILE *file_trace(void)
+{
+    static int init;
+    static FILE *f;
+    if (!init) {
+        init = 1;
+        const char *p = getenv("MBR_FILE_TRACE");
+        if (p && *p && !(f = fopen(p, "w"))) hle_log("MBR_FILE_TRACE: cannot write %s\n", p);
+    }
+    return f;
+}
+#define FTRACE(...) do { FILE *ft_ = file_trace(); if (ft_) { fprintf(ft_, "%u\t", hle_frame_number()); fprintf(ft_, __VA_ARGS__); } } while (0)
+
 static uint32_t k_CreateFileA(HleCtx *c)
 {
     char where[1100];
     uint32_t err = 0;
     int fd = hf_open(gstr(ARG(0)), ARG(1), ARG(4), &err, where, sizeof where);
+    FTRACE("open\t%s\t%08x\t%s%.0u\n", gstr(ARG(0)), ARG(1), fd < 0 ? "err=" : "ok", fd < 0 ? err : 0);
     if (fd < 0) { SETERR(err); return 0xFFFFFFFFu; }
     uint32_t h = handle_new(H_FILE);
     Handle *p = handle_get(h);
@@ -73,7 +93,10 @@ static uint32_t k_ReadFile(HleCtx *c)
     Handle *p = handle_get(ARG(0));
     uint32_t buf = ARG(1), n = ARG(2), pread_ = ARG(3);
     if (!p || p->fd < 0) { SETERR(6); return 0; }
+    uint64_t at = 0;
+    if (file_trace()) hf_seek(p->fd, 0, 1, &at);
     uint32_t done = hf_read(p->fd, buf, n);
+    FTRACE("read\t%s\t%llu\t%u\n", p->gpath, (unsigned long long)at, done);
     if (pread_) wr32(pread_, done);
     static int log_reads = -1; /* MBR_LOG_READS=1: one line per read with a checksum of the data, to compare file backends */
     if (log_reads < 0) log_reads = getenv("MBR_LOG_READS") != NULL;
@@ -138,7 +161,9 @@ static uint32_t k_CloseHandle(HleCtx *c)
 static uint32_t k_GetFileAttributesA(HleCtx *c)
 {
     uint32_t attr;
-    if (hf_attributes(gstr(ARG(0)), &attr) != 0) {
+    int missing = hf_attributes(gstr(ARG(0)), &attr) != 0;
+    FTRACE("attr\t%s\t%s\n", gstr(ARG(0)), missing ? "missing" : "ok");
+    if (missing) {
         SETERR(2);
         return 0xFFFFFFFFu;
     }
@@ -188,6 +213,7 @@ static uint32_t k_FindFirstFileA(HleCtx *c)
     finds[slot].pos = 0;
     finds[slot].n = hf_find(gstr(ARG(0)), &finds[slot].e);
     hle_log("  FindFirstFileA: %d match(es)\n", finds[slot].n);
+    FTRACE("find\t%s\t%d\n", gstr(ARG(0)), finds[slot].n);
     if (finds[slot].n <= 0) {
         free(finds[slot].e);
         finds[slot].e = NULL;
@@ -364,6 +390,7 @@ static uint32_t k_MapViewOfFile(HleCtx *c)
     if (hf_seek(fd, off, 0, &pos) == 0) got = hf_read(fd, mem, size);
     hf_close(fd);
     hle_log("  view of %s: offset %08x, %u bytes at %08x (%u read)\n", p->gpath, off, size, mem, got);
+    FTRACE("view\t%s\t%u\t%u\n", p->gpath, off, got);
     if (got != size) { hle_arena_free(mem); SETERR(30); return 0; }
     return mem;
 }

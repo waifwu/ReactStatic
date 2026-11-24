@@ -1,0 +1,279 @@
+# Trace aid (tools/trace_reads.sh): Arcade Mode (main menu item 1), pick the default character, then press N every 40 frames.
+1250 press N 4          # title -> main menu
++80 press DOWN 4
++40 press N 4          # open the item
++90 dump
++60 press N 4          # pick
++60 press N 4          # mode
++60 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++40 press N 4
++1 dump
++60 exit

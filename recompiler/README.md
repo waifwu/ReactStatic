@@ -254,6 +254,7 @@ Checks: `node ../web/tools/check-settings-files.mjs RUNS` compares the web codec
 | `MBR_WATCH` | | Up to 8 `ADDR:SIZE` values logged as extra `frames.log` columns (as `MBPROBE_WATCH`), e.g. `0x88babc:4,0xa47354:1` (replay tick, round index) |
 | `MBR_DUMPMEM`, `MBR_DUMPMEM_AT` | | Dump `ADDR:LEN[,ADDR:LEN]` of game memory to `mem_FRAME_ADDR.bin` at these frames, without changing the script's timing |
 | `MBR_LOG_BIGALLOC` | | Print every `HeapAlloc` of 64 KB or more with its address range (debugging heap placement) |
+| `MBR_FILE_TRACE` | | Write every file open, read (with its offset), file-mapping view, `GetFileAttributesA` and `FindFirstFileA` to this file, one tab-separated line each, for the whole run. `../port-work/tools/archive_reads.py` maps the reads to `.p` archive entries and `../port-work/tools/trace_reads.sh` runs every input script with it |
 | `MBR_EPOCH` | | Pin the wall clock to this Unix time plus the guest clock. The game seeds its RNG from the date, so this, with a fresh `MBR_OVERLAY`, makes runs repeat exactly |
 | `MBR_LOG_FRAMES` | `3` | Log every HLE call until this frame, then each entry point only for its first `MBR_LOG_REPEAT` (20) calls |
 | `MBR_LOG_WINDOW` | | `A-B`: log frames A..B in full again, including every draw's state |
