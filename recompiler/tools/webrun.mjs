@@ -24,6 +24,8 @@
 //                        with a fresh overlay sees (default: the game folder; --no-seed: none)
 //   --keep-user          do not empty the user area first, and write it back to OPFS afterwards
 //   --replays DIR        extra .rpd files to put in replay\ (repeatable)
+//   --key FRAME:CODE[:HOLD]  a real KeyboardEvent (e.g. 1250:KeyN:6) through the page's keyboard
+//                        path, held for HOLD frames (default 6); needs --paced (repeatable)
 // Common options:
 //   --browser B          chrome (default), firefox, safari
 //   --headless           chrome/firefox without a window (software or no vsync: not for timing)
@@ -47,7 +49,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const RECOMP = resolve(HERE, '..');
 const argv = process.argv.slice(2);
 const cmd = argv[0] && !argv[0].startsWith('--') ? argv.shift() : 'run';
-const multi = { env: [], replays: [] };
+const multi = { env: [], replays: [], key: [] };
 const opt = {};
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
@@ -98,6 +100,11 @@ if (cmd === 'run') {
     for (const f of ['cfg.cfg', 'app.cfg', '_Path.dat', '_ex.cfg']) if (existsSync(join(seedDir, f))) seedFile(f, join(seedDir, f));
     const rp = join(seedDir, 'replay');
     if (existsSync(rp)) for (const f of readdirSync(rp).sort()) if (/\.rpd$/i.test(f)) seedFile(`replay\\${f}`, join(rp, f));
+  }
+  cfg.keys = [];
+  for (const k of multi.key) {
+    const [frame, code, hold] = k.split(':');
+    cfg.keys.push({ frame: Number(frame), code, down: true }, { frame: Number(frame) + Number(hold || 6), code, down: false });
   }
   for (const d of multi.replays) for (const f of readdirSync(d).sort()) if (/\.rpd$/i.test(f)) seedFile(`replay\\${f}`, join(resolve(d), f));
 }
@@ -202,6 +209,7 @@ console.log(`stop: ${s.stop ? s.stop.why : '(none)'}; exit code ${s.exitCode}; f
 if (s.stop) console.log(`  HLE calls ${s.stop.calls}, unknown-target traps ${s.stop.traps}, unimplemented imports ${s.stop.unimplemented}`);
 const t = s.timing;
 console.log(`  mount ${t.mountMs.toFixed(0)} ms, build load ${t.buildLoadMs.toFixed(0)} ms, first frame at ${t.firstFrameMs === null ? '-' : t.firstFrameMs.toFixed(0)} ms, run ${(t.runMs / 1000).toFixed(2)} s (${(s.frames * 1000 / t.runMs).toFixed(1)} fps overall)`);
+if (s.memory) console.log(`  memory: ${s.memory.totalMiB} MiB wasm memory; non-zero pages: guest ${s.memory.guestMiB.toFixed(1)} MiB (highest address ${s.memory.highestGuestAddress.toString(16)}), host ${s.memory.hostMiB.toFixed(1)} MiB`);
 console.log(`  reads: ${s.reads.readsSync} from cache, ${s.reads.readsAsync} awaited (${s.reads.readWaitMs.toFixed(0)} ms suspended), ${(s.reads.bytesRead / 1048576).toFixed(1)} MiB; fiber switches ${s.fibers}`);
 console.log(`results in ${outDir} (${seconds.toFixed(1)} s)`);
 process.exit(s.exitCode === 0 ? 0 : 1);

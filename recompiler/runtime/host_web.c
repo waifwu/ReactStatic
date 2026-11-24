@@ -47,6 +47,7 @@ EM_JS(void, js_host_keyboard, (uint8_t *keys, uint8_t *quit), {
         ArrowLeft: 0xCB, ArrowRight: 0xCD, End: 0xCF, ArrowDown: 0xD0, PageDown: 0xD1, Insert: 0xD2, Delete: 0xD3
     };
     const host = Module.mbr;
+    if (!keys) return; /* unattended runs take input from the script only */
     const onKey = (down) => (e) => {
         const k = dik[e.code];
         if (k === undefined || e.metaKey) return;
@@ -69,6 +70,11 @@ EM_JS(void, js_host_keyboard, (uint8_t *keys, uint8_t *quit), {
         window.removeEventListener('blur', release);
     };
 });
+
+/* the page reads the wasm memory for its statistics; hand it over without relying on
+ * which views this Emscripten version exports on Module */
+EM_JS(void, js_host_ready, (int unused), { Module.mbr.heap = HEAPU8; });
+static int HEAPU8_dummy(void) { return 0; }
 
 int host_init(int w, int h)
 {
@@ -97,7 +103,8 @@ int host_init(int w, int h)
         return -1;
     }
     emscripten_webgl_make_context_current(ctx);
-    if (!hc.headless) js_host_keyboard(keys, &quit_req); /* unattended runs take input from the script only */
+    js_host_ready(HEAPU8_dummy());
+    js_host_keyboard(hc.headless ? NULL : keys, &quit_req);
     return 0;
 }
 

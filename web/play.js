@@ -18,6 +18,8 @@
 //   resetUser  true: empty the user area first (a fresh "overlay")
 //   report     URL prefix; every output file and a summary are POSTed there
 //   persist    false: do not write the user area back to OPFS when the run ends
+//   keys       [{ frame, code, down }] KeyboardEvents dispatched at those frames (tests the
+//              real keyboard path; scripts in env.MBR_INPUT bypass it)
 
 import { mountGameFs } from './lib/vfs.js';
 import { hasJspi, installJspi } from './lib/jspi.js';
@@ -83,6 +85,22 @@ function makeHost(fs, cfg) {
     onStop(why, ok, calls, traps, unimplemented) { host.stop = { why, ok, calls, traps, unimplemented }; },
   };
   return host;
+}
+
+// Memory actually used: 64 KiB pages of the wasm memory that hold anything but zeros,
+// below and above the guest/host boundary. Untouched pages cost nothing on a 64-bit OS.
+function touchedPages(buffer, boundary) {
+  const words = new Uint32Array(buffer, 0, buffer.byteLength >>> 2);
+  const pageWords = 16384;
+  let guest = 0, host = 0, highest = 0;
+  for (let p = 0; p * pageWords < words.length; p++) {
+    const end = Math.min(words.length, (p + 1) * pageWords);
+    let used = false;
+    for (let i = p * pageWords; i < end; i++) if (words[i] !== 0) { used = true; break; }
+    if (!used) continue;
+    if (p * 65536 < boundary) { guest++; highest = p; } else host++;
+  }
+  return { guestMiB: guest / 16, hostMiB: host / 16, highestGuestAddress: (highest + 1) * 65536, totalMiB: buffer.byteLength / 1048576 };
 }
 
 function glRenderer() {
@@ -216,7 +234,7 @@ async function main() {
   const finishRun = (code) => { if (exitCode === null) { exitCode = code; resolveExit(); } };
   const thrown = (e) => {
     if (e && e.name === 'ExitStatus') { finishRun(e.status); return; }
-    stderr.push(`fatal: ${e && e.stack || e}`);
+    stderr.push(`fatal: ${e && e.name ? `${e.name}: ${e.message}\n` : ''}${e && e.stack || e}`);
     finishRun(136);
   };
   window.addEventListener('error', (e) => thrown(e.error || e.message));
@@ -262,7 +280,15 @@ async function main() {
   timing.toStartMs = tStart - t0;
   let firstFrame = null;
   const onFrame = host.onFrame;
-  host.onFrame = (frame, presented, t) => { if (firstFrame === null) { firstFrame = t; $('canvas').focus(); } onFrame(frame, presented, t); };
+  const keys = (cfg.keys || []).slice().sort((a, b) => a.frame - b.frame);
+  host.onFrame = (frame, presented, t) => {
+    if (firstFrame === null) { firstFrame = t; $('canvas').focus(); }
+    while (keys.length && keys[0].frame <= frame) {
+      const k = keys.shift();
+      window.dispatchEvent(new KeyboardEvent(k.down ? 'keydown' : 'keyup', { code: k.code, bubbles: true, cancelable: true }));
+    }
+    onFrame(frame, presented, t);
+  };
   try {
     const r = Module._mbr_main(); // a promise in the JSPI build; in the Asyncify build it returns at the first suspension
     if (r && typeof r.then === 'function') r.catch(thrown);
@@ -284,6 +310,7 @@ async function main() {
     crossOriginIsolated: self.crossOriginIsolated === true,
     devicePixelRatio: window.devicePixelRatio,
     visibility: document.visibilityState,
+    memory: cfg.collect && host.heap ? touchedPages(host.heap.buffer, 0x30000000) : null,
   };
   const ok = exitCode === 0;
   status(ok ? `Stopped: ${host.stop ? host.stop.why : 'exit'}` : 'Stopped with an error');
