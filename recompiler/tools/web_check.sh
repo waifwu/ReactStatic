@@ -12,6 +12,8 @@
 #           REPLAY, with the oracle's full state set hashed every frame
 #   play5   port-work/scripts/play_replay_slot5.txt: playback of the reference-recorded
 #           replay VS04, hashed as the reference playback was
+#   snd5    the rec5 script with sound on (MBR_SOUND=1): the mixed output (MBR_SOUND_CAPTURE)
+#           and sound.log must be identical to native byte for byte, frames.log row for row
 #
 # All runs are unpaced on the virtual clock with MBR_EPOCH pinned, so native and browser
 # runs must agree frame for frame. Native baselines go to out/check/native (made once;
@@ -41,8 +43,10 @@ echo "== native baselines"
 native title MBR_EXIT_AT=1300 MBR_DUMP_AT=$DUMPS &
 native rec5 MBR_INPUT=$R/scripts/vs_com_record5.txt MBR_HASH=3 MBR_STATESET=$R/tools/stateset/stateset.txt MBR_WATCH=0x88babc:4,0xa47354:1 &
 native play5 MBR_INPUT=$R/scripts/play_replay_slot5.txt MBR_HASH=3 MBR_HASH_RANGES=$RANGES MBR_HASH_MASK=$MASK &
+native snd5 MBR_INPUT=$R/scripts/vs_com_record5.txt MBR_HASH=3 MBR_STATESET=$R/tools/stateset/stateset.txt MBR_WATCH=0x88babc:4,0xa47354:1 \
+    MBR_SOUND=1 MBR_SOUND_CAPTURE=out/check/native/snd5/capture.wav MBR_SOUND_LOG=1 &
 wait
-for n in title rec5 play5; do echo "  $n: $(head -1 out/check/native/$n/stderr.txt)"; done
+for n in title rec5 play5 snd5; do echo "  $n: $(head -1 out/check/native/$n/stderr.txt)"; done
 
 web() { # name, webrun options...
     local name=$1; shift
@@ -68,3 +72,10 @@ web play5 --input $R/scripts/play_replay_slot5.txt --env MBR_HASH=3 --env MBR_HA
 python3 tools/frames_equal.py out/check/native/play5/frames/frames.log $W-play5/frames/frames.log | sed 's/^/  /'
 echo "  against the reference playback (port-work/replays/vs04_seed5/playback_A):"
 python3 $R/tools/compare_hashes.py --segments 0,1 --scenes 1 $R/replays/vs04_seed5/playback_A/frames.log $W-play5/frames/frames.log | tail -5 | sed 's/^/    /'
+
+echo "== scripted match with sound on (snd5) in $browser ($mode)"
+web snd5 --input $R/scripts/vs_com_record5.txt --stateset $R/tools/stateset/stateset.txt --env MBR_HASH=3 --env MBR_WATCH=0x88babc:4,0xa47354:1 \
+    --env MBR_SOUND=1 --env MBR_SOUND_CAPTURE=/out/capture.wav --env MBR_SOUND_LOG=1
+python3 tools/frames_equal.py out/check/native/snd5/frames/frames.log $W-snd5/frames/frames.log | sed 's/^/  /'
+if cmp -s out/check/native/snd5/capture.wav $W-snd5/capture.wav; then echo "  capture: identical ($(wc -c < $W-snd5/capture.wav | tr -d ' ') bytes)"; else echo "  capture: DIFFERENT"; fi
+if cmp -s out/check/native/snd5/frames/sound.log $W-snd5/frames/sound.log; then echo "  sound.log: identical"; else echo "  sound.log: DIFFERENT"; fi

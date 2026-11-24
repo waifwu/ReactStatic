@@ -81,6 +81,12 @@ static uint32_t arena_peak_bytes, arena_bytes;
 /* options */
 static int opt_out = -1;        /* MBR_SOUND_OUT: open the host device (paced runs) */
 static int host_open;
+static int64_t spec_frames;     /* MBR_SOUND_AHEAD: speculative mix beyond the committed one */
+static int spec_dirty = 1;
+static int64_t spec_end;
+static unsigned long n_respec;
+static unsigned long long n_spec_frames;
+#define SPEC_DIRTY() (spec_dirty = 1)
 static FILE *cap;               /* MBR_SOUND_CAPTURE */
 static unsigned long long cap_frames;
 static FILE *slog;              /* MBR_SOUND_LOG: sound.log next to frames.log */
@@ -137,10 +143,14 @@ static void open_outputs(void)
     opt_out = v && *v ? *v == '1' : !hle_clock_is_virtual();
     if (opt_out) {
         v = getenv("MBR_SOUND_LATENCY");
-        double target = (v && *v ? atof(v) : 60.0) / 1000.0;
-        host_open = host_audio_open(SND_RATE, target) == 0;
-        hle_log("  sound output: %s (FIFO target %.0f ms)\n", host_open ? "host audio device" : "none (device failed)",
-                target * 1000);
+        const char *latv = v;
+        double lat = v && *v ? atof(v) / 1000.0 : 0; /* 0: the host's default (30 ms natively, the page's own in the browser) */
+        v = getenv("MBR_SOUND_AHEAD");
+        spec_frames = (int64_t)((v && *v ? atof(v) : 300.0) / 1000.0 * SND_RATE);
+        host_open = host_audio_open(SND_RATE, lat) == 0;
+        hle_log("  sound output: %s (device behind the mix: %s, speculation %.0f ms ahead)\n",
+                host_open ? "host audio device" : "none (device failed)", lat > 0 ? latv : "the host's default",
+                spec_frames * 1000.0 / SND_RATE);
     }
 }
 
@@ -233,6 +243,7 @@ static void fire_stop(Buf *b)
 static void buf_destroy(Buf *b)
 {
     b->playing = 0;
+    SPEC_DIRTY();
     if (b->mem) hle_arena_free(b->mem);
     arena_bytes -= b->size;
     free(b->fresh);
@@ -338,7 +349,75 @@ static void render(int n)
         fwrite(outb, 4, (size_t)n, cap); /* little-endian hosts only (arm64, x86, wasm) */
         cap_frames += (unsigned long long)n;
     }
-    if (host_open) host_audio_push(outb, n);
+    if (host_open) host_audio_write(mix_pos, outb, n);
+}
+
+/* ---- speculation (paced runs with a host device): the mix continued `spec_frames` beyond
+ * the committed position from a copy of the voices, without side effects (no events, no
+ * state). While the game changes nothing audible it is exactly what the committed mix will
+ * produce, so the device can play it through a main-thread stall. Any audible change
+ * (Play, Stop, SetCurrentPosition, SetVolume, a buffer created or destroyed) starts it
+ * again from the committed position. */
+static struct { int i; uint64_t pos; } sv[MAX_BUF];
+static int nsv;
+static int16_t specb[2 * CHUNK];
+
+static int mix_spec(const Buf *b, uint64_t *ppos, int n) /* 0 once a one-shot buffer has ended */
+{
+    const uint8_t *base = (const uint8_t *)G2H(b->mem);
+    uint64_t pos = *ppos;
+    for (int i = 0; i < n; i++) {
+        uint32_t idx = (uint32_t)(pos >> 32);
+        uint32_t frac = (uint32_t)(pos >> 16) & 0xFFFFu;
+        int32_t l, r;
+        fetch(b, base, idx, &l, &r);
+        if (frac) {
+            uint32_t nx = idx + 1 < b->nframes ? idx + 1 : (b->looping ? 0 : idx);
+            int32_t l1, r1;
+            fetch(b, base, nx, &l1, &r1);
+            l += (int32_t)(((int64_t)(l1 - l) * frac) >> 16);
+            r += (int32_t)(((int64_t)(r1 - r) * frac) >> 16);
+        }
+        acc[2 * i] += (int32_t)(((int64_t)l * b->gain) >> 16);
+        acc[2 * i + 1] += (int32_t)(((int64_t)r * b->gain) >> 16);
+        pos += b->step;
+        if ((uint32_t)(pos >> 32) >= b->nframes) {
+            if (!b->looping) { *ppos = pos; return 0; }
+            pos -= (uint64_t)b->nframes << 32;
+        }
+    }
+    *ppos = pos;
+    return 1;
+}
+
+static void speculate(void)
+{
+    if (!host_open || spec_frames <= 0) return;
+    if (spec_dirty || spec_end < mix_pos) {
+        nsv = 0;
+        for (int i = 0; i < nbufs; i++)
+            if (bufs[i].used && bufs[i].playing && !bufs[i].primary && bufs[i].nframes) {
+                sv[nsv].i = i;
+                sv[nsv++].pos = bufs[i].pos;
+            }
+        spec_end = mix_pos;
+        spec_dirty = 0;
+        n_respec++;
+    }
+    int64_t horizon = mix_pos + spec_frames;
+    while (spec_end < horizon) {
+        int n = horizon - spec_end > CHUNK ? CHUNK : (int)(horizon - spec_end);
+        memset(acc, 0, sizeof(int32_t) * 2u * (size_t)n);
+        for (int k = 0; k < nsv; k++)
+            if (sv[k].i >= 0 && !mix_spec(&bufs[sv[k].i], &sv[k].pos, n)) sv[k].i = -1;
+        for (int i = 0; i < 2 * n; i++) {
+            int32_t v = acc[i];
+            specb[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+        }
+        host_audio_write(spec_end, specb, n);
+        spec_end += n;
+        n_spec_frames += (unsigned long long)n;
+    }
 }
 
 void snd_advance(void)
@@ -349,6 +428,10 @@ void snd_advance(void)
         int n = target - mix_pos > CHUNK ? CHUNK : (int)(target - mix_pos);
         render(n);
         mix_pos += n;
+    }
+    if (host_open) {
+        host_audio_commit(mix_pos);
+        speculate();
     }
 }
 
@@ -509,6 +592,7 @@ static uint32_t dsb_Play(HleCtx *c)
     }
     b->playing = 1;
     b->looping = (flags & DSBPLAY_LOOPING) != 0;
+    SPEC_DIRTY();
     if (b->fresh) b->cur_block = 0xFFFFFFFFu;
     return DS_OK;
 }
@@ -521,6 +605,7 @@ static uint32_t dsb_SetCurrentPosition(HleCtx *c)
     snd_advance();
     b->pos = (uint64_t)(p / b->align) << 32;
     if (b->fresh) b->cur_block = 0xFFFFFFFFu;
+    SPEC_DIRTY();
     return DS_OK;
 }
 
@@ -543,6 +628,7 @@ static uint32_t dsb_SetVolume(HleCtx *c)
     if (b->vol != v) SLOG("%u %lld volume %ld %08x %d\n", hle_frame_number(), (long long)mix_pos, (long)(b - bufs), b->where, v);
     b->vol = v;
     buf_set_gain(b);
+    SPEC_DIRTY();
     return DS_OK;
 }
 
@@ -556,6 +642,7 @@ static uint32_t dsb_Stop(HleCtx *c)
              (uint32_t)(b->pos >> 32) * b->align);
     }
     b->playing = 0;
+    SPEC_DIRTY();
     fire_stop(b); /* as Wine: every Stop signals the DSBPN_OFFSETSTOP events */
     return DS_OK;
 }
@@ -723,6 +810,7 @@ static uint32_t ds_CreateSoundBuffer(HleCtx *c)
     buf_set_gain(b);
     b->obj = com_new(&cls_dsb, 4);
     wr32(com_extra(b->obj), (uint32_t)i);
+    SPEC_DIRTY();
     wr32(ppb, b->obj);
     n_create++;
     if (hle_log_verbose() || n_create <= 40)
@@ -744,6 +832,7 @@ static uint32_t ds_Release(HleCtx *c)
         snd_advance();
         hle_log("  DirectSound released: the mixer stops\n");
         for (int i = 0; i < nbufs; i++) bufs[i].playing = 0;
+        SPEC_DIRTY();
         live = 0;
         ds_obj = 0;
         com_free(self);
@@ -825,11 +914,17 @@ void snd_report(FILE *f)
     if (host_open) {
         HostAudioStats s;
         host_audio_stats(&s);
-        fprintf(f, "    host output: %lu callbacks, %lu underruns, %llu frames out, %llu silent, %llu dropped; FIFO %.1f..%.1f ms "
-                   "(mean %.1f, target %.0f); device buffer %.1f ms; drift ratio %.5f..%.5f\n",
-                s.callbacks, s.underruns, s.frames_out, s.frames_silence, s.frames_dropped, s.fifo_min * 1000, s.fifo_max * 1000,
-                s.callbacks ? s.fifo_sum / (double)s.callbacks * 1000 : 0.0, s.target * 1000, s.device_buffer * 1000, s.ratio_min,
-                s.ratio_max);
+        fprintf(f, "    host output: %lu callbacks, %lu with an underrun (%llu frames of silence), %llu frames skipped after "
+                   "stalls, %llu held while ahead; device behind the mix %.1f..%.1f ms (mean %.1f, target %.0f), least written ahead %.1f ms; "
+                   "device buffer %.1f ms; drift ratio %.5f..%.5f; %lu speculations, %.1f s speculated\n",
+                s.callbacks, s.underruns, s.frames_silence, s.frames_late, s.frames_held, s.lag_min * 1000, s.lag_max * 1000,
+                s.callbacks ? s.lag_sum / (double)s.callbacks * 1000 : 0.0, s.latency * 1000, s.ahead_min * 1000,
+                s.device_buffer * 1000, s.ratio_min, s.ratio_max, n_respec, (double)n_spec_frames / SND_RATE);
+        if (s.n_underrun_at) {
+            fprintf(f, "    first underruns at (s after the device opened):");
+            for (int i = 0; i < s.n_underrun_at; i++) fprintf(f, " %.2f", s.underrun_at[i]);
+            fprintf(f, "\n");
+        }
     }
     if (cap) fprintf(f, "    capture: %llu frames\n", cap_frames);
     hle_arena_report(f);
