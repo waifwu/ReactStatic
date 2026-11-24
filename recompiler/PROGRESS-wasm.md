@@ -17,7 +17,7 @@ Everything below was measured on 2026-11-23 on one machine: Apple M2 (8 cores), 
 | Native build still passes `make title`; lifter suite passes | **Done.** `make title`: frames 60–900 identical, 1,200 2 pixels by 1 level (unchanged). Native `frames.log` of both scripted runs identical to the logs taken before any change. `make -C tests`: PASS, 326,875 inputs, 0 failures |
 | README documents the wasm build; this file; everything committed; nothing generated tracked | Done |
 
-One thing in the task could not be done as written: **Emscripten was not installed, and the question whether to install it got no answer during the session.** The build was made with the Emscripten 3.1.39 that Unity's WebGL build support had already put on this machine, run from a private copy of its library cache (`tools/unity_emcc.sh`); nothing was installed or downloaded, and nothing was written into Unity's folder. See "Toolchain".
+**Toolchain:** Emscripten was not installed when the work started. Until the user approved `brew install emscripten` (7.0.1, through the coordinating session), the build was made with the Emscripten 3.1.39 that Unity's WebGL build support had put on this machine. Every check in this file passed with both compilers; the numbers are for 7.0.1 unless marked. See "Toolchain".
 
 ## What was built
 
@@ -36,6 +36,7 @@ One thing in the task could not be done as written: **Emscripten was not install
 | `../web/play.html`, `play.js`, `lib/jspi.js` | The game page and the JSPI wrapping |
 | `../web/tools/serve.mjs` | Maps `/build/` to `recompiler/out/web/`, streams files, `.wasm` type, request hook |
 | `../web/tests/dev-import.html` | Import (or clear) without a folder picker, for the harness |
+| `../web/README.md` | Section 9: the game page and how it uses `vfs.js` |
 | `tools/webrun.mjs`, `web_check.sh`, `wasm_node.mjs`, `unity_emcc.sh` | Unattended browser runs, the browser-vs-native check, the Node runner, the toolchain wrapper |
 | `tools/frames_equal.py`, `frame_stats.py` | Row-for-row `frames.log` comparison; frame-time statistics |
 
@@ -129,7 +130,7 @@ The gate in §4.4 also asks for "≤ 1 frame of added input-to-photon latency". 
 
 ### 6. The page
 
-`web/play.html` + `play.js`. It mounts the files, picks the build, starts the game, and reports how the run ended. Messages checked in a browser: files not imported (lists the missing files, links to the import page); build missing (TBD-MISSING). It also shows the last lines of the runtime's output when the game stops with an error (for example an exe whose SHA-256 does not match the generated code).
+`web/play.html` + `play.js`. It mounts the files, picks the build, starts the game, and reports how the run ended. Messages checked in a browser: files not imported (lists the missing files, links to the import page); build missing (names the file and gives the two `make` commands and the server command). Both were triggered on purpose through the harness (`--build` with a missing name; a second origin, port 8643, with nothing imported). When the game stops with an error the page also shows the last 25 lines of the runtime's output; the case of an exe whose SHA-256 does not match the generated code goes that way but was not tried.
 
 ## Verification
 
@@ -145,13 +146,15 @@ The gate in §4.4 also asks for "≤ 1 frame of added input-to-photon latency". 
 | `play5` `frames.log` vs native | 8,715 of 8,715 | 8,715 of 8,715 | 8,715 of 8,715 |
 | `play5` vs the reference playback (battle frames) | 4,634 of 4,634 | 4,634 of 4,634 | 4,634 of 4,634 |
 
-Every cell is the same for the JSPI and the Asyncify build. Chrome and Firefox ran headless for these (both still used the GPU: the renderer string is recorded with every run); Safari ran in a normal window.
+Every cell is the same for the JSPI and the Asyncify build, and the whole table was produced twice: once with Emscripten 3.1.39 and once with 7.0.1. Chrome and Firefox ran headless for these (both still used the GPU: the renderer string is recorded with every run); Safari ran in a normal window.
+
+One Safari run (7.0.1, Asyncify, scripted match) did not finish: its last progress report was frame 6,360 at 97 frames per second, against about 780 normally, and nothing came after it for 15 minutes. The run after it reported `visibility hidden` (the Safari window was covered) and finished at 487 frames per second; with the window visible it finished at 783 and matched native on 7,672 of 7,672 frames. Safari slows down a covered tab, and this one apparently stopped it altogether **[A]**: nothing in the page or the runtime could be seen from outside, because Safari's console is not captured.
 
 Other checks:
 
 - **wasm without a browser:** the Node variant (`make wasm-node`, native file backend) run to the first `DirectDrawCreateEx` makes the same 254 HLE calls, and its call log is identical to the native one line for line (583 lines).
 - **Whole call log in the browser:** for the title run, the browser's HLE log (62,430 calls with arguments and return values) differs from the native one only in the two lines that name the GL renderer.
-- **Real keyboard path:** TBD-KEYS
+- **Real keyboard path:** a Chrome run with the keyboard on (`MBR_HEADLESS=0`, unpaced) and real `KeyboardEvent`s dispatched on the window at frames 1,250 (`KeyN`), 1,330 and 1,350 (`ArrowDown`), 1,390 (`KeyN`) and 1,450 (`ArrowDown`), each held 6 frames, against a native run with the same presses in a script: title → main menu → VS Mode → VS submenu with VS COM selected. `frames.log` with the full state set hashed on every frame: **1,500 of 1,500 identical**, and the dump at frame 1,499 is pixel-identical. So `KeyboardEvent.code` → DIK, the key table and its timing relative to the game's keyboard poll agree with the script path.
 - **Paced playback:** TBD-PACED-HASH
 
 ## Frame rate
@@ -173,10 +176,12 @@ TBD-STARTUP
 3. **The game divides by a clock difference at start-up** (refresh-rate measurement: `WaitForVerticalBlank`, `QueryPerformanceCounter`, twice, around `0x40d4f0`; the HLE's `WaitForVerticalBlank` returns at once). With the browser's coarsened `performance.now()` both readings could be equal: 3 of the first 4 paced browser runs stopped with "divide error" before the first frame. The browser's real-time guest clock now advances at least 100 ns per query. Natively the clock has nanosecond resolution and the virtual clock already advanced per query, so neither was affected. A truer fix is a `WaitForVerticalBlank` that waits.
 4. **My own bug, found by the comparison tooling:** the web file backend used `vfs.js` descriptors as table indices, and `vfs.js` never reuses a number, so the 254th `CreateFileA` failed. The game went on with unloaded data and trapped out of bounds 4 frames later. Found by diffing full call logs of the browser and native runs around the trap (`MBR_LOG_WINDOW`); fixed with a descriptor table.
 5. **Emscripten's runtime does not report the exit when a guest thread is still suspended.** It keeps its runtime alive while stacks are parked and then calls no `onExit`. With 3.1.39 the `ExitStatus` exception still arrived as an unhandled rejection; with 7.0.1's Asyncify build it is swallowed silently, and the first 7.0.1 Asyncify runs that ended with the loader thread alive were never seen to end (harness timeout at 900 s, the game had stopped at the script's last frame). The runtime now flushes its files and reports its own stop just before `exit()`, and the page ends the run on that report, whatever Emscripten does next.
+6. **Covered Safari windows.** See "Verification": an unpaced run in a covered Safari window slowed to an eighth of its speed and, once, stopped. Paced play is not affected in that way (it waits on `requestAnimationFrame`, which pauses in a hidden tab anyway), but a player who switches away will find the game paused, which is the intended behaviour.
+7. **Harness, not port:** a test Firefox killed at a time-out counts as a crashed start-up, and after three Firefox waits on a safe-mode prompt that a headless instance never answers; runs then time out with no page loaded at all. The test profile now disables that check, and the harness closes its browser when it is interrupted.
 
 ## Not done or not verified
 
-- **A current Emscripten.** See "Toolchain".
+- **Emscripten's own JSPI support** (`-sJSPI` in 7.0.1) was not tried; the page wraps the imports itself.
 - **Sound, gamepads, the settings page:** out of scope here. DirectSound still fails as in the audio-less reference.
 - **Input latency** was not measured.
 - **Displays other than 60 Hz** (the pacing rule for 120 Hz and odd rates is untested).
@@ -186,7 +191,7 @@ TBD-STARTUP
 - **Edge, mobile browsers, Windows, Linux.**
 - **Other replays and modes:** only the scripts named above ran in the browser. Arcade, story and the other replays are as untested there as natively.
 - **File times** and a second tab: two tabs of the game page share the user area without coordination (both mount in async mode; the last flush wins).
-- **A stray guest access** goes unnoticed in the wasm build (no page protection). A checked build (`-DRT_CHECKED_MEM`) would be a small addition.
+- **A stray guest access** goes unnoticed in the wasm build (no page protection). A debug build that range-checks every access in `GPTR()` would be a small addition.
 
 ## Plan and notes: things found wrong or worth changing
 
@@ -202,7 +207,7 @@ TBD-STARTUP
 
 ## Next steps
 
-1. **Rebuild with a current Emscripten** once one is installed, rerun `tools/web_check.sh` in the three browsers, and redo the size and speed numbers.
+1. **Run `tools/web_check.sh` after every runtime change**, in at least one browser: it takes about a minute and catches any divergence from native frame for frame.
 2. **Sound** (Phase 4): DirectSound on an AudioWorklet; the two BGM streamer fibers; `MapViewOfFile` as an awaited read (`vfs.prefetch`).
 3. **A person plays it:** a match by hand in each browser, then the settings page and gamepads (Phase 7).
 4. **Compact the guest layout** for small devices: regions from `0x02000000` and `VirtualAlloc` behind them would put `GUEST_TOP` near 400 MiB. It changes guest addresses, so it needs the native regression checks again.
