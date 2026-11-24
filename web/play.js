@@ -4,6 +4,9 @@
 // user's own mbr.exe and is never part of the repository; the static server maps it to
 // ./build/. This page is only the host: canvas, keyboard, files, and the run report.
 //
+// Stored settings from the settings page apply where no URL parameter says otherwise
+// (lib/settings-store.js), except in unattended runs.
+//
 // URL parameters:
 //   mode=jspi|asyncify   which build to load (default: jspi when the browser has it)
 //   build=NAME           load build/NAME.mjs instead (experiment builds)
@@ -31,6 +34,7 @@
 //              browser allows autoplay), muted, with this latency in ms
 
 import { mountGameFs } from './lib/vfs.js';
+import { pageSettings, holdGameLock } from './lib/settings-store.js';
 import { hasJspi, installJspi } from './lib/jspi.js';
 import { createAudioOutput } from './lib/audio.js';
 import { attachControls } from './lib/controls-host.js';
@@ -38,6 +42,7 @@ import { setupFullscreen } from './lib/fullscreen.js';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
+const prefs = pageSettings(params); // settings page + URL parameters (settings.html)
 
 // The game folder as the game sees it. The same strings as in the native build, so that
 // paths the game keeps in memory are identical in both.
@@ -57,7 +62,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 // ------------------------------------------------------------ canvas size
 function layoutCanvas() {
   const canvas = $('canvas');
-  const scale = params.get('scale') || 'fit';
+  const scale = prefs.scale;
   let w;
   if (scale === 'fit') {
     const availW = window.innerWidth - 16, availH = window.innerHeight - $('bar').offsetHeight - 24;
@@ -67,7 +72,7 @@ function layoutCanvas() {
   }
   canvas.style.width = `${w}px`;
   canvas.style.height = `${Math.round(w * 3 / 4)}px`;
-  canvas.style.imageRendering = params.get('smooth') === '1' ? 'auto' : 'pixelated';
+  canvas.style.imageRendering = prefs.smooth ? 'auto' : 'pixelated';
 }
 
 // ------------------------------------------------------------ host object for the runtime
@@ -249,6 +254,7 @@ async function main() {
     MBR_EXE: '/mbr.exe', MBR_GUEST_DIR: GUEST_DIR, MBR_OVERLAY: '/overlay',
     MBR_LOG: unattended ? '/out/hle.log' : '/dev/null', MBR_OUT: '/out/frames',
     ...(unattended ? {} : { MBR_FRAMES_LOG: '0' }),
+    ...prefs.env,
     ...cfg.env,
   };
   if (params.get('pace')) env.MBR_PACE = params.get('pace');
@@ -260,8 +266,9 @@ async function main() {
   const audioCfg = cfg.audio || {};
   const audio = createAudioOutput({
     workletUrl: new URL('./lib/audio-worklet.js', import.meta.url).href,
-    latency: Number(params.get('audioLatency') || audioCfg.latency || 40) / 1000,
+    latency: Number(params.get('audioLatency') || audioCfg.latency || prefs.audioLatency) / 1000,
     mute: params.get('mute') === '1' || !!audioCfg.mute,
+    volume: prefs.volume,
     onState: soundUi,
   });
   host.audio = audio;
@@ -301,6 +308,7 @@ async function main() {
   window.addEventListener('unhandledrejection', (e) => thrown(e.reason));
 
   status('Starting…');
+  holdGameLock(); // the settings page warns while the game runs (it writes its settings back)
   let Module;
   try {
     const arg = {

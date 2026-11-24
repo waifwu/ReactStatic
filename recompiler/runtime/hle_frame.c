@@ -15,6 +15,7 @@
  * Emscripten's in-memory file system and collects frames.log and the dumps from it. Only
  * the waiting differs (pace), because a browser frame ends by suspending the wasm stack. */
 #include "hle.h"
+#include "hle_launcher.h"
 #include "hle_gfx.h"
 #include "hle_sound.h"
 #include "hle_thread.h"
@@ -636,7 +637,7 @@ static void pace(int mode)
         host_breathe();
         return;
     }
-    host_frame_wait();
+    host_frame_wait(); /* paced to the launcher's game speed, 60 by default */
     thr_yield();
 }
 #else
@@ -646,7 +647,7 @@ static void pace(int mode)
 {
     const HostConfig *h = host_config();
     if (!h || !h->pace || mode == 0) return;
-    const double period = 1.0 / 60.0;
+    const double period = 1.0 / hle_game_rate(); /* the launcher's game speed, 60 by default */
     double now = host_now();
     if (next_deadline == 0 || now - next_deadline > 0.25) next_deadline = now; /* first frame or a long stall: resync */
     next_deadline += period;

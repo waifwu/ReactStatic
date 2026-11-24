@@ -194,6 +194,23 @@ tools/web_check.sh chrome jspi --headless
 - `tools/frame_stats.py out/webrun/<name> --scene 1` prints frame rate and frame-interval statistics for the battle frames of a run.
 - `make wasm-node` builds the same wasm with the native file backend for Node; `tools/wasm_node.mjs` runs it up to the first frame (there is no canvas), e.g. with `MBR_STOP_AT=DirectDrawCreateEx` to compare the call log with the native build's.
 
+## Launcher settings
+
+The original's launcher ("Startup Menu", dialog 101, and its "Detailed configuration", dialog 106) is answered by the HLE in place of a user ([`runtime/hle_launcher.c`](runtime/hle_launcher.c)); the full inventory, the file formats and how they were checked are in [`PROGRESS-settings.md`](PROGRESS-settings.md). In the browser, [`../web/settings.html`](../web/settings.html) edits the same choices.
+
+- **The choices come from `app.cfg`**, as in the original: the game loads it before the launcher and the dialog procedure sets its buttons from it, so video mode, colour depth, the six texture depths and "Problem evasion check" reach the game through its own code. With no `app.cfg` (or no `cfg.cfg`: either missing resets both) the game uses its first-start defaults.
+- **Full screen** in `app.cfg` is honoured: the game runs its own full-screen mode (see "Fullscreen"). With no `app.cfg` the original's first-start default of full screen becomes windowed, and `MBR_FULLSCREEN` / `MBR_COLOR_DEPTH` override the stored choice.
+- **Game speed** is not kept by the game from one start to the next (it resets it to 60 after loading `cfg.cfg`), so it is passed at every start: `MBR_GAME_SPEED=N` opens "Detailed configuration", types N into "Game speed (1-1000)" and confirms it, and the game's own code stores it. Real-time pacing and the virtual clock follow it (1/N s per frame).
+- Natively, put an `app.cfg` and `cfg.cfg` (from the settings page's export, a Windows install or an earlier run) in `MBR_OVERLAY` to start with them. The overlay falls back to `MBR_GAME_DIR`'s own files, so a fresh overlay over the Wine install is not a first start.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MBR_GAME_SPEED` | | The launcher's game speed, 1–1000 frames per second (the dialog clamps it); unset leaves it at 60 |
+| `MBR_LAUNCHER` | | Tests: comma-separated control IDs clicked in dialog 101 (e.g. `1002,1004`: windowed, 32-bit), as the probe's `MBPROBE_LAUNCHER` under Wine |
+| `MBR_LAUNCHER_DETAIL` | | Tests: control IDs clicked in dialog 106 (e.g. `1041,1053`), as `MBPROBE_DETAIL` |
+
+Checks: `node ../web/tools/check-settings-files.mjs RUNS` compares the web codec with config files the original wrote; `node ../web/tests/settings-page.mjs RUNS` drives the settings page in Chrome and compares what it writes ([`PROGRESS-settings.md`](PROGRESS-settings.md), "Verification", says how the reference runs are made).
+
 ## Environment variables (runtime)
 
 | Variable | Default | Meaning |

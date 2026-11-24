@@ -6,6 +6,7 @@
  * with JSPI or Asyncify (EM_ASYNC_JS covers both) and resume it from a browser callback.
  * Event handlers never call into wasm: they only write the key table in linear memory. */
 #include "host.h"
+#include "hle_launcher.h"
 
 #include <emscripten.h>
 #include "host_async.h"
@@ -132,9 +133,23 @@ void host_sleep(double s)
  * deadline keeps its own cadence (a 144 Hz display then shows frames after 3, 2, 3, ...
  * refreshes). A stall of more than 250 ms restarts the cadence instead of catching up.
  * rAF does not fire in a hidden tab, so the game pauses there. */
-MBR_ASYNC_JS(void, js_host_frame_wait, (void), {
+MBR_ASYNC_JS(void, js_host_frame_wait, (double period), {
     const P = Module.mbrPace || (Module.mbrPace = { last: 0 });
-    const period = 1000 / 60;
+    // A game speed above 60 (launcher, "Detailed configuration") can ask for more frames than
+    // the display refreshes: while behind its own cadence, a frame then only yields a turn of
+    // the event loop and does not wait for a refresh. At 60 this path is never taken.
+    if (period < 1000 / 60 - 0.5 && P.last !== 0) {
+        const now = performance.now();
+        if (now >= P.last + period && now - (P.last + period) <= 250) {
+            P.last += period;
+            await new Promise((resolve) => {
+                const ch = Module.mbrYieldChannel || (Module.mbrYieldChannel = new MessageChannel());
+                ch.port1.onmessage = () => resolve();
+                ch.port2.postMessage(0);
+            });
+            return;
+        }
+    }
     await new Promise((resolve) => {
         const tick = (ts) => {
             const target = P.last + period;
@@ -147,7 +162,8 @@ MBR_ASYNC_JS(void, js_host_frame_wait, (void), {
     });
 });
 
-void host_frame_wait(void) { js_host_frame_wait(); }
+/* the period follows the launcher's game speed (hle_launcher.h; 1/60 s unless changed) */
+void host_frame_wait(void) { js_host_frame_wait(1000.0 / hle_game_rate()); }
 
 /* A turn of the event loop without the 4 ms clamp of nested setTimeout(0) and without
  * requestAnimationFrame, which stops in a hidden or covered tab. */
