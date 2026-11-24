@@ -369,6 +369,7 @@ async function main() {
     visibility: document.visibilityState,
     memory: cfg.collect && host.heap ? touchedPages(host.heap.buffer, 0x30000000) : null,
     audio: audio.summary(),
+    display: fullscreen.gameState, // the game's display mode as last reported by the runtime (lib/fullscreen.js)
   };
   const ok = exitCode === 0;
   status(ok ? `Stopped: ${host.stop ? host.stop.why : 'exit'}` : 'Stopped with an error');

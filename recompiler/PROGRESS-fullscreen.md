@@ -91,10 +91,11 @@ The guest's state never depends on what the host does with its window.
 - **16-bit rendering.**
   - A 16-bit back buffer renders into a 16-bit GL target (`GL_RGB565`, or `GL_RGB5_A1` for 555; `gfx_target_new_fmt`). Draws, blends and readbacks then have 16-bit precision.
   - A `Lock`/`Unlock` round trip is lossless: the CPU copy and the target hold the same 5/6-bit values.
-  - With `D3DRENDERSTATE_DITHERENABLE` (the game sets it to 1) the shader adds a 4×4 ordered dither before the target rounds, and GL's own implementation-defined dithering is off for these targets. The same pixels then come out on every GPU: native and Chrome are identical.
+  - With `D3DRENDERSTATE_DITHERENABLE` (the game sets it to 1) the shader adds a 4×4 ordered dither before the target rounds, and GL's own implementation-defined dithering is off for these targets. The output then depends on GL's specified rounding only, not on a driver's dithering: native, Chrome and Firefox give identical pixels on this M2.
   - Hardware dithers after blending, while this dithers before it, so on blended draws the dither is scaled by the blend factor.
   - `MBR_DITHER=0` turns it off.
   - 32-bit targets go through exactly the code they did before: the shader's dither branch is off, and GL state is untouched.
+- **Surface memory.** Surfaces in the display's format reserve 4 bytes per pixel in the HLE's region allocator whatever the depth, so the display mode cannot move the game's own large heap blocks. See "State against windowed" below.
 - **Direct3D on an 8-bit surface.** `CreateDevice` returns `DDERR_INVALIDPIXELFORMAT`, though the game never gets that far.
 
 **Launcher (`hle_user32.c`).**
@@ -142,10 +143,10 @@ All runs are unpaced on the virtual clock with `MBR_EPOCH=1795000000`. "Windowed
 
 **Windowed is unchanged.** This compares the branch against the binary built from `main` before any change:
 - frame dumps 60–1200 are byte-identical;
-- the call log is identical apart from the run's own paths;
+- the call log is identical apart from the run's own paths and one new line from the launcher ("launcher: windowed, colour 16-bit");
 - the scripted VS COM match (`vs_com_record5.txt`, the oracle's full state set every frame) is 6,202 of 6,202 rows identical.
 
-This was repeated after the seed change. The existing checks pass unchanged on the branch:
+This was repeated after the seed change and after the allocation change (below). The existing checks pass unchanged on the branch, with the final build:
 
 | Check | Result |
 |---|---|
@@ -154,19 +155,35 @@ This was repeated after the seed change. The existing checks pass unchanged on t
 | `make title` | frames 60–900 identical to the reference screenshots; 1200 differs in 2 pixels by 1 level, as before |
 | `make -C tests` | 319,115 pass, 7,760 known, 0 fail |
 
+**Selecting the mode through `app.cfg`, with no variable set.**
+
+| Run | Result |
+|---|---|
+| native, overlay `app.cfg` +0 = 1, +4 = 16 | exclusive mode, 640×480 R5G6B5 |
+| Chrome, user area seeded with that `app.cfg` | the same; the page's run summary shows the runtime's report, `display: {exclusive: true, w: 640, h: 480, bpp: 16}` |
+| Chrome, empty user area (a fresh import) | "no app.cfg, so the default full screen becomes windowed"; `DDSCL_NORMAL`; no report to the page |
+
+**Teardown in full-screen mode.**
+- A paced run was ended by SIGTERM (SDL turns it into a quit).
+- The game's `WM_DESTROY` released the primary, and with it the chain, and the DirectDraw object.
+- 0 traps, `exit: WM_QUIT`; 99 of 103 surfaces freed by then.
+
 **Full-screen modes run with no stop.** Each of these reaches the end of its script with 0 traps and 0 unimplemented calls, natively and in Chrome (JSPI): 32-bit, 16-bit R5G6B5, and 16-bit X1R5G5B5 (`MBR_DISPLAY16=555`). The scripts are the title run to frame 1300, the VS COM match (7,672 frames) and replay VS04 (8,715 frames). 8-bit exits cleanly with code 1, as analysed above.
 
-**State against windowed** (frames_equal.py, full state set):
+**State against windowed** (frames_equal.py on the oracle's full state set, and `0xa47130:0x260` dumped at frames 2000 and 5000 in each mode):
 
-| Run | Rows identical | The only difference |
+| Run | State rows | The only differing bytes |
 |---|---|---|
-| VS COM match, 32-bit | 0 of 6,202 on piece `0xa47130`, every other piece identical | `0xa47148` = 1 (the full-screen flag) and `0xa4714c` = 32 (the depth): the app.cfg image |
-| VS COM match, 16-bit 565 and 555 | same | the flag, plus `0xa47330`, a pointer to a game buffer allocated after the two display-format system-memory surfaces. Those are half the size at 16 bits, so the region allocator places the buffer `0x90000` lower (`0x0a560020` vs `0x0a5f0020`) |
-| Replay VS04, 32-bit and 16-bit | same, 7,225 rows | as above |
+| VS COM match (6,202 rows) and replay VS04 (7,225 rows), 32-bit | every piece identical except `0xa47130` | `0xa47148` = 1 (the full-screen flag) and `0xa4714c` = 32 (the depth): `app.cfg`'s own image |
+| the same, 16-bit 565 and 16-bit 555 | the same | `0xa47148` = 1 only |
 
-- The differing bytes were found by dumping `0xa47130:0x260` at frames 2000 and 5000 in each mode.
 - Every player and actor piece is identical in every mode.
-- On Windows, DirectDraw also allocates system-memory surfaces in the process at the display format's size, so the pointer difference is plausibly the original's own **[A]**.
+- Renderer globals outside the state set necessarily differ, because the game records the mode: `0x64a5f4`, `0x64a600`, `0x64d4b4`, `0x64c688`, `0x64a604`.
+- **A layout bug found and fixed.** A first 16-bit run also differed in `0xa47330`, a pointer to a game buffer `0x90000` lower than windowed. `MBR_LOG_BIGALLOC` showed the shift from frame 0, at a `0x10f1be0`-byte block, before the game creates any display-format surface of its own.
+  - The cause was the HLE's CPU copy of the back buffer: 0xA0000 bytes of region at 16 bits instead of 0x130000. It comes from the same region allocator as the game's large blocks.
+  - On Windows the back buffer is in video memory, so the shift was an HLE artifact, not the original's.
+  - Surfaces in the display's format (the primary, the back buffer, surfaces created without a pixel format) now reserve 4 bytes per pixel whatever the depth, after which the pointer is identical.
+  - Windowed sizes are unchanged: those surfaces are 32-bit there.
 
 **Against the Wine reference.**
 - Replay VS04 matches the reference playback (`replays/vs04_seed5/playback_A`, player ranges and masks as in `web_check.sh`) on **4,634 of 4,634** battle frames in every mode: windowed, 32-bit, 16-bit 565 and 16-bit 555. In the browser this was measured for 32-bit.
@@ -196,8 +213,10 @@ What differs is colour precision and dithering, nothing else: the geometry and e
 - **Larger differences.** The rare differences above 8 levels are blended effects. At 16 bits each blend reads back a rounded destination, so stacked translucent layers drift further from the 32-bit result.
 
 **Native host fullscreen.**
-- `MBR_FULLSCREEN=1` with a window: the window went to desktop fullscreen when the game took exclusive mode. stderr said "host: fullscreen on (drawable 2940x1846)" on an M2 MacBook Air.
-- Alt+Enter, integer scaling and smooth scaling natively were not exercised by hand; their code is shared with the checked present path.
+Two short windowed runs took this Mac's screen for about 5 s each.
+- **Into fullscreen.** With `MBR_FULLSCREEN=1 MBR_INTEGER_SCALE=1 MBR_SMOOTH=1`, the window went to desktop fullscreen when the game took exclusive mode: "host: fullscreen on (drawable 2940x1846, a 640x480 frame at 510,203 1920x1440, bilinear)" on an M2 MacBook Air.
+- **Back out.** When the game left exclusive mode at its teardown, the window went back: "fullscreen off (drawable 1280x960 …)". The default aspect-fit gave 2461×1846.
+- **Never run:** Alt+Enter natively (it needs a real key press) and `MBR_HOST_FULLSCREEN=2`.
 
 **Browser host fullscreen.** `web/tests/fullscreen-cdp.mjs` drives `web/tests/browser/fullscreen.html` in Chrome over the DevTools protocol. That page is `lib/fullscreen.js` on a test-pattern canvas, with no game. CDP input carries user activation, so the Fullscreen API really grants fullscreen. The page needs focus, which the script emulates; without it Chrome answers "not granted". It checks:
 - the windowed layout, integer or fit;
@@ -211,6 +230,14 @@ What differs is colour precision and dithering, nothing else: the geometry and e
 - when the game leaves exclusive mode, the fullscreen it caused ends.
 
 All pass with `integer=1`, with the default, and with `smooth=1`.
+
+- **The headed run.** One run of the script with `--headed` opened a visible Chrome window. It did not go fullscreen: the page lacked focus, which is what led to the focus emulation.
+- **Escape over CDP proves little.** The script's synthetic key events never reach the browser's own Escape handling. That `escape=browser` (or Firefox, or Safari) leaves fullscreen at once was not observed.
+- **Tab switches** leaving fullscreen were not observed either.
+
+**Other browsers and scripts.**
+- In Firefox 160 (JSPI) the title dumps at 60–1200 and the canvas are pixel-identical to native, both windowed and 16-bit. So the shader change and the 16-bit targets give the same pixels in Chrome, Firefox and native GL on this M2. All three are Metal-backed here; other GPUs were not tried.
+- `menu_explore.txt` (2,850 frames: menus, replay browser, character select) runs in 16- and 32-bit full-screen mode with `frames.log` identical to windowed.
 
 **What was not automated, and what to try by hand.** A browser will not enter fullscreen without a real gesture. The Claude app's browser pane never grants it, and headless Chrome needs emulated focus, so these need a person:
 1. In Chrome, open `play.html`, click "Full screen (Alt+Enter)" or press Alt+Enter, and check the picture fills the screen at 4:3 with sharp pixels. Repeat with `?smooth=1` and `?integer=1`.

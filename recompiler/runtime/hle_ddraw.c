@@ -123,6 +123,7 @@ typedef struct Surf {
     int back;                     /* flip chain: the attached back buffer (front buffer only) */
     uint32_t back_obj;            /* its interface; the chain's own reference */
     int front;                    /* flip chain: the front buffer (back buffer only) */
+    int disp_fmt;                 /* in the display's format (primary, back buffer, no DDSD_PIXELFORMAT) */
 } Surf;
 #define MAX_SURF 8192
 static Surf surfs[MAX_SURF];
@@ -144,7 +145,13 @@ static int surf_of(uint32_t obj) { return obj ? (int)rd32(com_extra(obj)) : 0; }
 static void surf_alloc_mem(Surf *s)
 {
     if (s->mem) return;
-    s->mem = hle_heap_alloc(s->pitch * (uint32_t)s->h, 1);
+    /* A surface in the display's format reserves 4 bytes per pixel whatever the display depth.
+     * Its CPU copy comes from the same region allocator as the game's large heap blocks, and on
+     * Windows the back buffer is not in the process at all, so a 16-bit display mode must not
+     * move the game's own allocations (it moved one buffer by 0x90000 before). */
+    uint32_t n = s->pitch * (uint32_t)s->h;
+    if (s->disp_fmt && n < (uint32_t)s->w * 4u * (uint32_t)s->h) n = (uint32_t)s->w * 4u * (uint32_t)s->h;
+    s->mem = hle_heap_alloc(n, 1);
     if (!s->mem) hle_stop("guest heap exhausted (surface memory)");
 }
 
@@ -665,6 +672,7 @@ static uint32_t dd_CreateSurface(HleCtx *c)
     s->caps2 = caps2;
     if (caps & 0x200) { /* DDSCAPS_PRIMARYSURFACE */
         s->primary = 1;
+        s->disp_fmt = 1;
         s->w = disp.w;
         s->h = disp.h;
         s->pf = disp.pf;
@@ -678,6 +686,7 @@ static uint32_t dd_CreateSurface(HleCtx *c)
         s->w = (int)rd32(desc + 12);
         s->h = (int)rd32(desc + 8);
         s->pf = (dflags & 0x1000) ? pf_from_ddpf(desc + 72) : disp.pf;
+        s->disp_fmt = !(dflags & 0x1000);
         if (s->pf == PF_UNKNOWN) {
             char g[8] = { 0 };
             memcpy(g, G2H(desc + 72 + 8), 4);
@@ -726,6 +735,7 @@ static uint32_t dd_CreateSurface(HleCtx *c)
         b->caps = (s->caps & ~(0x200u | 0x20u | 0x8000u)) | 0x4u | 0x4000u | 0x10000000u;
         b->caps2 = s->caps2;
         b->front = si;
+        b->disp_fmt = 1;
         surf_alloc_mem(b);
         n_surf_created++;
         s->back = bi;

@@ -95,7 +95,7 @@ The game's own full-screen mode and host fullscreen. Findings, design and measur
   - With "full screen" in the launcher (`app.cfg` +0 = 1, +4 = 16 or 32), the game takes DirectDraw exclusive mode, sets a 640×480 display mode and renders into the back buffer of a flip chain. `hle_ddraw.c` implements that path.
   - 16-bit modes render at 16-bit precision (R5G6B5 GL targets, with the game's dither).
   - 8 bits is reachable only by hand-editing `app.cfg`, and the game then exits: no 3D device renders to 8 bits.
-  - Game state is identical to windowed except for `app.cfg`'s own bytes (and, at 16 bits, one heap pointer); replays match the reference playback in every mode.
+  - On the oracle's state set, game state is identical to windowed except for `app.cfg`'s own bytes. Replays match the reference playback in every mode.
 - **Choosing it.**
   - With no `app.cfg` the game starts windowed, as before; an `app.cfg` that says full screen is honoured.
   - `MBR_FULLSCREEN=0|1` and `MBR_COLOR_DEPTH=16|32` override the launcher.

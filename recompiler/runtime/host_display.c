@@ -52,9 +52,11 @@ static void set_fullscreen(int on)
     if (SDL_SetWindowFullscreen(w, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) != 0) return;
     is_fs = on;
     SDL_ShowCursor(on ? SDL_DISABLE : SDL_ENABLE); /* the original hides it too (ShowCursor(0) after Direct3D init) */
-    int dw, dh;
+    int dw, dh, x, y, pw, ph, lin;
     SDL_GL_GetDrawableSize(w, &dw, &dh);
-    fprintf(stderr, "host: fullscreen %s (drawable %dx%d)\n", on ? "on" : "off", dw, dh);
+    host_present_rect(640, 480, dw, dh, &x, &y, &pw, &ph, &lin);
+    fprintf(stderr, "host: fullscreen %s (drawable %dx%d, a 640x480 frame at %d,%d %dx%d, %s)\n", on ? "on" : "off", dw, dh,
+            x, y, pw, ph, lin ? "bilinear" : "nearest");
 }
 
 void host_display_game_mode(int exclusive, int w, int h, int bpp)
@@ -63,7 +65,9 @@ void host_display_game_mode(int exclusive, int w, int h, int bpp)
     opts();
     if (exclusive == game_exclusive) return;
     game_exclusive = exclusive;
-    if (opt_follow == 1) want = exclusive; /* applied at the next present: the window may not exist yet */
+    if (opt_follow != 1) return;
+    if (host_sdl_window()) set_fullscreen(exclusive);
+    else want = exclusive; /* the window does not exist yet: applied at the first present */
 }
 
 int host_display_event(const void *ev, uint8_t *keys)
@@ -96,8 +100,9 @@ void host_present_rect(int sw, int sh, int dw, int dh, int *x, int *y, int *w, i
 #if !defined(__EMSCRIPTEN__)
     if (want < 0 && opt_follow == 2 && !is_fs) want = 1, opt_follow = 1;
     if (want >= 0) {
-        set_fullscreen(want);
+        int on = want;
         want = -1;
+        set_fullscreen(on);
     }
 #endif
     int k = dw / sw < dh / sh ? dw / sw : dh / sh;

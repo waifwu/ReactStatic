@@ -387,7 +387,7 @@ void gfx_draw(int rt, const GfxState *s, int prim, const GfxVertex *v, int nv, c
     glUniform4i(u_misc, s->specular_enable, s->alphatest_enable, s->alphafunc, s->alpharef);
     int dither = t->fmt != GFX_FMT_RGBA8 && s->dither_enable ? (t->fmt == GFX_FMT_RGB565 ? 1 : 2) : 0;
     glUniform1i(u_dither, dither);
-    if (t->fmt != GFX_FMT_RGBA8) glDisable(GL_DITHER); /* only the shader's dither, the same on every GPU */
+    if (t->fmt != GFX_FMT_RGBA8) glDisable(GL_DITHER); /* only the shader's dither, not the driver's */
     glUniform4f(u_tfactor, (float)((s->tfactor >> 16) & 255) / 255.f, (float)((s->tfactor >> 8) & 255) / 255.f,
                 (float)(s->tfactor & 255) / 255.f, (float)(s->tfactor >> 24) / 255.f);
     if (s->blend_enable) {
