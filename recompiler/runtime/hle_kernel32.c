@@ -424,10 +424,12 @@ static uint32_t k_FlushFileBuffers(HleCtx *c) { (void)c; return 1; }
 /* One allocator for every heap handle: 8-byte header [size][capacity] before each
  * block, 8-byte aligned blocks, segregated free lists. */
 #define VA_LO 0x20000000u
-/* Large blocks. Windows' heap (and Wine's, which copies it) does not carve blocks of
- * 0x7F000 bytes or more out of the heap: each becomes its own 64 KB-aligned virtual
- * allocation, fresh (zeroed) pages, and HeapAlloc returns base + 0x20 (the 32-bit
- * HEAP_VIRTUAL_ALLOC_ENTRY header). The game stores pointers into such blocks in its
+/* Large blocks. Windows' heap (and Wine's, which copies it) does not carve large blocks
+ * out of the heap: each becomes its own 64 KB-aligned virtual allocation, fresh (zeroed)
+ * pages, and HeapAlloc returns base + 0x20 (the 32-bit HEAP_VIRTUAL_ALLOC_ENTRY header).
+ * The alignment and the +0x20 are seen in the reference's pointers (0x089b0020); the
+ * 0x7F000 threshold is recalled from Windows/Wine, not measured: every block involved
+ * here is 0xb3530 bytes or more. The game stores pointers into such blocks in its
  * actor structures (the per-character data loaded with malloc, +0x2b8..+0x2e3), so their
  * low 16 bits are fixed by this placement on Windows and Wine; a heap that packs them at
  * 8-byte granularity makes them depend on allocation history, and a recording and its

@@ -488,8 +488,9 @@ void rt_watch_check(uint32_t a)
     if (!g_mem) return;
     uint32_t v = rd32(RT_WATCH);
     if (!init || v != last) {
-        fprintf(stderr, "watch %08x: %08x -> %08x between entering %08x and entering %08x (fs %08x)\n", (uint32_t)RT_WATCH,
-                last, v, prev_fn, a, cpu.fs_base);
+        extern unsigned hle_frame_number(void);
+        fprintf(stderr, "watch %08x: %08x -> %08x between entering %08x and entering %08x (frame %u, fs %08x)\n",
+                (uint32_t)RT_WATCH, last, v, prev_fn, a, hle_frame_number(), cpu.fs_base);
         last = v;
         init = 1;
     }

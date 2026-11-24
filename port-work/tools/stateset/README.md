@@ -2,7 +2,7 @@
 
 `stateset.txt` is the set of game memory the Phase 0 oracle hashes every frame, and that the port must reproduce frame for frame (plan §5, Phase 6). The probe reads it with `MBPROBE_STATESET=tools/stateset/stateset.txt`. The port's hasher should read the same file and hash the same pieces the same way (`hash_words` in `tools/mbprobe/mbprobe.c`, masks zeroed in a copy).
 
-Version 7 covers about 1.33 MB of `.data`: 19 regions in 22 range lines (121 hashed pieces, one `frames.log` column each), with 36 mask lines,. Strided masks cover about 2,500 ID fields.
+Version 7 covers about 1.33 MB of `.data`: 19 regions in 22 range lines (121 hashed pieces, one `frames.log` column each), with 37 mask lines. Strided masks cover about 2,500 ID fields.
 
 Small blocks whose differences were not yet localized are split into 16- or 32-byte pieces, so that a failure shows which bytes are involved and the other pieces still verify: `0x883738`, `0x9e2ed0`, `0xa47130`, `0xa4a500`.
 

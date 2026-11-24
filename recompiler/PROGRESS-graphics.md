@@ -167,6 +167,9 @@ All counts are battle frames matched frame for frame (`compare_hashes.py --segme
 | `make title` | – | unchanged: frames 60–900 identical, frame 1,200 2 pixels by 1 level |
 | Two recordings, same `MBR_EPOCH`, fresh overlays | – | `frames.log` identical apart from elapsed ms (7,672 frames, 121 state-set pieces) |
 | Lifter suite `make -C tests` | – | PASS, 326,875 inputs, including the new regression test |
+| Second seed: native recording vs playback with `MBR_EPOCH=1800000000` | – | **4,301 of 4,381**, 2 segments; unmatched: battle frame 0 and a block of 79 recording frames at the round change (next row) |
+| The oracle's replay #8 script (`scripts/oracle/rec_vs07_human3_ko_seed8.txt`, VS HUMAN, 3 rounds, inputs stopped at each KO by `guard`), recorded natively, played back natively | – | **11,449 of 11,452**, 3 segments; unmatched: battle frame 0 and one frame at each of the 2 round changes. The reference's own #8: 11,436 of 11,439. No tick is only on one side |
+| Milestone 1 (`MBR_STOP_AT=DirectDrawCreateEx`) and `make compare` against the Wine relay trace | – | unchanged: 254 HLE calls; 249 calls aligned, 0 unexplained differences |
 
 \* Left out: `0x7be6a0`, whose mask changed v5→v6, and the three pieces whose masks change in v7 (`0x789cf0`, `0x7bf2a0`, `0x7bf6a0`; see cause 3). The recording comparison also leaves out the five pieces v5 re-masked, because that log is v3.
 
@@ -175,12 +178,13 @@ All counts are battle frames matched frame for frame (`compare_hashes.py --segme
 How it was found:
 - **Full state set.** `hle_frame.c` now reads the oracle's state-set file (`MBR_STATESET`) and watch columns (`MBR_WATCH`). With the replay tick `0x88babc` and round `0xa47354` as watch columns, the first differing row was tick 102 (battle row 147), and **only actor slot 1 (P2) differed**. Over the whole match, paired by tick, only the actor slots and the first EFFECT piece ever differed. The RNG, EFFECT2, every block of battle globals and the sound requests matched on every row. So no gameplay value diverged.
 - **Bytes.** `MBR_DUMPMEM`/`MBR_DUMPMEM_AT` dumped the actor slots at ticks 101–103 in both runs. The only bytes outside the state set's masks that differed were P2 `+0x2b8..+0x2b9`.
+- **Who writes them.** A `-DRT_WATCH=0x7c2b60` build placed P2's first change in frame 2103, inside `FUN_0042e7e0`. The code addresses an actor at slot + 4 (the plan's `0x7bfeec` convention), so slot `+0x2b8` is the code's `actor+0x2b4`. `FUN_0042e7e0`, called for each of the 4 slots every frame from `0x449ec0`, resolves the actor's current animation pattern from its character-data base (`actor+0x2b8`). It stores pointers into that data at `actor+0x2b4..+0x2d4`. At `0x42e856` it writes `pattern + [pattern+0xc]` into `+0x2b4`, or 0 when that offset is −1. At tick 102 P2 entered a pattern that has that sub-table, so the pointer appeared there for the first time.
 - **What those bytes are.** `+0x2b8..+0x2e3` is a list of 11 dword heap pointers, not the 16-bit "(ID, value) pairs" the Phase 0 notes inferred. Every pointer points into a large CRT `malloc` block (`HeapAlloc` from `0x468750`) of 0xb3530–0xe42770 bytes: the per-character data. In the recording P2's first pointer was `0x0627d0b8`, in the playback `0x072ee7f8`; all eleven differ by the same `0x1071740`.
 - **Why the reference never saw it.** Windows' heap, and Wine's, which copies it, gives every block of 0x7F000 bytes or more its own 64 KB-aligned virtual allocation and returns base + 0x20. The reference's pointers read `0x089b0020`, `0x08ad0020`. The low 16 bits of a pointer into such a block are therefore (0x20 + offset), the same in every run. That is why the oracle saw "value halves identical, ID halves shifted by a constant", and its mask starts at `+0x2ba`: it covers the high halves and every later pointer, but not the first pointer's low half at `+0x2b8`.
 - **Why native runs differed.** The HLE heap packed large blocks at 8-byte granularity. Their low bits then depended on allocation history, which differs between a recording (reached through character select) and a playback (through the replay browser).
 
 Fix (`runtime/hle_kernel32.c`):
-- Blocks of 0x7F000 bytes or more are now 64 KB-aligned regions at base + 0x20: zeroed, lowest fit, released on free, reallocated in place when they fit.
+- Blocks of 0x7F000 bytes or more (threshold **[A]**: recalled from Windows/Wine, not measured; every block involved is 0xb3530 bytes or more) are now 64 KB-aligned regions at base + 0x20: zeroed, lowest fit, released on free, reallocated in place when they fit.
 - HLE-internal guest memory (surface pixels, fiber stacks) uses the same region allocator, so it no longer shifts the game's own small blocks.
 - Heap use at the end of a full match: small blocks to `0x0141b668` of a `0x08000000` limit; regions peak at `0x10ab0000` of `0x20000000`.
 
@@ -218,9 +222,18 @@ These do not affect native record/playback. They came from comparing native play
 
 State set **v7** (`port-work/tools/stateset/stateset.txt`, history in its README) carries those masks. Archived reference logs are v3–v6, so comparing them with v7 logs needs `--drop 0x789cf0,0x7bf2a0,0x7bf6a0` (plus `0x7be6a0` for v3–v5), until they are regenerated under v7 (that needs Wine runs).
 
+### The second seed's 79 frames
+`vs_com_record5.txt` keeps sending P1 inputs through the KO. The oracle found that any live key press skips the KO countdown, so the recording skips it and the playback shows it in full (`PROGRESS-oracle.md` §1).
+- **The second seed:** the playback has 119 ticks the recording does not. The 79 unmatched recording frames run from the KO (round 0, tick 2239) to round 1 tick 30.
+- **What differs there,** paired by tick: only the `[pp]`-tier pieces, `0x883858` on 3 rows at the KO, and the effect-processing temporaries `0x697df0` for round 1 ticks 0–30. From tick 31 everything matches again.
+- **The first seed** had a 76-tick KO insertion and only 1 unmatched frame.
+- **The #8 script stops inputs at the KO,** and natively it matches with no tick on only one side.
+
+So the block comes from the script's inputs, not the port **[A: the residue in `0x697df0` after a skipped KO is not reproduced in a reference run; the reference archive has no recording with a skipped KO hashed with the full set]**.
+
 ### Ruled out on the way
 - **x87:** the lifter-tests session's two x87 fixes were already merged and did not change the count. No x87 value differs in the state.
-- **The guest clock:** the same playback paced in real time (`MBR_PACE=1`) diverged at the same rows.
+- **The guest clock:** the same playback paced in real time (`MBR_PACE=1`) diverged at the same rows. This answers the coordinating session's question about the virtual clock's 1 µs creep only for this divergence. The fade counters that do follow the clock are already masked as volatile; nothing else was checked.
 - **RNG consumption:** the RNG piece is equal on every tick-paired row of both runs.
 - **Ticks without a limiter call:** pairing by replay tick instead of frame number gives the same picture.
 
@@ -231,6 +244,7 @@ State set **v7** (`port-work/tools/stateset/stateset.txt`, history in its README
 
 ### Not done
 - Where the misdirected constructor writes landed before the lifter fix (above).
+- Whether the four CRT functions with the same lifter bug (`0x46caf0`, `0x46dbe1`, `0x46dbee`, `0x46eefa`) are ever entered: not checked.
 - **Other replays:** only VS04 (#5) and #8 were played natively against the reference. #3–#13 are untested natively.
 - **24-bit replays:** #12 and #13 were recorded at 24-bit precision. The native build has no option to switch the FPU to 24-bit at `CreateDevice` (the probe's `MBPROBE_FPU_PC`), so they cannot be checked yet.
 - **v7 in the reference:** the reference's archived logs were not regenerated under v7.
