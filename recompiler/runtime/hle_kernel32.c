@@ -4,6 +4,7 @@
 #include "hle.h"
 #include "hle_modules.h"
 #include "hle_thread.h"
+#include "hle_gfx.h"
 #include "layout.h"
 
 #include <ctype.h>
@@ -423,13 +424,98 @@ static uint32_t k_FlushFileBuffers(HleCtx *c) { (void)c; return 1; }
 /* One allocator for every heap handle: 8-byte header [size][capacity] before each
  * block, 8-byte aligned blocks, segregated free lists. */
 #define VA_LO 0x20000000u
+/* Large blocks. Windows' heap (and Wine's, which copies it) does not carve blocks of
+ * 0x7F000 bytes or more out of the heap: each becomes its own 64 KB-aligned virtual
+ * allocation, fresh (zeroed) pages, and HeapAlloc returns base + 0x20 (the 32-bit
+ * HEAP_VIRTUAL_ALLOC_ENTRY header). The game stores pointers into such blocks in its
+ * actor structures (the per-character data loaded with malloc, +0x2b8..+0x2e3), so their
+ * low 16 bits are fixed by this placement on Windows and Wine; a heap that packs them at
+ * 8-byte granularity makes them depend on allocation history, and a recording and its
+ * playback then differ there. HLE-internal memory (surface pixels, fiber stacks) uses the
+ * same region allocator, so it never shifts the game's own heap blocks. */
+#define LARGE_BLOCK_MIN 0x7F000u
+#define LARGE_HDR 0x20u
+#define REGION_LO 0x08000000u
+#define REGION_HI 0x20000000u
+#define HEAP_HI REGION_LO
 static uint32_t heap_brk = GUEST_HEAP_LO;
 static uint32_t va_brk = VA_LO;
 #define NCLASS 513
 static uint32_t freelist[NCLASS]; /* class i holds blocks of capacity 8*i; class 0 = large, first fit */
 
+/* ---- 64 KB-granular regions in [REGION_LO, REGION_HI): lowest address that fits ---- */
+typedef struct { uint32_t base, size; } Region;
+#define MAX_REGIONS 4096
+static Region rfree[MAX_REGIONS];   /* free regions, sorted by base, coalesced */
+static int rfree_n = -1;
+static Region rused[MAX_REGIONS];   /* allocated regions: base, size */
+static int rused_n;
+static uint32_t region_peak;
+
+static uint32_t region_alloc(uint32_t bytes)
+{
+    if (rfree_n < 0) { rfree[0].base = REGION_LO; rfree[0].size = REGION_HI - REGION_LO; rfree_n = 1; }
+    uint32_t need = (bytes + 0xFFFFu) & ~0xFFFFu;
+    for (int i = 0; i < rfree_n; i++) {
+        if (rfree[i].size < need) continue;
+        uint32_t base = rfree[i].base;
+        rfree[i].base += need;
+        rfree[i].size -= need;
+        if (!rfree[i].size) { memmove(&rfree[i], &rfree[i + 1], sizeof(Region) * (size_t)(rfree_n - i - 1)); rfree_n--; }
+        if (rused_n == MAX_REGIONS) hle_stop("out of heap regions");
+        rused[rused_n].base = base;
+        rused[rused_n].size = need;
+        rused_n++;
+        if (base + need > region_peak) region_peak = base + need;
+        memset(G2H(base), 0, need); /* fresh pages are zero on Windows */
+        return base;
+    }
+    return 0;
+}
+
+static int region_of(uint32_t p) /* index in rused of the region holding p, or -1 */
+{
+    if (p < REGION_LO || p >= REGION_HI) return -1;
+    for (int i = 0; i < rused_n; i++)
+        if (p >= rused[i].base && p < rused[i].base + rused[i].size) return i;
+    return -1;
+}
+
+static void region_free(int u)
+{
+    Region r = rused[u];
+    rused[u] = rused[--rused_n];
+    int i = 0;
+    while (i < rfree_n && rfree[i].base < r.base) i++;
+    if (rfree_n == MAX_REGIONS) hle_stop("out of heap regions");
+    memmove(&rfree[i + 1], &rfree[i], sizeof(Region) * (size_t)(rfree_n - i));
+    rfree[i] = r;
+    rfree_n++;
+    if (i + 1 < rfree_n && rfree[i].base + rfree[i].size == rfree[i + 1].base) { /* merge with the next */
+        rfree[i].size += rfree[i + 1].size;
+        memmove(&rfree[i + 1], &rfree[i + 2], sizeof(Region) * (size_t)(rfree_n - i - 2));
+        rfree_n--;
+    }
+    if (i > 0 && rfree[i - 1].base + rfree[i - 1].size == rfree[i].base) { /* and the previous */
+        rfree[i - 1].size += rfree[i].size;
+        memmove(&rfree[i], &rfree[i + 1], sizeof(Region) * (size_t)(rfree_n - i - 1));
+        rfree_n--;
+    }
+}
+
+static uint32_t large_alloc(uint32_t size)
+{
+    uint32_t base = region_alloc(size + LARGE_HDR);
+    if (!base) return 0;
+    uint32_t p = base + LARGE_HDR;
+    wr32(p - 8, size);
+    wr32(p - 4, rused[rused_n - 1].size - LARGE_HDR); /* capacity, for HeapReAlloc in place */
+    return p;
+}
+
 static uint32_t heap_alloc(uint32_t size, int zero)
 {
+    if (size >= LARGE_BLOCK_MIN) return large_alloc(size); /* always zeroed */
     uint32_t cap = (size + 7u) & ~7u;
     if (cap == 0) cap = 8;
     uint32_t cls = cap / 8 < NCLASS ? cap / 8 : 0;
@@ -448,7 +534,7 @@ static uint32_t heap_alloc(uint32_t size, int zero)
             }
     }
     if (!p) {
-        if (heap_brk + 8 + cap > VA_LO) return 0;
+        if (heap_brk + 8 + cap > HEAP_HI) return 0;
         p = heap_brk + 8;
         heap_brk += 8 + cap;
         wr32(p - 4, cap);
@@ -461,18 +547,45 @@ static uint32_t heap_alloc(uint32_t size, int zero)
 static void heap_free(uint32_t p)
 {
     if (!p) return;
+    int u = region_of(p);
+    if (u >= 0) {
+        region_free(u);
+        return;
+    }
     uint32_t cap = rd32(p - 4);
     uint32_t cls = cap / 8 < NCLASS ? cap / 8 : 0;
     wr32(p, freelist[cls]);
     freelist[cls] = p;
 }
 
-uint32_t hle_heap_alloc(uint32_t size, int zero) { return heap_alloc(size, zero); }
-void hle_heap_free(uint32_t p) { heap_free(p); }
+/* HLE-internal guest memory: separate regions, so the game's own heap layout does not
+ * depend on what the HLE allocates (regions are always zeroed) */
+uint32_t hle_heap_alloc(uint32_t size, int zero)
+{
+    (void)zero;
+    return region_alloc(size ? size : 1);
+}
+void hle_heap_free(uint32_t p)
+{
+    int u = region_of(p);
+    if (u >= 0) region_free(u);
+}
+
+void hle_heap_report(FILE *f)
+{
+    fprintf(f, "  guest heap: small blocks up to %08x (limit %08x); regions %d live, peak %08x (limit %08x)\n", heap_brk,
+            HEAP_HI, rused_n, region_peak, REGION_HI);
+}
 
 static uint32_t k_HeapCreate(HleCtx *c) { (void)c; static uint32_t next = 0x00E00000u; next += 0x10000; return next; }
 static uint32_t k_HeapDestroy(HleCtx *c) { (void)c; return 1; }
-static uint32_t k_HeapAlloc(HleCtx *c) { return heap_alloc(ARG(2), ARG(1) & 8); }
+static uint32_t k_HeapAlloc(HleCtx *c)
+{
+    uint32_t p = heap_alloc(ARG(2), ARG(1) & 8);
+    if (ARG(2) >= 0x10000u && getenv("MBR_LOG_BIGALLOC")) /* debugging: where large blocks land */
+        fprintf(stderr, "bigalloc frame %u size %08x -> %08x-%08x (ret %08x)\n", hle_frame_number(), ARG(2), p, p + ARG(2), c->ret);
+    return p;
+}
 static uint32_t k_HeapFree(HleCtx *c) { heap_free(ARG(2)); return 1; }
 static uint32_t k_HeapSize(HleCtx *c) { return ARG(2) ? rd32(ARG(2) - 8) : 0xFFFFFFFFu; }
 
@@ -481,6 +594,7 @@ static uint32_t k_HeapReAlloc(HleCtx *c)
     uint32_t flags = ARG(1), p = ARG(2), size = ARG(3);
     if (!p) return heap_alloc(size, flags & 8);
     uint32_t old = rd32(p - 8), cap = rd32(p - 4);
+    if (region_of(p) < 0 && size >= LARGE_BLOCK_MIN && size > cap) cap = 0; /* growing into a large block: move */
     if (size <= cap) {
         if ((flags & 8) && size > old) memset(G2H(p + old), 0, size - old);
         wr32(p - 8, size);
@@ -761,7 +875,8 @@ static uint32_t k_GlobalMemoryStatus(HleCtx *c)
     uint32_t p = ARG(0);
     wr32(p, 32);
     wr32(p + 4, 0);
-    wr32(p + 8, 0x7FFF0000u);   /* total physical (a 32-bit process sees at most 2 GB) */
+    wr32(p + 8, 0x7FFFFFFFu);   /* total physical, capped at 2 GB - 1 for a non-large-address-aware exe:
+                                 * the game's system page then shows "2048.0 MB" like the reference */
     wr32(p + 12, 0x7FF00000u);
     wr32(p + 16, 0x7FFF0000u);
     wr32(p + 20, 0x7FF00000u);

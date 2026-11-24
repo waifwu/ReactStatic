@@ -41,11 +41,18 @@ static char out_dir[1024];
 static FILE *frames_log;
 static unsigned frame_no, exit_at, dump_every, log_frames = 3, logwin_a, logwin_b;
 static unsigned dump_at[256];
+static unsigned dumpmem_at[256];        /* MBR_DUMPMEM_AT: frames at which MBR_DUMPMEM=ADDR:LEN[,ADDR:LEN] is dumped */
+static int dumpmem_at_n;
+static struct { uint32_t addr, len; } dumpmem_ranges[8];
+static int dumpmem_n;
 static int dump_at_n, hash_mode;
-static struct { uint32_t start, len, gran; } hash_ranges[32];
+#define MAX_RANGES 256
+static struct { uint32_t start, len, gran; } hash_ranges[MAX_RANGES];
 static int hash_ranges_n;
-static struct { uint32_t start, len; } hash_masks[32];
+static struct { uint32_t start, len, stride, count; } hash_masks[MAX_RANGES];
 static int hash_masks_n;
+static struct { uint32_t addr; int size; } watches[8]; /* MBR_WATCH: extra frames.log columns */
+static int watches_n;
 static double t_start;
 
 unsigned hle_frame_number(void) { return frame_no; }
@@ -60,14 +67,25 @@ static void mkdirs(const char *path)
 }
 
 /* ------------------------------------------------------------------ script (probe format) */
-enum { OP_DOWN, OP_UP, OP_PRESS, OP_DUMP, OP_EXIT, OP_WAITFOR, OP_DUMPMEM };
-typedef struct { int op, rel, key, lineno; unsigned n, hold, timeout; uint32_t addr, value; } Step;
+enum { OP_DOWN, OP_UP, OP_PRESS, OP_DUMP, OP_EXIT, OP_WAITFOR, OP_DUMPMEM, OP_GUARD };
+typedef struct {
+    int op, rel, key, lineno, size, negate, skip_on_timeout;
+    unsigned n, hold, timeout;
+    uint32_t addr, value;
+} Step;
 static Step *script;
 static int script_n, script_pc;
 static unsigned script_anchor, waitfor_since;
 static uint8_t inj_keys[256];
 static struct { int key; unsigned frame; } releases[64];
 static int releases_n;
+static Step *guards[4];
+static int guards_n;
+
+static uint32_t read_value(const Step *l)
+{
+    return l->size == 4 ? rd32(l->addr) : l->size == 2 ? rd16(l->addr) : rd8(l->addr);
+}
 
 static int key_code(const char *name)
 {
@@ -113,8 +131,8 @@ static void load_script(const char *path)
         lineno++;
         char *hash = strchr(line, '#');
         if (hash) *hash = 0;
-        char fr[32] = "", act[32] = "", a1[32] = "", a2[32] = "", a3[32] = "";
-        if (sscanf(line, "%31s %31s %31s %31s %31s", fr, act, a1, a2, a3) < 2) continue;
+        char fr[32] = "", act[32] = "", a1[32] = "", a2[32] = "", a3[32] = "", a4[32] = "";
+        if (sscanf(line, "%31s %31s %31s %31s %31s %31s", fr, act, a1, a2, a3, a4) < 2) continue;
         Step l = { 0 };
         l.lineno = lineno;
         l.rel = fr[0] == '+';
@@ -129,13 +147,20 @@ static void load_script(const char *path)
                 fprintf(stderr, "%s:%d: dumpmem needs a range inside the exe image\n", path, lineno);
                 continue;
             }
-        } else if (!strcasecmp(act, "waitfor")) {
-            l.op = OP_WAITFOR;
+        } else if (!strcasecmp(act, "waitfor") || !strcasecmp(act, "guard")) {
+            l.op = strcasecmp(act, "guard") ? OP_WAITFOR : OP_GUARD;
+            char *colon = strchr(a1, ':');
+            l.size = colon ? atoi(colon + 1) : 1;
+            if (l.size != 2 && l.size != 4) l.size = 1;
             l.addr = (uint32_t)strtoul(a1, NULL, 0);
-            l.value = (uint32_t)strtoul(a2, NULL, 0) & 0xff;
+            l.negate = a2[0] == '!';
+            l.value = (uint32_t)strtoul(a2 + l.negate, NULL, 0);
+            if (l.size == 1) l.value &= 0xff;
+            if (l.size == 2) l.value &= 0xffff;
             l.timeout = a3[0] ? (unsigned)strtoul(a3, NULL, 10) : 0;
+            l.skip_on_timeout = !strcasecmp(a4, "skip");
             if (l.addr < 0x400000u || l.addr >= 0xa63000u || !a2[0]) {
-                fprintf(stderr, "%s:%d: waitfor needs an address inside the exe image and a value\n", path, lineno);
+                fprintf(stderr, "%s:%d: %s needs an address inside the exe image and a value\n", path, lineno, act);
                 continue;
             }
         } else {
@@ -173,7 +198,7 @@ static void dump_memory(uint32_t addr, uint32_t len)
     hle_log("frame %u: dumped %u bytes at %08x to %s\n", frame_no, len, addr, path);
 }
 
-/* Due steps for this frame; returns 1 if a dump was requested. */
+/* Due steps for this frame; returns 1 if a dump was requested (the probe's run_script). */
 static int run_script(void)
 {
     int dump = 0;
@@ -184,6 +209,19 @@ static int run_script(void)
             releases[i] = releases[--releases_n];
         } else i++;
     }
+    for (int g = 0; g < guards_n; g++) {
+        Step *gl = guards[g];
+        if ((read_value(gl) == gl->value) != gl->negate) continue;
+        int from = script_pc;
+        while (script_pc < script_n && script[script_pc].op != OP_WAITFOR) script_pc++;
+        memset(inj_keys, 0, sizeof inj_keys);
+        releases_n = 0;
+        hle_log("frame %u: guard at line %d no longer holds (value %u); skipped %d steps, keys released\n", frame_no,
+                gl->lineno, read_value(gl), script_pc - from);
+        guards_n = 0;
+        script_anchor = frame_no;
+        break;
+    }
     while (script_pc < script_n) {
         Step *l = &script[script_pc];
         unsigned target = l->rel ? script_anchor + l->n : l->n;
@@ -191,9 +229,11 @@ static int run_script(void)
         if (l->op == OP_WAITFOR) {
             if (!waitfor_since) {
                 waitfor_since = frame_no;
-                hle_log("frame %u: waiting for byte %08x == %u (line %d)\n", frame_no, l->addr, l->value, l->lineno);
+                hle_log("frame %u: waiting for %d-byte value at %08x == %u (line %d)\n", frame_no, l->size, l->addr,
+                        l->value, l->lineno);
             }
-            if (rd8(l->addr) == (uint8_t)l->value) {
+            guards_n = 0;
+            if ((read_value(l) == l->value) != l->negate) {
                 hle_log("frame %u: condition met after %u frames\n", frame_no, frame_no - waitfor_since);
                 script_anchor = frame_no;
                 waitfor_since = 0;
@@ -201,10 +241,17 @@ static int run_script(void)
                 continue;
             }
             if (l->timeout && frame_no - waitfor_since >= l->timeout) {
-                if (dump) dump_target();
-                char why[120];
-                snprintf(why, sizeof why, "script waitfor (line %d) timed out at frame %u", l->lineno, frame_no);
-                hle_stop(why); /* not an "exit:": the run failed */
+                if (!l->skip_on_timeout) {
+                    if (dump) dump_target();
+                    char why[120];
+                    snprintf(why, sizeof why, "script waitfor (line %d) timed out at frame %u", l->lineno, frame_no);
+                    hle_stop(why); /* not an "exit:": the run failed */
+                }
+                hle_log("frame %u: waitfor at line %d timed out; carrying on\n", frame_no, l->lineno);
+                script_anchor = frame_no;
+                waitfor_since = 0;
+                script_pc++;
+                continue;
             }
             break;
         }
@@ -224,6 +271,11 @@ static int run_script(void)
         case OP_DUMP: dump = 1; break;
         case OP_DUMPMEM: dump_memory(l->addr, l->value); break;
         case OP_EXIT: finish("script exit", dump); break;
+        case OP_GUARD:
+            if (guards_n < 4) guards[guards_n++] = l;
+            hle_log("frame %u: guard on: %d-byte value at %08x == %u (line %d), now %u\n", frame_no, l->size, l->addr,
+                    l->value, l->lineno, read_value(l));
+            break;
         }
         script_pc++;
     }
@@ -259,16 +311,28 @@ static uint64_t hash_words(const uint8_t *p, size_t n)
 
 static uint64_t hash_masked(uint32_t addr, uint32_t len)
 {
-    static uint8_t copy[HASH_CHUNK];
+    static uint8_t *copy;
+    static uint32_t copy_cap;
     int overlaps = 0;
-    for (int m = 0; m < hash_masks_n; m++)
-        if (hash_masks[m].start < addr + len && addr < hash_masks[m].start + hash_masks[m].len) overlaps = 1;
-    if (!overlaps || len > sizeof copy) return hash_words(G2H(addr), len);
+    for (int m = 0; m < hash_masks_n; m++) {
+        uint32_t lo = hash_masks[m].start, hi = lo + hash_masks[m].stride * (hash_masks[m].count - 1) + hash_masks[m].len;
+        if (lo < addr + len && addr < hi) overlaps = 1;
+    }
+    if (!overlaps) return hash_words(G2H(addr), len);
+    if (len > copy_cap) {
+        copy = realloc(copy, len);
+        copy_cap = len;
+    }
     memcpy(copy, G2H(addr), len);
     for (int m = 0; m < hash_masks_n; m++) {
-        uint32_t lo = hash_masks[m].start > addr ? hash_masks[m].start : addr;
-        uint32_t hi = hash_masks[m].start + hash_masks[m].len < addr + len ? hash_masks[m].start + hash_masks[m].len : addr + len;
-        if (lo < hi) memset(copy + (lo - addr), 0, hi - lo);
+        uint32_t st = hash_masks[m].start, ml = hash_masks[m].len, sd = hash_masks[m].stride, n = hash_masks[m].count;
+        uint32_t k0 = addr + 1 > st + ml ? (addr + 1 - ml - st + sd - 1) / sd : 0;
+        for (uint32_t k = k0; k < n; k++) {
+            uint32_t es = st + k * sd, ee = es + ml;
+            if (es >= addr + len) break;
+            uint32_t lo = es > addr ? es : addr, hi = ee < addr + len ? ee : addr + len;
+            if (lo < hi) memset(copy + (lo - addr), 0, hi - lo);
+        }
     }
     return hash_words(copy, len);
 }
@@ -279,6 +343,8 @@ static void log_frame(int mode)
     uint8_t replay = rd8(ADDR_REPLAY_MODE), scene = rd8(ADDR_SCENE);
     fprintf(frames_log, "%u %lu %d %04x %u %u", frame_no, (unsigned long)((host_now() - t_start) * 1000.0), mode, cpu.fcw,
             replay, scene);
+    for (int w = 0; w < watches_n; w++) fprintf(frames_log, " %u", watches[w].size == 4 ? rd32(watches[w].addr)
+                                                 : watches[w].size == 2 ? rd16(watches[w].addr) : rd8(watches[w].addr));
     if (hash_mode == 1 || (hash_mode == 2 && replay == 1) || (hash_mode == 3 && replay != 0)) {
         if (hash_ranges_n) {
             for (int r = 0; r < hash_ranges_n; r++) {
@@ -316,26 +382,72 @@ int hle_gfx_init(void)
 
 void hle_gfx_swap(void) { host_swap(); }
 
+/* "START<sep>LEN[<sep>GRAN]" / "START<sep>LEN[<sep>STRIDE<sep>COUNT]", as the probe parses them */
+static void add_range(char *tok, char sep)
+{
+    char *end;
+    uint32_t st = (uint32_t)strtoul(tok, &end, 0), ln, gr;
+    while (*end == sep || *end == ' ' || *end == '\t') end++;
+    ln = (uint32_t)strtoul(end, &end, 0);
+    while (*end == sep || *end == ' ' || *end == '\t') end++;
+    gr = *end ? (uint32_t)strtoul(end, NULL, 0) : ln;
+    if (!gr) gr = ln;
+    if (hash_ranges_n >= MAX_RANGES || st < 0x400000u || st + ln > 0xa63000u || !ln) return;
+    hash_ranges[hash_ranges_n].start = st;
+    hash_ranges[hash_ranges_n].len = ln;
+    hash_ranges[hash_ranges_n].gran = gr;
+    hash_ranges_n++;
+}
+
+static void add_mask(char *tok, char sep)
+{
+    char *end;
+    uint32_t st = (uint32_t)strtoul(tok, &end, 0), ln, stride = 0, count = 1;
+    while (*end == sep || *end == ' ' || *end == '\t') end++;
+    ln = (uint32_t)strtoul(end, &end, 0);
+    while (*end == sep || *end == ' ' || *end == '\t') end++;
+    if (*end >= '0' && *end <= '9') {
+        stride = (uint32_t)strtoul(end, &end, 0);
+        while (*end == sep || *end == ' ' || *end == '\t') end++;
+        count = (uint32_t)strtoul(end, NULL, 0);
+    }
+    if (hash_masks_n >= MAX_RANGES || !ln || !count) return;
+    if (!stride) { stride = ln; count = 1; }
+    hash_masks[hash_masks_n].start = st;
+    hash_masks[hash_masks_n].len = ln;
+    hash_masks[hash_masks_n].stride = stride;
+    hash_masks[hash_masks_n].count = count;
+    hash_masks_n++;
+}
+
 static void parse_ranges(const char *v, int masks)
 {
-    char buf[1024];
+    char buf[4096];
     snprintf(buf, sizeof buf, "%s", v);
     for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
-        char *c1 = strchr(tok, ':');
-        if (!c1) continue;
-        uint32_t st = (uint32_t)strtoul(tok, NULL, 0), ln = (uint32_t)strtoul(c1 + 1, NULL, 0);
-        if (masks) {
-            if (ln && hash_masks_n < 32) { hash_masks[hash_masks_n].start = st; hash_masks[hash_masks_n].len = ln; hash_masks_n++; }
-            continue;
-        }
-        char *c2 = strchr(c1 + 1, ':');
-        uint32_t gr = c2 ? (uint32_t)strtoul(c2 + 1, NULL, 0) : ln;
-        if (st < 0x400000u || st + ln > 0xa63000u || !ln || !gr || hash_ranges_n == 32) continue;
-        hash_ranges[hash_ranges_n].start = st;
-        hash_ranges[hash_ranges_n].len = ln;
-        hash_ranges[hash_ranges_n].gran = gr;
-        hash_ranges_n++;
+        if (masks) add_mask(tok, ':');
+        else add_range(tok, ':');
     }
+}
+
+/* port-work/tools/stateset/stateset.txt: "range START LEN [GRAN]" / "mask START LEN [STRIDE COUNT]" */
+static void load_stateset(const char *path)
+{
+    char line[512];
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "state set %s not found\n", path);
+        exit(1);
+    }
+    while (fgets(line, sizeof line, f)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = 0;
+        char *q = line;
+        while (*q == ' ' || *q == '\t') q++;
+        if (!strncmp(q, "range", 5) && (q[5] == ' ' || q[5] == '\t')) add_range(q + 6, ' ');
+        else if (!strncmp(q, "mask", 4) && (q[4] == ' ' || q[4] == '\t')) add_mask(q + 5, ' ');
+    }
+    fclose(f);
 }
 
 /* Watchdog (MBR_WATCHDOG seconds, default 20 headless / off with a window): when no
@@ -374,13 +486,48 @@ void hle_frame_init(void)
     if ((v = getenv("MBR_HASH"))) hash_mode = atoi(v);
     if ((v = getenv("MBR_HASH_RANGES"))) parse_ranges(v, 0);
     if ((v = getenv("MBR_HASH_MASK"))) parse_ranges(v, 1);
+    if ((v = getenv("MBR_STATESET")) && *v) load_stateset(v);
+    if ((v = getenv("MBR_WATCH")) && *v) {
+        char buf[512];
+        snprintf(buf, sizeof buf, "%s", v);
+        for (char *tok = strtok(buf, ","); tok && watches_n < 8; tok = strtok(NULL, ",")) {
+            char *c = strchr(tok, ':');
+            uint32_t a = (uint32_t)strtoul(tok, NULL, 0);
+            int sz = c ? atoi(c + 1) : 1;
+            if (sz != 2 && sz != 4) sz = 1;
+            if (a < 0x400000u || a + (uint32_t)sz > 0xa63000u) continue;
+            watches[watches_n].addr = a;
+            watches[watches_n].size = sz;
+            watches_n++;
+        }
+    }
+    if ((v = getenv("MBR_DUMPMEM"))) {
+        char buf[512];
+        snprintf(buf, sizeof buf, "%s", v);
+        for (char *t = strtok(buf, ","); t && dumpmem_n < 8; t = strtok(NULL, ",")) {
+            char *c = strchr(t, ':');
+            if (!c) continue;
+            uint32_t a = (uint32_t)strtoul(t, NULL, 0), n = (uint32_t)strtoul(c + 1, NULL, 0);
+            if (a < 0x400000u || !n || a + n > 0xa63000u) continue;
+            dumpmem_ranges[dumpmem_n].addr = a;
+            dumpmem_ranges[dumpmem_n].len = n;
+            dumpmem_n++;
+        }
+    }
+    if ((v = getenv("MBR_DUMPMEM_AT"))) {
+        char buf[2048];
+        snprintf(buf, sizeof buf, "%s", v);
+        for (char *t = strtok(buf, ","); t && dumpmem_at_n < 256; t = strtok(NULL, ",")) dumpmem_at[dumpmem_at_n++] = (unsigned)strtoul(t, NULL, 10);
+    }
     if ((v = getenv("MBR_DUMP_AT"))) {
         char buf[2048];
         snprintf(buf, sizeof buf, "%s", v);
         for (char *t = strtok(buf, ","); t && dump_at_n < 256; t = strtok(NULL, ",")) dump_at[dump_at_n++] = (unsigned)strtoul(t, NULL, 10);
     }
     if (frames_log) { /* the probe's header, so port-work/tools/compare_hashes.py reads both */
-        fprintf(frames_log, "# frame elapsed_ms limiter_mode fpu_cw replay_mode scene%s\n",
+        fprintf(frames_log, "# frame elapsed_ms limiter_mode fpu_cw replay_mode scene");
+        for (int w = 0; w < watches_n; w++) fprintf(frames_log, " w%x", watches[w].addr);
+        fprintf(frames_log, "%s\n",
                 !hash_mode ? "" : hash_ranges_n ? " [hashes of MBPROBE_HASH_RANGES pieces]" : " [24 hashes of .data in 256 KB chunks, from 0x476000]");
         fprintf(frames_log, "# pieces:");
         if (hash_ranges_n) {
@@ -426,6 +573,7 @@ void hle_frame_report(FILE *f)
     char s[300];
     hle_gfx_stats(s, sizeof s);
     fprintf(f, "  frames: %u; %s\n", frame_no, s);
+    hle_heap_report(f);
     thr_report(f);
 }
 
@@ -471,6 +619,9 @@ static void frame_limiter(void)
     log_frame(mode);
     int dump = dump_every && frame_no % dump_every == 0;
     for (int i = 0; i < dump_at_n && !dump; i++) dump = dump_at[i] == frame_no;
+    for (int i = 0; i < dumpmem_at_n; i++)
+        if (dumpmem_at[i] == frame_no)
+            for (int r = 0; r < dumpmem_n; r++) dump_memory(dumpmem_ranges[r].addr, dumpmem_ranges[r].len);
     if (run_script()) dump = 1;
     if (dump) dump_target();
     if (frame_no == 1) hle_log("first frame reached the limiter (mode %d)\n", mode);

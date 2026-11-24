@@ -75,7 +75,13 @@ void guest_memset(uint32_t dst, uint32_t v, uint32_t n);
 #define RT_IS_OVERRIDE(a) ((a) == 0x40f8a0u)
 void rt_override(uint32_t a);
 
-#if defined(RT_TRACE) || defined(RT_COVERAGE)
+#if defined(RT_WATCH)
+/* debug builds: -DRT_WATCH=0xADDR reports every guest function entry at which the dword
+ * at ADDR has changed since the previous entry (make build EXTRA_CFLAGS=-DRT_WATCH=0x...) */
+void rt_watch_check(uint32_t a);
+#define ENTER_FN(a) do { rt_watch_check(a); cpu.cur_fn = (a); \
+    if (RT_IS_OVERRIDE(a)) { rt_override(a); return; } } while (0)
+#elif defined(RT_TRACE) || defined(RT_COVERAGE)
 void rt_trace_fn(uint32_t a);
 #define ENTER_FN(a) do { cpu.cur_fn = (a); rt_trace_fn(a); \
     if (RT_IS_OVERRIDE(a)) { rt_override(a); return; } } while (0)
