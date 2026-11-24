@@ -86,7 +86,14 @@ All runs unpaced on the virtual clock with `MBR_EPOCH` pinned; frames.log compar
 | Controls page (built-in browser, injected `navigator.getGamepads`) | key capture with swap, F5 refused, Pause bound to P; settings survive a reload; controller capture writes cfg.cfg (A → button 4 moved D to button 1, as the launcher would); button 12 refused; live readout; with a stub game tab: the change went to it (queued for the runtime, cfg.cfg rewritten), keyboard change arrived by the storage event; the panel opens over the game page, suspends pad input, closes and restores it. Test storage cleared afterwards |
 | Native SDL path, headless with `MBR_PADS_HOST=1` | SDL game-controller subsystem opens, no pad found, frames identical to `MBR_PADS_HOST=0` |
 
-**Allowed differences, named.** Between keyboard and controller runs with identity cfg, only the keyboard buffers (`0x695f10`, `0x693be8`) differ; the joystick globals (`0x693a04`, `0x693ba0`, `0x695e00`, `0x695dfc`) differ between runs with and without joysticks. None of them is in the state set, and the records at `0x78e058` are byte-identical. Pause by keyboard (F5, read directly) and by controller (slot 9) take different code paths in `FUN_0043d9b0`; not compared.
+**Allowed differences, measured.** With two joysticks in both runs, the keyboard match (kbd2) and the controller match (pad2) were also hashed over the whole of `.data` (24 chunks of 256 KB, `MBR_HASH=1`): only the chunk `0x676000`–`0x6b6000` differs, on 1,577 of 7,672 frames. It holds the keyboard buffers (`0x695f10`, `0x693be8`) and the game's last joystick axis indices (`0x693a88`, `0x693be0`), which differ by construction; I did not narrow it further. Every other chunk is identical on every frame, and so are the state set and the records at `0x78e058`. Runs with and without joysticks also differ in the joystick globals (`0x693a04`, `0x693ba0`, `0x695e00`, `0x695dfc`), and the HLE objects created after DirectInput sit at other addresses (not measured in `.data`); the state set is identical (kbd2 vs kbd0).
+
+**Pause.** F5 (read directly by `FUN_0043d9b0`) and Start (button 9 → function 9) open the Practice Menu on the same frame in Training Mode: frames 40 and 100 frames later are pixel-identical between the two runs (native).
+
+**The host configuration, end to end.**
+- Native, `MBR_CONTROLS` with a scripted stick: x = 0.5 and 0.45 move right with `deadzone 0.30` and stay neutral with `0.60`; (0.45, −0.45) is up-right with both; `stick off` ignores the stick; the log names the file.
+- Browser, real `KeyboardEvent`s (`--key`, `MBR_HEADLESS=0`) with `key P1.A 0x2c`, `key P2.A 0x31`, `key PAUSE 0x19` from the run configuration: Z sets P1's A, N (P1's old A) now sets P2's A and nothing for P1, and P opens the pause menu. The records and the frames 40 and 100 frames later are identical to a native run that pressed N, Z and F5 on the same frames.
+- Browser, two injected pads with `pad 1 id Pad B`, `dir 1 up b7`, `deadzone 0.6`: the second pad became player 1 and the first player 2; button 7 of the non-standard pad gave up (and button 7); x = 0.5 stayed neutral and x = 0.7 moved right.
 
 ## 4. Not verified
 
