@@ -93,7 +93,8 @@ static int key_dik = 0x31;
 static uint8_t key_table[256];
 static int movie_mode = -1;         /* MBR_MOVIE: 1 play, 0 end at once, -1 unset */
 static int movie_rt, movie_rt_w, movie_rt_h, movie_rt_blank;
-static unsigned long n_frames_shown, n_movies, n_completed;
+static unsigned long n_frames_shown, n_movies, n_completed, n_presents;
+static double decode_s, decode_max;     /* host time spent in movie_be_frame */
 
 static double now_pos(void)
 {
@@ -724,7 +725,15 @@ static void present_movie(void)
     /* only paced runs decode: unpaced runs show nothing anyway, and stay independent of the decoder */
     const HostConfig *hc = host_config();
     double pos = now_pos();
-    int r = g.shows && hc && (hc->pace || force_decode) ? movie_be_frame(pos, &px, &w, &h) : -1;
+    int r = -1;
+    if (g.shows && hc && (hc->pace || force_decode)) {
+        double t0h = host_now();
+        r = movie_be_frame(pos, &px, &w, &h);
+        double dt = host_now() - t0h;
+        decode_s += dt;
+        if (dt > decode_max) decode_max = dt;
+    }
+    n_presents++;
     if (r >= 0 && px) dump_pictures(pos, px, w, h);
     if (r == 1 && px && (!movie_rt || w != movie_rt_w || h != movie_rt_h)) {
         movie_rt = gfx_target_new(w, h);
@@ -752,8 +761,8 @@ void hle_dshow_report(void *file)
 {
     FILE *f = file;
     if (!n_movies) return;
-    fprintf(f, "  movie: %lu rendered, %lu completed, %lu pictures shown (back end %s)\n", n_movies, n_completed,
-            n_frames_shown, movie_be_name());
+    fprintf(f, "  movie: %lu rendered, %lu completed, %lu pictures shown in %lu presents (back end %s); decoding %.2f s, "
+            "longest call %.1f ms\n", n_movies, n_completed, n_frames_shown, n_presents, movie_be_name(), decode_s, decode_max * 1e3);
 }
 
 /* ------------------------------------------------------------------ MPEG-1 system stream timing */

@@ -61,6 +61,8 @@ static struct {
     int16_t *ring;            /* RING_FRAMES stereo frames, by sample index modulo RING_FRAMES */
     int64_t ring_lo, ring_hi; /* sample indexes [lo, hi) are in the ring */
     unsigned long n_frames, n_audio_frames;
+    unsigned long long n_mix_missing;  /* samples the mixer asked for that were not decoded */
+    double lag_max;                    /* largest position - picture time when a picture is shown */
 } m = { .fd = -1 };
 
 /* ------------------------------------------------------------------ data source */
@@ -159,6 +161,7 @@ static void decode_video_until(double t)
             if (!m.pending) { m.video_done = 1; return; }
         }
         if (m.pending->time > t && m.have_frame) return; /* not due yet (the first frame shows at once) */
+        if (t - m.pending->time > m.lag_max && m.pending->time + 0.5 > t) m.lag_max = t - m.pending->time;
         plm_frame_to_rgba(m.pending, m.rgba, m.w * 4);
         for (size_t i = 3; i < (size_t)m.w * (size_t)m.h * 4; i += 4) m.rgba[i] = 0xFF;
         m.frame_time = m.pending->time;
@@ -185,10 +188,14 @@ int movie_be_open(const char *guest_path)
 void movie_be_close(void)
 {
     if (m.n_frames || m.n_audio_frames)
-        hle_log("  movie (pl_mpeg): closed after %lu pictures and %lu sound frames\n", m.n_frames, m.n_audio_frames);
+        hle_log("  movie (pl_mpeg): closed after %lu pictures and %lu sound frames; largest picture lag %.1f ms; "
+                "%llu sound samples wanted before they were decoded\n",
+                m.n_frames, m.n_audio_frames, m.lag_max * 1e3, m.n_mix_missing);
     dec_close();
     m.ok = 0;
     m.n_frames = m.n_audio_frames = 0;
+    m.n_mix_missing = 0;
+    m.lag_max = 0;
 }
 
 int movie_be_frame(double t, const uint8_t **rgba, int *w, int *h)
@@ -224,7 +231,10 @@ void movie_be_mix(int32_t *acc, double pos, int n)
     int64_t k0 = (int64_t)floor(pos * SND_RATE + 0.5);
     for (int i = 0; i < n; i++) {
         int64_t k = k0 + i;
-        if (k < m.ring_lo || k >= m.ring_hi) continue; /* not decoded (yet), or already gone: silence */
+        if (k < m.ring_lo || k >= m.ring_hi) { /* not decoded (yet), or already gone: silence */
+            if (k >= 0 && !m.audio_done) m.n_mix_missing++;
+            continue;
+        }
         const int16_t *s = m.ring + 2 * (size_t)(k % RING_FRAMES);
         acc[2 * i] += s[0];
         acc[2 * i + 1] += s[1];
