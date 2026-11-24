@@ -2,7 +2,7 @@
 
 `stateset.txt` is the set of game memory the Phase 0 oracle hashes every frame, and that the port must reproduce frame for frame (plan §5, Phase 6). The probe reads it with `MBPROBE_STATESET=tools/stateset/stateset.txt`. The port's hasher should read the same file and hash the same pieces the same way (`hash_words` in `tools/mbprobe/mbprobe.c`, masks zeroed in a copy).
 
-Version 6 covers about 1.33 MB of `.data`: 19 regions in 22 range lines (121 hashed pieces, one `frames.log` column each), with 36 mask lines,. Strided masks cover about 2,500 ID fields.
+Version 7 covers about 1.33 MB of `.data`: 19 regions in 22 range lines (121 hashed pieces, one `frames.log` column each), with 36 mask lines,. Strided masks cover about 2,500 ID fields.
 
 Small blocks whose differences were not yet localized are split into 16- or 32-byte pieces, so that a failure shows which bytes are involved and the other pieces still verify: `0x883738`, `0x9e2ed0`, `0xa47130`, `0xa4a500`.
 
@@ -28,6 +28,11 @@ History:
 
   These masks change the hashes of 5 pieces (`0x789cf0`, `0x883738`, `0x883758`, `0x9e0ce8`, `0xa47330`). Logs recorded with v3/v4 (#8–#12) are compared with their own version and `--drop` for those pieces; #13 is recorded with v5.
 - **v6**: `0x7be6c0` is masked as a whole dword. It is a heap pointer, and v1–v5 masked only its low byte. Across 30 runs piece `0x7be6a0` took a few constant values, independent of the replay, and tick-paired dumps differ in `0x7be6c1` only. This changes the hash of piece `0x7be6a0`.
+- **v7** (graphics-hle session, from the native build's comparisons with replay #8 and VS04):
+  - the 5 `.p` archive contexts at `0x7bf138` + k×0x11c (`FUN_0042d820`) get their file handle (`+0x0`) and their `malloc`'d entry-table pointer (`+0x118`) masked as dwords, replacing the 2-byte mask at `0x7bf488`. Evidence: whole-`.data` dumps from 10 reference runs in `runs/` show the handles at `0x7bf370`/`0x7bf5a8` as `cc`/`c8` or `d0`/`cc`, and the pointer at `0x7bf488` taking 7 different values; the native build's handle numbering and heap layout differ from Wine's, so these were its only differing fields in replay #8's playback;
+  - the CPU clock on the system-information page, `0x789e51` (9 bytes, "1.005 GHz"), replaces the 1-byte mask at `0x789e55`. It is measured with `rdtsc` over `Sleep(200)` (`0x4172f0`); the same 10 reference runs read 1.002, 1.003 and 1.005 GHz.
+
+  v7 changes the hashes of pieces `0x789cf0`, `0x7bf2a0` and `0x7bf6a0`: compare v7 logs with older ones using `--drop` on those pieces.
 
 ## Method
 
