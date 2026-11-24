@@ -37,6 +37,7 @@
 #include "gfx.h"
 #include "host.h"
 #include "movie.h"
+#include "png.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -85,6 +86,9 @@ static struct Graph {
 } g;
 
 static double key_at = -1;          /* MBR_MOVIE_KEY (hle_dshow_keys) */
+static int force_decode;            /* MBR_MOVIE_DECODE=1: decode in unpaced runs too (tests) */
+static double dump_t[32];           /* MBR_MOVIE_DUMP: movie positions whose picture is written as PNG */
+static int dump_n, dump_i;
 static int key_dik = 0x31;
 static uint8_t key_table[256];
 static int movie_mode = -1;         /* MBR_MOVIE: 1 play, 0 end at once, -1 unset */
@@ -103,6 +107,14 @@ __attribute__((weak)) int movie_be_open(const char *guest_path) { (void)guest_pa
 __attribute__((weak)) void movie_be_close(void) {}
 __attribute__((weak)) int movie_be_frame(double t, const uint8_t **rgba, int *w, int *h) { (void)t; (void)rgba; (void)w; (void)h; return -1; }
 __attribute__((weak)) void movie_be_state(int running, double t) { (void)running; (void)t; }
+__attribute__((weak)) void movie_be_mix(int32_t *acc, double pos, int n) { (void)acc; (void)pos; (void)n; }
+__attribute__((weak)) double movie_be_picture_time(void) { return -1; }
+
+/* the mixer's extra source (hle_sound.h): the movie's sound while it runs */
+static void mix_movie(int32_t *acc, double t, int n)
+{
+    if (g.exists && g.shows && g.rendered && g.state == 2 && !g.completed) movie_be_mix(acc, t - g.t0, n);
+}
 
 /* ------------------------------------------------------------------ helpers */
 static void wide_to_ansi(uint32_t w, char *out, size_t n)
@@ -591,6 +603,14 @@ uint32_t hle_dshow_create(uint32_t riid, uint32_t ppv)
         read_env = 1;
         const char *v = getenv("MBR_MOVIE");
         if (v && *v) movie_mode = (!strcmp(v, "0") || !strcasecmp(v, "end")) ? 0 : 1;
+        v = getenv("MBR_MOVIE_DECODE");
+        force_decode = v && atoi(v) > 0;
+        v = getenv("MBR_MOVIE_DUMP");
+        for (const char *q = v; q && *q && dump_n < 32;) {
+            dump_t[dump_n++] = atof(q);
+            q = strchr(q, ',');
+            if (q) q++;
+        }
         v = getenv("MBR_MOVIE_KEY");
         if (v && *v) {
             key_at = atof(v);
@@ -611,6 +631,7 @@ uint32_t hle_dshow_create(uint32_t riid, uint32_t ppv)
     }
     g.exists = 1;
     g.refs = 1;
+    snd_set_extra_source(mix_movie);
     wr32(ppv, graph_iface(idx));
     hle_log("  DirectShow: filter graph created (back end %s, MBR_MOVIE %s)\n", movie_be_name(),
             movie_mode < 0 ? "unset" : movie_mode ? "play" : "end");
@@ -635,6 +656,19 @@ const uint8_t *hle_dshow_keys(void)
 
 static void present_movie(void);
 
+static void dump_pictures(double pos, const uint8_t *px, int w, int h)
+{
+    while (dump_i < dump_n && pos >= dump_t[dump_i]) {
+        const char *o = getenv("MBR_OUT");
+        char path[1100];
+        snprintf(path, sizeof path, "%s/movie_%06d.png", o && *o ? o : "out/run/frames", (int)lround(dump_t[dump_i] * 1000));
+        int ok = png_write(path, w, h, 4, px) == 0;
+        hle_log("  DirectShow: MBR_MOVIE_DUMP %.3f s: position %.4f s, picture time %.4f s -> %s%s\n", dump_t[dump_i], pos,
+                movie_be_picture_time(), path, ok ? "" : " (write failed)");
+        dump_i++;
+    }
+}
+
 void hle_dshow_poll(void)
 {
     if (!g.exists) return;
@@ -646,6 +680,14 @@ void hle_dshow_poll(void)
     const HostConfig *h = host_config();
     if (!h) return;
     if (!h->pace) {
+        if (force_decode) { /* tests: pictures on the guest clock instead of real time */
+            static double vnext;
+            double s = hle_sound_clock();
+            if (s >= vnext || s + 1.0 < vnext) {
+                vnext = s + 1.0 / 60.0;
+                if (hle_gfx_init() == 0) present_movie();
+            }
+        }
 #if defined(__EMSCRIPTEN__)
         host_breathe(); /* the limiter would have, every ~100 ms */
 #endif
@@ -679,7 +721,11 @@ static void present_movie(void)
 {
     const uint8_t *px = NULL;
     int w = 0, h = 0;
-    int r = g.shows ? movie_be_frame(now_pos(), &px, &w, &h) : -1;
+    /* only paced runs decode: unpaced runs show nothing anyway, and stay independent of the decoder */
+    const HostConfig *hc = host_config();
+    double pos = now_pos();
+    int r = g.shows && hc && (hc->pace || force_decode) ? movie_be_frame(pos, &px, &w, &h) : -1;
+    if (r >= 0 && px) dump_pictures(pos, px, w, h);
     if (r == 1 && px && (!movie_rt || w != movie_rt_w || h != movie_rt_h)) {
         movie_rt = gfx_target_new(w, h);
         movie_rt_w = w;

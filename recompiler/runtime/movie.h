@@ -28,3 +28,8 @@ int movie_be_frame(double t, const uint8_t **rgba, int *w, int *h);
 /* Playback started (running = 1) or stopped/paused (0) at position t: a back end with its
  * own sound output follows this. */
 void movie_be_state(int running, double t);
+/* Add the sound at stream position pos (seconds) for n stereo output frames at SND_RATE
+ * into acc (16-bit scale). Only what movie_be_frame() already decoded: silence otherwise. */
+void movie_be_mix(int32_t *acc, double pos, int n);
+/* Stream time of the picture movie_be_frame() last returned (-1 if none): for the logs. */
+double movie_be_picture_time(void);
