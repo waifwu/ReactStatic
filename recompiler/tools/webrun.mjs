@@ -182,13 +182,20 @@ if (browser === 'chrome') {
     'user_pref("browser.shell.checkDefaultBrowser", false);', 'user_pref("browser.startup.homepage_override.mstone", "ignore");',
     'user_pref("browser.aboutwelcome.enabled", false);', 'user_pref("datareporting.policy.dataSubmissionEnabled", false);',
     'user_pref("browser.sessionstore.resume_from_crash", false);', 'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);',
-    'user_pref("browser.tabs.warnOnClose", false);', 'user_pref("app.update.enabled", false);', '',
+    'user_pref("browser.tabs.warnOnClose", false);', 'user_pref("app.update.enabled", false);',
+    'user_pref("devtools.console.stdout.content", true);', // the page's console to browser.log
+    // a test browser killed at a timeout counts as a crashed start-up; after three, Firefox
+    // waits on a safe-mode prompt, which a headless instance never answers
+    'user_pref("toolkit.startup.max_resumed_crashes", -1);', '',
   ].join('\n'));
-  proc = spawn(BIN.firefox, [...(opt.headless ? ['--headless'] : []), '--no-remote', '--new-instance', '--profile', profile, url], { stdio: 'ignore' });
+  const log = openSync(join(outDir, 'browser.log'), 'w');
+  proc = spawn(BIN.firefox, [...(opt.headless ? ['--headless'] : []), '--no-remote', '--new-instance', '--profile', profile, url], { stdio: ['ignore', log, log] });
 } else if (browser === 'safari') {
   spawn('open', ['-a', 'Safari', url], { stdio: 'ignore' });
 } else { console.error(`unknown browser ${browser}`); process.exit(2); }
 
+// the browser is ours: do not leave it running (holding its profile) if this script is stopped
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => { if (proc) proc.kill('SIGTERM'); process.exit(130); });
 console.log(`${cmd} in ${browser}: ${url}`);
 const t0 = Date.now();
 const result = await Promise.race([done, new Promise((r) => setTimeout(() => r({ timeout: true }), TIMEOUT))]);

@@ -39,7 +39,7 @@ function show(kind, html) {
   m.innerHTML = html;
   m.hidden = false;
 }
-function status(text) { $('status').textContent = text; }
+function status(text) { $('status').textContent = text; console.log(`[play] ${text}`); }
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 // ------------------------------------------------------------ canvas size
@@ -235,6 +235,7 @@ async function main() {
   const thrown = (e) => {
     if (e && e.name === 'ExitStatus') { finishRun(e.status); return; }
     stderr.push(`fatal: ${e && e.name ? `${e.name}: ${e.message}\n` : ''}${e && e.stack || e}`);
+    console.error(stderr[stderr.length - 1]);
     finishRun(136);
   };
   // The runtime also reports its own stop (hle_stop, after flushing its files) just before
@@ -253,7 +254,7 @@ async function main() {
       mbr: host,
       locateFile: (p) => new URL(`./build/${p}`, import.meta.url).href,
       print: (line) => { stderr.push(line); },
-      printErr: (line) => { stderr.push(line); if (!unattended) console.log(line); },
+      printErr: (line) => { stderr.push(line); console.log(line); },
       preRun: [(M) => {
         Object.assign(M.ENV, env);
         M.FS.writeFile('/mbr.exe', exe);
