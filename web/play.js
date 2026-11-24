@@ -237,6 +237,11 @@ async function main() {
     stderr.push(`fatal: ${e && e.name ? `${e.name}: ${e.message}\n` : ''}${e && e.stack || e}`);
     finishRun(136);
   };
+  // The runtime also reports its own stop (hle_stop, after flushing its files) just before
+  // exit(). Emscripten 7 with Asyncify swallows the ExitStatus when other stacks are still
+  // suspended and does not call onExit, so that report is what ends the run there.
+  const recordStop = host.onStop;
+  host.onStop = (why, ok, ...rest) => { recordStop(why, ok, ...rest); setTimeout(() => finishRun(ok ? 0 : 2), 0); };
   window.addEventListener('error', (e) => thrown(e.error || e.message));
   window.addEventListener('unhandledrejection', (e) => thrown(e.reason));
 
@@ -304,7 +309,8 @@ async function main() {
   const summary = {
     build: buildName, mode, userAgent: navigator.userAgent, renderer: glRenderer(),
     exitCode, stop: host.stop, frames: host.frames,
-    timing: { ...timing, firstFrameMs: firstFrame === null ? null : firstFrame - t0, runMs: tEnd - tStart },
+    // performance.now() counts from the navigation start: *SinceNavigation includes loading the page itself
+    timing: { ...timing, firstFrameMs: firstFrame === null ? null : firstFrame - t0, firstFrameSinceNavigationMs: firstFrame, pageScriptStartMs: t0, runMs: tEnd - tStart },
     reads: { ...host.stats, cache: fs.cache ? { ...fs.cache.stats } : null },
     fibers: Module.mbrFibers ? Module.mbrFibers.switches : 0,
     crossOriginIsolated: self.crossOriginIsolated === true,

@@ -216,7 +216,7 @@ console.log(`renderer: ${s.renderer}; build ${s.build}; visibility ${s.visibilit
 console.log(`stop: ${s.stop ? s.stop.why : '(none)'}; exit code ${s.exitCode}; frames ${s.frames}`);
 if (s.stop) console.log(`  HLE calls ${s.stop.calls}, unknown-target traps ${s.stop.traps}, unimplemented imports ${s.stop.unimplemented}`);
 const t = s.timing;
-console.log(`  mount ${t.mountMs.toFixed(0)} ms, build load ${t.buildLoadMs.toFixed(0)} ms, first frame at ${t.firstFrameMs === null ? '-' : t.firstFrameMs.toFixed(0)} ms, run ${(t.runMs / 1000).toFixed(2)} s (${(s.frames * 1000 / t.runMs).toFixed(1)} fps overall)`);
+console.log(`  page script at ${t.pageScriptStartMs === undefined ? '-' : t.pageScriptStartMs.toFixed(0)} ms after navigation; mount ${t.mountMs.toFixed(0)} ms, build load ${t.buildLoadMs.toFixed(0)} ms, first frame ${t.firstFrameMs === null ? '-' : t.firstFrameMs.toFixed(0)} ms after the page script (${t.firstFrameSinceNavigationMs ? t.firstFrameSinceNavigationMs.toFixed(0) : '-'} ms after navigation), run ${(t.runMs / 1000).toFixed(2)} s (${(s.frames * 1000 / t.runMs).toFixed(1)} fps overall)`);
 if (s.memory) console.log(`  memory: ${s.memory.totalMiB} MiB wasm memory; non-zero pages: guest ${s.memory.guestMiB.toFixed(1)} MiB (highest address ${s.memory.highestGuestAddress.toString(16)}), host ${s.memory.hostMiB.toFixed(1)} MiB`);
 console.log(`  reads: ${s.reads.readsSync} from cache, ${s.reads.readsAsync} awaited (${s.reads.readWaitMs.toFixed(0)} ms suspended), ${(s.reads.bytesRead / 1048576).toFixed(1)} MiB; fiber switches ${s.fibers}`);
 console.log(`results in ${outDir} (${seconds.toFixed(1)} s)`);

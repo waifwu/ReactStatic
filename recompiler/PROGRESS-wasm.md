@@ -43,10 +43,12 @@ One thing in the task could not be done as written: **Emscripten was not install
 
 ## Toolchain
 
-- **What was used:** Emscripten 3.1.39 (clang 17, Binaryen) from `/Applications/Unity/Hub/Editor/6000.2.1f1/PlaybackEngines/WebGLSupport/BuildTools/Emscripten`, an x86-64 build running under Rosetta. `tools/unity_emcc.sh` writes a wrapper `out/em/emcc` and copies Unity's prebuilt library cache (1.6 GB) to `out/em/cache`, used frozen. Build time for both modes from scratch: about 1 minute with `-j8`.
+- **Emscripten 7.0.1 from Homebrew** (`brew install emscripten`; approved by the user through the coordinating session). Only the `emscripten` and `yuicompressor` formulae were added: Homebrew also wanted to upgrade 12 installed dependencies (node, openjdk and others), which the approval did not cover, so the install used `--ignore-dependencies` and upgraded nothing. Emscripten builds its system libraries into its own cache on first use; that is the only other thing it wrote.
+- **Build time** for one mode from scratch: about 8–10 s with `-j8` once the system libraries are cached.
+- **Also built and checked with Emscripten 3.1.39** (the copy inside Unity's WebGL build support, run through `tools/unity_emcc.sh` with a private cache copy), before the install was approved. Every check below first passed with that compiler, then again with 7.0.1. Measurements are for 7.0.1 unless marked.
+- **One change for 7.0.1:** it rejects hex values for size settings, so `-sGLOBAL_BASE` is given in decimal. Nothing else differed.
 - **No ports:** the host layer uses Emscripten's own HTML5/WebGL API instead of the SDL2 port, and PNG dumps do not use zlib, so the build downloads nothing.
-- **Not verified with a current Emscripten.** The Makefile takes any `emcc` (`EMCC=`). To keep that likely to work, the build avoids version-specific features: JSPI is wrapped by the page (below), the shadow-stack pointer is set by our own three-line assembly function, and the page gets the wasm memory from the runtime instead of relying on which views Emscripten exports. Flags that may need attention on a newer version: `-sGLOBAL_BASE` with the stack placed after the data (the runtime checks the result at start-up and stops with a message if host data lies below `GUEST_TOP`), and export-name minification (the JSPI wrapper needs the names `mbr_main` and `mbr_fiber_entry`, and says so if they are missing).
-- **Speed and size numbers below are for this compiler.** A current LLVM may give different ones.
+- **Version independence, on purpose:** JSPI is wrapped by the page (below), the shadow-stack pointer is set by our own three-line assembly function, and the page gets the wasm memory from the runtime instead of relying on which views Emscripten exports. The same sources build unchanged with 3.1.39 and 7.0.1. Start-up checks that the link put Emscripten's data above the guest space and stops with a message otherwise.
 
 ## Decisions, with measurements
 
