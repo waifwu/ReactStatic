@@ -17,6 +17,7 @@
 #define _DARWIN_C_SOURCE
 #include "hle.h"
 #include "hle_thread.h"
+#include "hle_sound.h"
 #include "host.h"
 #include "layout.h"
 
@@ -57,7 +58,7 @@ typedef struct { emscripten_fiber_t f; void *cstack, *astack; int inited; } Fibe
 typedef struct { void *cstack; uintptr_t sp; int fresh; } Fiber;
 #endif
 
-enum { T_FREE, T_READY, T_SLEEP, T_WAIT, T_DONE };
+enum { T_FREE, T_READY, T_SLEEP, T_WAIT, T_DONE, T_WAITN };
 
 typedef struct Thr {
     int state;
@@ -72,6 +73,10 @@ typedef struct Thr {
     uint32_t exit_code;
     unsigned long switches_in;
     uint32_t gen;                   /* bumped when the slot is reused, so stale handles see a finished thread */
+    int prio;                       /* SetThreadPriority */
+    int wn, wall;                   /* T_WAITN: handles waited for, all or any */
+    uint32_t wh[64];
+    ThrWaitTest wtest;
 } Thr;
 
 static Thr thr[MAX_THREADS] = { [0] = { .state = T_READY } }; /* fiber 0 is the main thread */
@@ -89,6 +94,7 @@ int thr_current(void) { return cur; }
  * and they repeat exactly. */
 static int clock_virtual = -1;
 static double vclock, rclock0, vframe;
+static double creep_total, creep_frame; /* per-query creep not absorbed by a frame snap (sound clock) */
 
 static void clock_init(void)
 {
@@ -124,7 +130,14 @@ double hle_clock(void)
         return t;
     }
     vclock += 1e-6;
+    creep_frame += 1e-6;
     return vclock;
+}
+
+double hle_sound_clock(void)
+{
+    clock_init();
+    return clock_virtual ? vclock - creep_total - creep_frame : host_now() - rclock0;
 }
 
 int hle_clock_is_virtual(void)
@@ -138,16 +151,28 @@ void hle_clock_frame(void)
     clock_init();
     if (!clock_virtual) return;
     vframe += 1.0 / 60.0;
-    if (vclock < vframe) vclock = vframe;
-    else vframe = vclock; /* the frame took longer than 1/60 s of guest time (sleeps): restart from here */
+    if (vclock < vframe) {
+        vclock = vframe; /* the snap absorbs this frame's creep */
+    } else {
+        vframe = vclock; /* the frame took longer than 1/60 s of guest time (sleeps): restart from here */
+        creep_total += creep_frame;
+    }
+    creep_frame = 0;
 }
 
 static void clock_wait_until(double t)
 {
     if (clock_virtual) {
         if (vclock < t) vclock = t;
-    } else {
+    } else if (!snd_active()) {
         host_sleep(t - clock_peek());
+    } else {
+        for (;;) { /* keep the host audio FIFO fed while every fiber waits */
+            double left = t - clock_peek();
+            if (left <= 0) break;
+            host_sleep(left < 0.004 ? left : 0.004);
+            snd_pump();
+        }
     }
 }
 
@@ -301,26 +326,71 @@ static int runnable(int i, double now)
         if (thr[t->wait_thr].state == T_DONE) { t->wait_result = 0; t->state = T_READY; return 1; }
         if (t->wake >= 0 && now >= t->wake) { t->wait_result = 0x102; t->state = T_READY; return 1; } /* WAIT_TIMEOUT */
         return 0;
+    case T_WAITN: {
+        int r = -1;
+        if (t->wall) {
+            int k;
+            for (k = 0; k < t->wn && t->wtest(t->wh[k], 0); k++) {}
+            if (k == t->wn) {
+                for (k = 0; k < t->wn; k++) t->wtest(t->wh[k], 1);
+                r = 0;
+            }
+        } else {
+            for (int k = 0; k < t->wn && r < 0; k++)
+                if (t->wtest(t->wh[k], 1)) r = k;
+        }
+        if (r < 0 && t->wake >= 0 && now >= t->wake) r = 0x102;
+        if (r < 0) return 0;
+        t->wait_result = r;
+        t->state = T_READY;
+        return 1;
+    }
     default: return 0;
     }
+}
+
+/* the next runnable fiber after the current one (round robin), raised priorities first;
+ * with no raised thread (every sound-off run) this is the plain round robin */
+static int pick(double now, int include_cur)
+{
+    int last = include_cur ? n_thr : n_thr - 1;
+    for (int k = 1; k <= last; k++) {
+        int i = (cur + k) % n_thr;
+        if (thr[i].prio > 0 && runnable(i, now)) return i;
+    }
+    for (int k = 1; k <= last; k++) {
+        int i = (cur + k) % n_thr;
+        if (runnable(i, now)) return i;
+    }
+    return -1;
 }
 
 /* Run something else if possible; returns once the current thread may continue. */
 static void schedule_ex(int final)
 {
     for (;;) {
+        snd_advance(); /* notifications up to now */
         double now = clock_peek();
-        for (int k = 1; k <= n_thr; k++) {
-            int i = (cur + k) % n_thr;
-            if (runnable(i, now)) {
-                switch_to(i, final);
-                return;
-            }
+        int i = pick(now, 1);
+        if (i >= 0) {
+            switch_to(i, final);
+            return;
         }
         double next = -1;
-        for (int i = 0; i < n_thr; i++)
-            if ((thr[i].state == T_SLEEP || thr[i].state == T_WAIT) && thr[i].wake >= 0 && (next < 0 || thr[i].wake < next))
+        int waitn = 0;
+        for (i = 0; i < n_thr; i++) {
+            if ((thr[i].state == T_SLEEP || thr[i].state == T_WAIT || thr[i].state == T_WAITN) && thr[i].wake >= 0 &&
+                (next < 0 || thr[i].wake < next))
                 next = thr[i].wake;
+            if (thr[i].state == T_WAITN) waitn = 1;
+        }
+        if (waitn) { /* a fiber waits on events: DirectSound signals them when a cursor passes */
+            double w = snd_next_wake();
+            if (w >= 0) {
+                w += clock_peek() - hle_sound_clock(); /* sound clock -> scheduler clock */
+                if (next < 0 || w < next) next = w;
+            }
+        }
         if (next < 0) {
             hle_log("TRAP every guest thread is blocked with no timeout (current thread %d in function %08x)\n", cur,
                     cpu.cur_fn);
@@ -335,14 +405,9 @@ static void schedule(void) { schedule_ex(0); }
 void thr_yield(void)
 {
     if (n_thr == 1) return;
-    double now = clock_peek();
-    for (int k = 1; k < n_thr; k++) {
-        int i = (cur + k) % n_thr;
-        if (runnable(i, now)) {
-            switch_to(i, 0);
-            return;
-        }
-    }
+    snd_advance();
+    int i = pick(clock_peek(), 0);
+    if (i >= 0) switch_to(i, 0);
 }
 
 static void trampoline(void)
@@ -421,6 +486,34 @@ void thr_sleep(uint32_t ms)
     t->state = T_READY;
 }
 
+uint32_t thr_wait_objects(int n, const uint32_t *h, int all, uint32_t timeout_ms, ThrWaitTest test)
+{
+    if (n < 1 || n > 64) return 0xFFFFFFFFu;
+    Thr *t = &thr[cur];
+    t->wn = n;
+    t->wall = all;
+    t->wtest = test;
+    memcpy(t->wh, h, sizeof(uint32_t) * (size_t)n);
+    t->wake = timeout_ms == 0xFFFFFFFFu ? -1 : clock_peek() + timeout_ms / 1000.0;
+    t->state = T_WAITN;
+    snd_advance();
+    if (!runnable(cur, clock_peek())) { /* not satisfied at once: let the others run */
+        if (timeout_ms == 0) {
+            t->wait_result = 0x102;
+        } else {
+            schedule();
+        }
+    }
+    t->state = T_READY;
+    return (uint32_t)t->wait_result;
+}
+
+void thr_set_priority(int target, int prio)
+{
+    if (target >= 0 && target < n_thr) thr[target].prio = prio;
+    hle_log("  thread %d priority %d\n", target, prio);
+}
+
 uint32_t thr_wait(int target, uint32_t timeout_ms)
 {
     if (target <= 0 || target >= n_thr) return 0xFFFFFFFFu;
@@ -438,15 +531,19 @@ uint32_t thr_wait(int target, uint32_t timeout_ms)
 /* for the watchdog and the end-of-run report: what each fiber is doing */
 void thr_dump_states(FILE *f)
 {
-    static const char *st[] = { "free", "ready", "sleeping", "waiting", "finished" };
+    static const char *st[] = { "free", "ready", "sleeping", "waiting", "finished", "waiting for objects" };
     double now = clock_peek();
     for (int i = 0; i < n_thr; i++) {
         const CPU *c = i == cur ? &cpu : &thr[i].cpu;
         fprintf(f, "    fiber %d%s: %s, last guest function %08x, esp %08x", i, i == cur ? " (running)" : "", st[thr[i].state],
                 c->cur_fn, c->r[R_ESP]);
-        if (thr[i].state == T_SLEEP || (thr[i].state == T_WAIT && thr[i].wake >= 0))
+        if (thr[i].state == T_SLEEP || ((thr[i].state == T_WAIT || thr[i].state == T_WAITN) && thr[i].wake >= 0))
             fprintf(f, ", wakes in %.3f s", thr[i].wake - now);
         if (thr[i].state == T_WAIT) fprintf(f, ", waiting for fiber %d", thr[i].wait_thr);
+        if (thr[i].state == T_WAITN) {
+            fprintf(f, ", waiting for %s of", thr[i].wall ? "all" : "any");
+            for (int k = 0; k < thr[i].wn; k++) fprintf(f, " %08x", thr[i].wh[k]);
+        }
         /* return addresses on the guest stack, to place the wait */
         fprintf(f, "\n      stack:");
         for (int k = 0, n = 0; k < 64 && n < 8; k++) {
@@ -467,7 +564,7 @@ void thr_report(FILE *f)
     if (n_thr == 1) return;
     thr_dump_states(f);
     fprintf(f, "  guest threads: %d created, %lu switches\n", n_thr - 1, n_switches);
-    static const char *st[] = { "free", "ready", "sleeping", "waiting", "finished" };
+    static const char *st[] = { "free", "ready", "sleeping", "waiting", "finished", "waiting for objects" };
     for (int i = 1; i < n_thr; i++)
         fprintf(f, "    thread %d entry %08x: %s, ran %lu times\n", i, thr[i].entry, st[thr[i].state], thr[i].switches_in);
 }

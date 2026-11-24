@@ -179,3 +179,81 @@ EM_JS(void, js_host_canvas_capture, (unsigned frame), {
 });
 
 void host_canvas_capture(unsigned frame) { js_host_canvas_capture(frame); }
+
+/* ------------------------------------------------------------------ audio output (host.h)
+ * The page's audio module (web/lib/audio.js) posts the frames to an AudioWorklet. Without a
+ * page host (wasm-node) there is no output. */
+EM_JS(int, js_audio_open, (int rate, double latency), {
+    const m = Module.mbr;
+    return m && m.audio ? m.audio.open(rate, latency) : -1;
+});
+EM_JS(void, js_audio_write, (double at, const int16_t *p, int frames), {
+    Module.mbr.audio.write(at, HEAP16.subarray(p >> 1, (p >> 1) + 2 * frames));
+});
+EM_JS(void, js_audio_commit, (double at), { Module.mbr.audio.commitTo(at); });
+EM_JS(double, js_audio_stat, (int k), {
+    const a = Module.mbr && Module.mbr.audio;
+    const s = a && a.stats;
+    if (!a) return 0;
+    switch (k) {
+    case 0: return a.state === 'on' ? 1 : 0;
+    case 1: return a.latency;
+    case 2: return a.ctx ? (a.ctx.baseLatency || 0) + (a.ctx.outputLatency || 0) : 0;
+    }
+    if (!s) return 0;
+    switch (k) {
+    case 3: return s.quanta;
+    case 4: return s.underruns;
+    case 5: return s.quanta * 128;
+    case 6: return s.silence;
+    case 7: return s.late;
+    case 8: return isFinite(s.lagMin) ? s.lagMin : 0;
+    case 9: return isFinite(s.lagMax) ? s.lagMax : 0;
+    case 10: return s.lagSum;
+    case 11: return isFinite(s.aheadMin) ? s.aheadMin : 0;
+    case 12: return isFinite(s.ratioMin) ? s.ratioMin : 0;
+    case 13: return isFinite(s.ratioMax) ? s.ratioMax : 0;
+    case 14: return s.held || 0;
+    }
+    return 0;
+});
+
+static int audio_open;
+
+int host_audio_open(int rate, double latency)
+{
+    audio_open = js_audio_open(rate, latency) == 0;
+    return audio_open ? 0 : -1;
+}
+
+void host_audio_write(int64_t at, const int16_t *lr, int frames)
+{
+    if (audio_open && frames > 0) js_audio_write((double)at, lr, frames);
+}
+
+void host_audio_commit(int64_t committed)
+{
+    if (audio_open) js_audio_commit((double)committed);
+}
+
+void host_audio_stats(HostAudioStats *s)
+{
+    memset(s, 0, sizeof *s);
+    s->open = (int)js_audio_stat(0);
+    s->latency = js_audio_stat(1);
+    s->device_buffer = js_audio_stat(2);
+    s->callbacks = (unsigned long)js_audio_stat(3);
+    s->underruns = (unsigned long)js_audio_stat(4);
+    s->frames_out = (unsigned long long)js_audio_stat(5);
+    s->frames_silence = (unsigned long long)js_audio_stat(6);
+    s->frames_late = (unsigned long long)js_audio_stat(7);
+    s->lag_min = js_audio_stat(8);
+    s->lag_max = js_audio_stat(9);
+    s->lag_sum = js_audio_stat(10);
+    s->ahead_min = js_audio_stat(11);
+    s->ratio_min = js_audio_stat(12);
+    s->ratio_max = js_audio_stat(13);
+    s->frames_held = (unsigned long long)js_audio_stat(14);
+}
+
+void host_audio_close(void) {}

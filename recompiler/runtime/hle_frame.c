@@ -16,6 +16,7 @@
  * the waiting differs (pace), because a browser frame ends by suspending the wasm stack. */
 #include "hle.h"
 #include "hle_gfx.h"
+#include "hle_sound.h"
 #include "hle_thread.h"
 #include "gfx.h"
 #include "host.h"
@@ -638,6 +639,7 @@ static void pace(int mode)
         if (left <= 0) break;
         thr_yield();
         host_poll();
+        snd_pump();
         if (left > 0.002) host_sleep(left - 0.0015);
     }
 }
@@ -681,6 +683,7 @@ static void frame_limiter(void)
         thr_yield();
         pace(mode);
         hle_gfx_present_backbuffer();
+        snd_frame(frame_no);
 #if defined(__EMSCRIPTEN__)
         for (int i = 0; i < canvas_at_n; i++)
             if (canvas_at[i] == frame_no) host_canvas_capture(frame_no);

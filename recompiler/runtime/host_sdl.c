@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 
 static HostConfig hc;
 static SDL_Window *win;
@@ -158,6 +159,151 @@ void host_sleep(double s)
     if (s <= 0) return;
     struct timespec ts = { (time_t)s, (long)((s - (double)(time_t)s) * 1e9) };
     nanosleep(&ts, NULL);
+}
+
+/* ------------------------------------------------------------------ audio output
+ * host.h. A ring of AFIFO frames indexed by absolute position. The mixer (main thread)
+ * writes committed and speculative frames; SDL's audio thread reads from position `rd`.
+ * The device starts `latency` behind the first committed position and is steered back to
+ * that lag by resampling its input by at most 0.5 %, except while the committed position
+ * stands still (a main-thread stall), when it just plays on into the speculation. If it
+ * runs past everything written it plays silence and keeps going in time, so a long stall
+ * leaves a gap instead of a growing delay. */
+#include <stdatomic.h>
+
+#define AFIFO (1u << 16)                 /* frames (1.49 s at 44.1 kHz) */
+#define AGUARD 256                       /* frames the device may already have taken beyond rd */
+static int16_t afifo[AFIFO * 2];
+static _Atomic int64_t a_rd = -1, a_wend, a_commit;
+static SDL_AudioDeviceID adev;
+static int arate;
+static double alat, aphase, aopen_t, acommit_t;
+static int64_t acommit_seen = -1;
+static HostAudioStats ast;
+
+static void audio_cb(void *ud, Uint8 *stream, int len)
+{
+    (void)ud;
+    int16_t *out = (int16_t *)(void *)stream;
+    int n = len / 4;
+    int64_t c = atomic_load_explicit(&a_commit, memory_order_acquire);
+    int64_t w = atomic_load_explicit(&a_wend, memory_order_acquire);
+    int64_t r = atomic_load_explicit(&a_rd, memory_order_relaxed);
+    double now = host_now();
+    if (r < 0) { /* first callback: start `latency` behind the committed position */
+        r = c - (int64_t)(alat * arate);
+        aphase = 0;
+    }
+    if (c != acommit_seen) { acommit_seen = c; acommit_t = now; }
+    int stalled = now - acommit_t > 0.030; /* the main thread has not committed for a while */
+    double lag = (double)(c - r) / arate;
+    if (ast.callbacks == 0 || lag < ast.lag_min) ast.lag_min = lag;
+    if (lag > ast.lag_max) ast.lag_max = lag;
+    ast.lag_sum += lag;
+    double ahead = (double)(w - r) / arate;
+    if (ast.callbacks == 0 || ahead < ast.ahead_min) ast.ahead_min = ahead;
+    ast.callbacks++;
+    double ratio = 1.0;
+    if (!stalled) {
+        if (lag - alat > 0.150) { /* far behind after a stall: jump back to the target lag */
+            int64_t skip = c - (int64_t)(alat * arate) - r;
+            ast.frames_late += (unsigned long long)skip;
+            r += skip;
+            lag = alat;
+        } else if (lag < alat - 0.150) { /* ahead of the mix (a fast device clock): wait for it */
+            memset(out, 0, (size_t)len);
+            ast.frames_held += (unsigned long long)n;
+            ast.frames_out += (unsigned long long)n;
+            return;
+        }
+        ratio = 1.0 + 0.05 * (lag - alat); /* 20 ms too far behind: 0.1 % faster */
+        if (ratio > 1.005) ratio = 1.005;
+        if (ratio < 0.995) ratio = 0.995;
+    }
+    if (ast.ratio_min == 0 || ratio < ast.ratio_min) ast.ratio_min = ratio;
+    if (ratio > ast.ratio_max) ast.ratio_max = ratio;
+    int missing = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t k = r + (int64_t)aphase;
+        double f = aphase - (double)(int64_t)aphase;
+        if (k + 1 >= w) {
+            out[2 * i] = out[2 * i + 1] = 0;
+            missing++;
+        } else {
+            const int16_t *a = &afifo[(uint64_t)k % AFIFO * 2], *b = &afifo[(uint64_t)(k + 1) % AFIFO * 2];
+            out[2 * i] = (int16_t)lrint(a[0] + (b[0] - a[0]) * f);
+            out[2 * i + 1] = (int16_t)lrint(a[1] + (b[1] - a[1]) * f);
+        }
+        aphase += ratio;
+    }
+    r += (int64_t)aphase;
+    aphase -= (double)(int64_t)aphase;
+    if (missing) {
+        if (ast.n_underrun_at < 32) ast.underrun_at[ast.n_underrun_at++] = now - aopen_t;
+        ast.underruns++;
+        ast.frames_silence += (unsigned long long)missing;
+    }
+    ast.frames_out += (unsigned long long)n;
+    atomic_store_explicit(&a_rd, r, memory_order_release);
+}
+
+int host_audio_open(int rate, double latency)
+{
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        fprintf(stderr, "SDL audio: %s\n", SDL_GetError());
+        return -1;
+    }
+    SDL_AudioSpec want, have;
+    memset(&want, 0, sizeof want);
+    want.freq = rate;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = 256;
+    want.callback = audio_cb;
+    arate = rate;
+    alat = latency > 0 ? latency : 0.030;
+    adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (!adev) {
+        fprintf(stderr, "SDL_OpenAudioDevice: %s\n", SDL_GetError());
+        return -1;
+    }
+    ast.open = 1;
+    aopen_t = host_now();
+    ast.latency = alat;
+    ast.device_buffer = (double)have.samples / have.freq;
+    SDL_PauseAudioDevice(adev, 0);
+    return 0;
+}
+
+void host_audio_write(int64_t at, const int16_t *lr, int frames)
+{
+    if (!adev) return;
+    int64_t r = atomic_load_explicit(&a_rd, memory_order_acquire);
+    int64_t lo = r < 0 ? 0 : r + AGUARD; /* the device may already hold frames up to here */
+    if (at < lo) {
+        int64_t d = lo - at;
+        if (d >= frames) return;
+        lr += 2 * d;
+        frames -= (int)d;
+        at = lo;
+    }
+    if (r >= 0 && at + frames > r + (int64_t)AFIFO - AGUARD) frames = (int)(r + (int64_t)AFIFO - AGUARD - at);
+    for (int i = 0; i < frames; i++) {
+        afifo[(uint64_t)(at + i) % AFIFO * 2] = lr[2 * i];
+        afifo[(uint64_t)(at + i) % AFIFO * 2 + 1] = lr[2 * i + 1];
+    }
+    if (frames > 0 && at + frames > atomic_load_explicit(&a_wend, memory_order_relaxed))
+        atomic_store_explicit(&a_wend, at + frames, memory_order_release);
+}
+
+void host_audio_commit(int64_t committed) { atomic_store_explicit(&a_commit, committed, memory_order_release); }
+
+void host_audio_stats(HostAudioStats *s) { *s = ast; }
+
+void host_audio_close(void)
+{
+    if (adev) SDL_CloseAudioDevice(adev);
+    adev = 0;
 }
 
 void host_shutdown(void)

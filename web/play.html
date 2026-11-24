@@ -17,6 +17,9 @@
   #canvas { background: #000; display: block; outline: none; }
   #message { max-width: 70ch; }
   #message pre { white-space: pre-wrap; }
+  #sound { font: inherit; font-size: .88em; padding: 2px 10px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: inherit; }
+  #sound.waiting { border-color: currentColor; font-weight: 600; cursor: pointer; }
+  #sound.failed { color: var(--bad, #c33); }
 </style>
 <script type="module" src="play.js"></script>
 </head>
@@ -25,6 +28,7 @@
   <h1>MELTY BLOOD ReACT</h1>
   <span class="keys">Player 1: arrow keys, <kbd>N</kbd> <kbd>M</kbd> <kbd>,</kbd> <kbd>.</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> (<kbd>N</kbd> confirms)</span>
   <a href="./index.html">Import page</a>
+  <button id="sound" type="button" hidden></button>
   <span id="status" aria-live="polite">Loading…</span>
 </div>
 <div id="stage">

@@ -22,6 +22,32 @@ double host_now(void);              /* seconds, monotonic */
 void host_sleep(double seconds);
 void host_shutdown(void);
 
+/* Audio output (hle_sound.h): interleaved stereo int16 frames at SND_RATE, written at
+ * absolute positions (output frame 0 = DirectSoundCreate8). The mixer, on the main thread,
+ * commits frames up to the guest's sound clock and also writes a speculative stretch beyond
+ * it; the device plays about `latency` behind the committed position, so committed frames
+ * normally replace speculative ones before they are heard, and during a main-thread stall the
+ * device plays the speculation instead of silence. Writes behind what the device has already
+ * taken are dropped. The device side may resample by a fraction of a percent to follow the
+ * drift between its clock and the guest clock; none of this reaches guest state. */
+typedef struct HostAudioStats {
+    int open;                         /* the device is running */
+    double latency;                   /* target lag of the device behind the committed position, seconds */
+    double device_buffer;             /* the device's own buffer, seconds */
+    unsigned long callbacks, underruns;/* device callbacks; those that ran out of written frames */
+    unsigned long long frames_out, frames_silence, frames_late, frames_held; /* late: skipped after a stall; held: silence while ahead of the mix */
+    double lag_min, lag_max, lag_sum; /* committed position minus device position, seconds (sum / callbacks = mean) */
+    double ahead_min;                 /* least written audio ahead of the device, seconds */
+    double ratio_min, ratio_max;      /* drift resampling ratio range */
+    double underrun_at[32];           /* when the first underruns happened, seconds since the device opened */
+    int n_underrun_at;
+} HostAudioStats;
+int host_audio_open(int rate, double latency_seconds); /* 0 on success */
+void host_audio_write(int64_t at, const int16_t *lr, int frames);
+void host_audio_commit(int64_t committed);  /* frames before this position are final */
+void host_audio_stats(HostAudioStats *s);
+void host_audio_close(void);
+
 #if defined(__EMSCRIPTEN__)
 /* Browser only. All three suspend the calling wasm stack and return later. */
 void host_frame_wait(void);         /* until the next 60 Hz frame boundary, on a display refresh */

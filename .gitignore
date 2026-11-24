@@ -28,6 +28,11 @@ __pycache__/
 *.png
 *.bin
 
+# Captured or extracted game audio (MBR_SOUND_CAPTURE, tools/sound_check.py)
+*.wav
+*.mp3
+*.raw
+
 # Probe logs record local folder paths; frames.log, scripts and .rpd files are kept
 probe.log
 !/web/

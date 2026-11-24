@@ -10,6 +10,10 @@
 //   scale=N|fit          canvas size: N x 640x480, or as large as the window allows (default fit)
 //   smooth=1             bilinear scaling instead of sharp pixels
 //   run=URL              a run configuration (JSON) for unattended runs, see recompiler/tools/webrun.mjs
+//   sound=0|1            sound off or on (default: on when the game runs in real time, which is
+//                        always the case here except in unattended runs; MBR_SOUND)
+//   mute=1               sound runs, but through a gain of 0 (measurements without speakers)
+//   audioLatency=MS      how far the audio device plays behind the game's mix (default 40)
 //
 // A run configuration is { env, files, seed, resetUser, report, collect }:
 //   env        MBR_* variables for the runtime (recompiler/README.md)
@@ -20,9 +24,12 @@
 //   persist    false: do not write the user area back to OPFS when the run ends
 //   keys       [{ frame, code, down }] KeyboardEvents dispatched at those frames (tests the
 //              real keyboard path; scripts in env.MBR_INPUT bypass it)
+//   audio      { autostart, mute, latency }: start the sound without a gesture (only where the
+//              browser allows autoplay), muted, with this latency in ms
 
 import { mountGameFs } from './lib/vfs.js';
 import { hasJspi, installJspi } from './lib/jspi.js';
+import { createAudioOutput } from './lib/audio.js';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
@@ -113,6 +120,34 @@ function glRenderer() {
     if (lose) lose.loseContext();
     return r;
   } catch (e) { return `error: ${e.message}`; }
+}
+
+// ------------------------------------------------------------ sound: the prompt and the gesture
+function soundUi(a) {
+  const b = $('sound');
+  b.hidden = false;
+  b.disabled = a.state !== 'waiting';
+  b.className = `sound ${a.state}`;
+  b.textContent = {
+    waiting: 'Sound is off: click here or press any key to start it',
+    starting: 'Starting sound…',
+    on: a.ctx ? `Sound on${a.summary().mute ? ' (muted)' : ''}` : 'Sound on',
+    failed: `No sound: ${a.error}`,
+  }[a.state] || 'Sound off';
+}
+
+function wireSound(audio, autostart) {
+  const go = () => {
+    if (audio.state === 'waiting') audio.start();
+    else if (audio.ctx && audio.ctx.state === 'suspended' && document.visibilityState === 'visible') audio.ctx.resume(); // a context started without a gesture (autostart) waits for one
+  };
+  $('sound').addEventListener('click', go);
+  // any gesture on the page starts it, the game's own keys included (they still reach the game)
+  window.addEventListener('pointerdown', go, true);
+  window.addEventListener('keydown', go, true);
+  if (autostart) {
+    const tryStart = setInterval(() => { if (audio.state === 'waiting') { clearInterval(tryStart); go(); } }, 50);
+  }
 }
 
 // ------------------------------------------------------------ user-area helpers for unattended runs
@@ -210,8 +245,18 @@ async function main() {
     ...cfg.env,
   };
   if (params.get('pace')) env.MBR_PACE = params.get('pace');
+  if (params.get('sound')) env.MBR_SOUND = params.get('sound') === '0' ? '0' : '1';
 
   const host = makeHost(fs, cfg);
+  const audioCfg = cfg.audio || {};
+  const audio = createAudioOutput({
+    workletUrl: new URL('./lib/audio-worklet.js', import.meta.url).href,
+    latency: Number(params.get('audioLatency') || audioCfg.latency || 40) / 1000,
+    mute: params.get('mute') === '1' || !!audioCfg.mute,
+    onState: soundUi,
+  });
+  host.audio = audio;
+  wireSound(audio, !!audioCfg.autostart);
   const stderr = [];
   let exitCode = null;
   let resolveExit;
@@ -318,6 +363,7 @@ async function main() {
     devicePixelRatio: window.devicePixelRatio,
     visibility: document.visibilityState,
     memory: cfg.collect && host.heap ? touchedPages(host.heap.buffer, 0x30000000) : null,
+    audio: audio.summary(),
   };
   const ok = exitCode === 0;
   status(ok ? `Stopped: ${host.stop ? host.stop.why : 'exit'}` : 'Stopped with an error');

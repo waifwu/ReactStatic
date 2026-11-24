@@ -29,6 +29,10 @@
 //   --replays DIR        extra .rpd files to put in replay\ (repeatable)
 //   --key FRAME:CODE[:HOLD]  a real KeyboardEvent (e.g. 1250:KeyN:6) through the page's keyboard
 //                        path, held for HOLD frames (default 6); needs --paced (repeatable)
+//   --audio              start the page's sound output without a gesture (paced runs; the
+//                        browser must allow autoplay: chrome and firefox are told to), through a
+//                        gain of 0 unless --audible; the worklet's counters go into summary.json
+//   --audible            really play it (Chrome and Firefox are otherwise muted as well)
 // Common options:
 //   --browser B          chrome (default), firefox, safari
 //   --headless           chrome/firefox without a window (software or no vsync: not for timing)
@@ -58,7 +62,7 @@ for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (!a.startsWith('--')) { console.error(`unexpected argument ${a}`); process.exit(2); }
   const k = a.slice(2);
-  const flag = ['headless', 'paced', 'coi', 'keep-open', 'keep-user', 'no-seed'].includes(k);
+  const flag = ['headless', 'paced', 'coi', 'keep-open', 'keep-user', 'no-seed', 'audio', 'audible'].includes(k);
   const v = flag ? true : argv[++i];
   if (k in multi) multi[k].push(v); else opt[k] = v;
 }
@@ -84,6 +88,7 @@ if (!existsSync(join(GAME, 'mbr.exe'))) { console.error(`no mbr.exe in ${GAME}: 
 
 // ------------------------------------------------------------ run configuration
 const cfg = { env: {}, files: {}, seed: [], resetUser: !opt['keep-user'], persist: !!opt['keep-user'], collect: true, report: `/__dev/result/${name}` };
+if (opt.audio) cfg.audio = { autostart: true, mute: !opt.audible };
 const served = new Map(); // /__dev/user/N -> host file
 function seedFile(guestRel, hostFile) {
   const id = `/__dev/user/${served.size}`;
@@ -173,7 +178,8 @@ if (browser === 'chrome') {
   proc = spawn(BIN.chrome, [
     ...(opt.headless ? ['--headless=new'] : []), `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
     '--disable-extensions', '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
-    '--disable-backgrounding-occluded-windows', '--window-size=900,700', '--enable-logging=stderr', '--v=0', url,
+    '--disable-backgrounding-occluded-windows', '--window-size=900,700', '--enable-logging=stderr', '--v=0',
+    ...(opt.audible ? [] : ['--mute-audio']), ...(opt.audio ? ['--autoplay-policy=no-user-gesture-required'] : []), url,
   ], { stdio: ['ignore', 'ignore', openSync(join(outDir, 'browser.log'), 'w')] }); // the page's console ends up in browser.log
 } else if (browser === 'firefox') {
   mkdirSync(profile, { recursive: true });
@@ -186,7 +192,9 @@ if (browser === 'chrome') {
     'user_pref("devtools.console.stdout.content", true);', // the page's console to browser.log
     // a test browser killed at a timeout counts as a crashed start-up; after three, Firefox
     // waits on a safe-mode prompt, which a headless instance never answers
-    'user_pref("toolkit.startup.max_resumed_crashes", -1);', '',
+    'user_pref("toolkit.startup.max_resumed_crashes", -1);',
+    ...(opt.audible ? [] : ['user_pref("media.volume_scale", "0.0");']),
+    ...(opt.audio ? ['user_pref("media.autoplay.default", 0);', 'user_pref("media.autoplay.blocking_policy", 0);'] : []), '',
   ].join('\n'));
   const log = openSync(join(outDir, 'browser.log'), 'w');
   proc = spawn(BIN.firefox, [...(opt.headless ? ['--headless'] : []), '--no-remote', '--new-instance', '--profile', profile, url], { stdio: ['ignore', log, log] });
