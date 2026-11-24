@@ -73,11 +73,13 @@ static void click_list(const char *var, const char *what)
     }
 }
 
-static const char *game_speed(void)
+static const char *env_set(const char *var) /* set and not empty */
 {
-    const char *v = getenv("MBR_GAME_SPEED");
+    const char *v = getenv(var);
     return v && *v ? v : NULL;
 }
+
+static const char *game_speed(void) { return env_set("MBR_GAME_SPEED"); }
 
 void hle_launcher_dialog(uint32_t tmpl)
 {
@@ -85,7 +87,7 @@ void hle_launcher_dialog(uint32_t tmpl)
         hle_log("  launcher: as loaded: %s, %s\n", hle_dlg_checked(1001) ? "full screen" : hle_dlg_checked(1002) ? "windowed" : "no screen mode",
                 hle_dlg_checked(1003) ? "16-bit colour" : hle_dlg_checked(1004) ? "32-bit colour" : "no colour depth");
         click_list("MBR_LAUNCHER", "launcher");
-        if (game_speed() || getenv("MBR_LAUNCHER_DETAIL")) {
+        if (game_speed() || env_set("MBR_LAUNCHER_DETAIL")) {
             hle_log("  launcher: opening Detailed configuration\n");
             click(1039); /* runs dialog 106 to its end; hle_launcher_dialog(106) below */
         }

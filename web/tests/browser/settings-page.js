@@ -203,7 +203,11 @@ async function main() {
       el('#scale').value = '2'; el('#scale').dispatchEvent(new Event('change', { bubbles: true }));
       click('#smooth');
       click('#sound');
+      click('input[name="screenMode"][value="fullscreen"]');
       await saveViaButton();
+      const before = (await W.mbSettings.files())['app.cfg'];
+      assert(before[0] === 1, 'app.cfg does not ask for full screen');
+      assert(JSON.parse(localStorage.getItem(STORAGE_KEY)).screenMode === 'fullscreen', 'the page did not keep full screen');
       const game = document.createElement('iframe');
       game.style.height = '1000px';
       game.src = '../../play.html';
@@ -227,7 +231,11 @@ async function main() {
       assert(q.held.some((l) => l.name === 'mbr-game-running'), 'the game page holds no lock');
       await openPage();
       assert(!D.getElementById('running').hidden, 'the settings page does not warn about the running game');
-      return `${status}; canvas ${c.style.width} x ${c.style.height}, ${c.style.imageRendering}; settings page warns`;
+      // the game answered full screen with windowed and saved that; the page still shows the choice
+      const after = (await W.mbSettings.files())['app.cfg'];
+      assert(after[0] === 0, 'the game did not save windowed');
+      assert(D.querySelector('input[name="screenMode"][value="fullscreen"]').checked, 'the page lost the full-screen choice');
+      return `${status}; canvas ${c.style.width} x ${c.style.height}, ${c.style.imageRendering}; full screen kept by the page, app.cfg windowed after the start; settings page warns`;
     });
   }
   await report({ results, files, userAgent: navigator.userAgent });
