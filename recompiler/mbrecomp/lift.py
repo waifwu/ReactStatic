@@ -469,6 +469,12 @@ class FuncLifter:
                 '    (void)cf; (void)pf; (void)af; (void)zf; (void)sf; (void)of; (void)fa; (void)fb; (void)fr; (void)cin;',
                 '    ENTER_FN(0x%xu);' % fn.entry,
                 '    SYNC_IN();']
+        # Blocks are emitted in address order. A function that pulls in code below its entry
+        # (a jump into another function's body, e.g. `mov ecx,obj; jmp ctor_body`) must still
+        # start at the entry, not at the lowest-address block.
+        if self.addrs and self.addrs[0] != fn.entry:
+            self.need_labels.add(fn.entry)
+            head.append('    goto %s;' % self.label(fn.entry))
         if fn.entry not in self.need_labels:
             lines = [ln for ln in lines if ln != 'L_%06x:;' % fn.entry]
         return '\n'.join(head + lines + ['}', ''])
