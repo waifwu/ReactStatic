@@ -14,5 +14,10 @@
 #define IMAGE_HI           0x00A63000u
 #define GUEST_HEAP_LO      0x01000000u  /* HeapAlloc / GlobalAlloc / VirtualAlloc */
 #define GUEST_HEAP_HI      0x30000000u
-#define TEB_ADDR           0x7FFDE000u
-#define PEB_ADDR           0x7FFDF000u
+#define GUEST_TOP          GUEST_HEAP_HI /* nothing guest-visible lies above this (wasm: the host's own data starts here) */
+/* Main-thread TEB and PEB. Windows puts them just below 2 GB (0x7FFDE000); they sit in the
+ * gap above the stack instead, so that the whole guest space ends at GUEST_TOP and a wasm
+ * build with guest address = linear-memory offset does not need a 2 GB memory. The game
+ * only reaches them through fs: (checked: native frames.log hashes are unchanged). */
+#define TEB_ADDR           0x0013E000u
+#define PEB_ADDR           0x0013F000u

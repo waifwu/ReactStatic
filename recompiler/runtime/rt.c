@@ -16,9 +16,47 @@
 #include <unistd.h>
 
 CPU cpu;
+#if !defined(RT_GUEST_IDENTITY)
 uint8_t *g_mem;
+#endif
 
 /* ------------------------------------------------------------------ memory */
+#if defined(__EMSCRIPTEN__)
+/* wasm: the guest space is linear memory [0, GUEST_TOP) itself. The link places
+ * Emscripten's static data, C stack and malloc heap above GUEST_TOP (-sGLOBAL_BASE), and
+ * linear memory starts zeroed, so there is nothing to map: only check that the link did
+ * what the layout needs, because a host object below GUEST_TOP would be overwritten by
+ * the guest without any fault. */
+#include <emscripten/heap.h>
+#include <emscripten/stack.h>
+extern char __global_base, __data_end, __heap_base;
+
+void guest_commit(uint32_t lo, uint32_t hi) { (void)lo; (void)hi; }
+
+static void mem_init(void)
+{
+    uintptr_t gb = (uintptr_t)&__global_base, st_lo = emscripten_stack_get_end(), st_hi = emscripten_stack_get_base();
+    uintptr_t hb = (uintptr_t)&__heap_base, size = emscripten_get_heap_size();
+    static int probe_static;
+    int probe_stack;
+    void *probe_heap = malloc(16);
+    if (gb < GUEST_TOP || st_lo < GUEST_TOP || hb < GUEST_TOP || (uintptr_t)&probe_static < GUEST_TOP ||
+        (uintptr_t)&probe_stack < GUEST_TOP || (uintptr_t)probe_heap < GUEST_TOP || size <= GUEST_TOP) {
+        fprintf(stderr, "wasm memory layout: global base %08lx, stack %08lx-%08lx, heap base %08lx, memory %08lx:\n"
+                "host data must lie above the guest space (GUEST_TOP %08x); link with -sGLOBAL_BASE\n",
+                (unsigned long)gb, (unsigned long)st_lo, (unsigned long)st_hi, (unsigned long)hb, (unsigned long)size,
+                GUEST_TOP);
+        exit(1);
+    }
+    free(probe_heap);
+    fprintf(stderr, "wasm memory: guest 0-%08x, host data %08lx-%08lx, stack %08lx-%08lx, heap from %08lx, size %lu MB\n",
+            GUEST_TOP, (unsigned long)gb, (unsigned long)(uintptr_t)&__data_end, (unsigned long)st_lo,
+            (unsigned long)st_hi, (unsigned long)hb, (unsigned long)(size >> 20));
+    memset(GPTR(HLE_THUNK_BASE), 0xCC, HLE_THUNK_HI - HLE_THUNK_BASE);
+}
+
+static void protect_text(uint32_t lo, uint32_t hi) { (void)lo; (void)hi; }
+#else
 /* Host pages are 16 KB on Apple silicon: widen to whole host pages. */
 static void commit(uint32_t lo, uint32_t hi, int prot)
 {
@@ -41,14 +79,25 @@ static void mem_init(void)
     }
     g_mem = p;
     commit(GUEST_STACK_LO, GUEST_STACK_HI, PROT_READ | PROT_WRITE);
+    commit(TEB_ADDR, PEB_ADDR + 0x1000, PROT_READ | PROT_WRITE);
     commit(HLE_DATA_LO, HLE_THUNK_HI, PROT_READ | PROT_WRITE);
     memset(g_mem + HLE_THUNK_BASE, 0xCC, HLE_THUNK_HI - HLE_THUNK_BASE);
+    commit(IMAGE_LO, IMAGE_HI, PROT_READ | PROT_WRITE);
     commit(GUEST_HEAP_LO, GUEST_HEAP_HI, PROT_READ | PROT_WRITE);
-    commit(TEB_ADDR, PEB_ADDR + 0x1000, PROT_READ | PROT_WRITE);
 }
 
-void guest_memmove(uint32_t dst, uint32_t src, uint32_t n) { memmove(g_mem + dst, g_mem + src, n); }
-void guest_memset(uint32_t dst, uint32_t v, uint32_t n) { memset(g_mem + dst, (int)(v & 0xFF), n); }
+/* .text is never written by the game (no VirtualProtect import); make writes fault.
+ * Only host pages wholly inside .text, so the IAT page in .rdata stays writable. */
+static void protect_text(uint32_t lo, uint32_t hi)
+{
+    uint32_t pg = (uint32_t)getpagesize();
+    uint32_t l = (lo + pg - 1) & ~(pg - 1), h = hi & ~(pg - 1);
+    if (h > l && mprotect(g_mem + l, h - l, PROT_READ) != 0) perror("mprotect .text");
+}
+#endif
+
+void guest_memmove(uint32_t dst, uint32_t src, uint32_t n) { memmove(GPTR(dst), GPTR(src), n); }
+void guest_memset(uint32_t dst, uint32_t v, uint32_t n) { memset(GPTR(dst), (int)(v & 0xFF), n); }
 
 /* ------------------------------------------------------------------ SHA-256 */
 static const uint32_t K256[64] = {
@@ -125,23 +174,17 @@ static void load_image(const char *path)
         fprintf(stderr, "unexpected image range %08x+%08x\n", base, size);
         exit(1);
     }
-    commit(IMAGE_LO, IMAGE_HI, PROT_READ | PROT_WRITE);
-    memcpy(g_mem + base, buf, hdrs);
+    memcpy(GPTR(base), buf, hdrs);
     uint32_t text_lo = 0, text_hi = 0;
     for (int i = 0; i < nsec; i++) {
         const uint8_t *s = buf + opt + optsz + 40 * i;
         uint32_t vsize = le32(s + 8), va = le32(s + 12), rsize = le32(s + 16), roff = le32(s + 20), ch = le32(s + 36);
         uint32_t cnt = rsize < vsize || vsize == 0 ? rsize : vsize;
-        memcpy(g_mem + base + va, buf + roff, cnt);
+        memcpy(GPTR(base + va), buf + roff, cnt);
         if (ch & 0x20000000) { text_lo = base + va; text_hi = base + va + vsize; }
     }
     free(buf);
-    /* .text is never written by the game (no VirtualProtect import); make writes fault */
-    if (text_lo) { /* only host pages wholly inside .text, so the IAT page in .rdata stays writable */
-        uint32_t pg = (uint32_t)getpagesize();
-        uint32_t l = (text_lo + pg - 1) & ~(pg - 1), h = text_hi & ~(pg - 1);
-        if (h > l && mprotect(g_mem + l, h - l, PROT_READ) != 0) perror("mprotect .text");
-    }
+    if (text_lo) protect_text(text_lo, text_hi);
 }
 
 /* ------------------------------------------------------------------ dispatch */
@@ -272,6 +315,7 @@ void noreturn_returned(uint32_t site)
     hle_stop("no-return function returned");
 }
 
+#if !defined(__EMSCRIPTEN__)
 static void on_fault(int sig, siginfo_t *si, void *uc)
 {
     (void)uc;
@@ -285,6 +329,7 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
     hle_flush_log();
     _exit(3);
 }
+#endif
 
 /* ------------------------------------------------------------------ CPU misc */
 void hle_cpuid(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
@@ -440,6 +485,9 @@ void fpu_restore(uint32_t a)
 /* ------------------------------------------------------------------ main */
 int main(int argc, char **argv)
 {
+#if defined(__EMSCRIPTEN__)
+    (void)argc; (void)argv; /* a stray guest access traps in the engine (out of bounds) or goes unnoticed */
+#else
     if (argc > 1 && strcmp(argv[1], "--imgdiff") == 0) return imgdiff_main(argc, argv);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -447,6 +495,7 @@ int main(int argc, char **argv)
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
+#endif
 
     hle_config_init();
     mem_init();
@@ -485,7 +534,8 @@ void rt_watch_check(uint32_t a)
 {
     static uint32_t last, prev_fn;
     static int init;
-    if (!g_mem) return;
+    static int ready; /* set by the first call after start-up */
+    if (!ready) { ready = cpu.r[R_ESP] != 0; if (!ready) return; }
     uint32_t v = rd32(RT_WATCH);
     if (!init || v != last) {
         extern unsigned hle_frame_number(void);

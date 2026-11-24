@@ -1,9 +1,11 @@
 /* Runtime for recompiled guest code: CPU state, guest memory access, x87 model.
  *
  * Guest address = offset into g_mem. On the native build g_mem is a 4 GB
- * PROT_NONE reservation with the used regions committed (memory.c), so any
+ * PROT_NONE reservation with the used regions committed (rt.c), so any
  * 32-bit guest address is a valid host pointer offset and stray accesses fault
- * with a report instead of silently reading zeros.
+ * with a report instead of silently reading zeros. The wasm build maps guest
+ * addresses straight onto linear memory (see "guest memory" below); there a stray
+ * access inside the memory does not fault.
  */
 #pragma once
 #include <math.h>
@@ -40,22 +42,33 @@ typedef struct CPU {
 } CPU;
 
 extern CPU cpu;
-extern uint8_t *g_mem;
 
-/* ---------------- guest memory ---------------- */
-static inline uint8_t rd8(uint32_t a) { return g_mem[a]; }
-static inline uint16_t rd16(uint32_t a) { uint16_t v; memcpy(&v, g_mem + a, 2); return v; }
-static inline uint32_t rd32(uint32_t a) { uint32_t v; memcpy(&v, g_mem + a, 4); return v; }
-static inline uint64_t rd64(uint32_t a) { uint64_t v; memcpy(&v, g_mem + a, 8); return v; }
-static inline void wr8(uint32_t a, uint32_t v) { g_mem[a] = (uint8_t)v; }
-static inline void wr16(uint32_t a, uint32_t v) { uint16_t x = (uint16_t)v; memcpy(g_mem + a, &x, 2); }
-static inline void wr32(uint32_t a, uint32_t v) { memcpy(g_mem + a, &v, 4); }
-static inline void wr64(uint32_t a, uint64_t v) { memcpy(g_mem + a, &v, 8); }
-static inline float rdf32(uint32_t a) { float v; memcpy(&v, g_mem + a, 4); return v; }
-static inline double rdf64(uint32_t a) { double v; memcpy(&v, g_mem + a, 8); return v; }
-static inline void wrf32(uint32_t a, float v) { memcpy(g_mem + a, &v, 4); }
-static inline void wrf64(uint32_t a, double v) { memcpy(g_mem + a, &v, 8); }
-static inline void *G2H(uint32_t a) { return g_mem + a; }
+/* ---------------- guest memory ----------------
+ * Native: g_mem is the base of a 4 GB reservation (rt.c). wasm: guest address = offset in
+ * the module's linear memory, so an access is a plain load or store with no base to add;
+ * Emscripten's own data, stack and heap are linked above GUEST_TOP (layout.h, Makefile).
+ * -DRT_GUEST_BASE_VAR builds the wasm with a base pointer instead (g_mem stays 0), to
+ * measure what the identity mapping saves. */
+#if defined(__EMSCRIPTEN__) && !defined(RT_GUEST_BASE_VAR)
+#define RT_GUEST_IDENTITY 1
+#define GPTR(a) ((uint8_t *)(uintptr_t)(uint32_t)(a))
+#else
+extern uint8_t *g_mem;
+#define GPTR(a) (g_mem + (uint32_t)(a))
+#endif
+static inline uint8_t rd8(uint32_t a) { return *GPTR(a); }
+static inline uint16_t rd16(uint32_t a) { uint16_t v; memcpy(&v, GPTR(a), 2); return v; }
+static inline uint32_t rd32(uint32_t a) { uint32_t v; memcpy(&v, GPTR(a), 4); return v; }
+static inline uint64_t rd64(uint32_t a) { uint64_t v; memcpy(&v, GPTR(a), 8); return v; }
+static inline void wr8(uint32_t a, uint32_t v) { *GPTR(a) = (uint8_t)v; }
+static inline void wr16(uint32_t a, uint32_t v) { uint16_t x = (uint16_t)v; memcpy(GPTR(a), &x, 2); }
+static inline void wr32(uint32_t a, uint32_t v) { memcpy(GPTR(a), &v, 4); }
+static inline void wr64(uint32_t a, uint64_t v) { memcpy(GPTR(a), &v, 8); }
+static inline float rdf32(uint32_t a) { float v; memcpy(&v, GPTR(a), 4); return v; }
+static inline double rdf64(uint32_t a) { double v; memcpy(&v, GPTR(a), 8); return v; }
+static inline void wrf32(uint32_t a, float v) { memcpy(GPTR(a), &v, 4); }
+static inline void wrf64(uint32_t a, double v) { memcpy(GPTR(a), &v, 8); }
+static inline void *G2H(uint32_t a) { return GPTR(a); }
 double rdf80(uint32_t a);
 void wrf80(uint32_t a, double v);
 void guest_memmove(uint32_t dst, uint32_t src, uint32_t n);
