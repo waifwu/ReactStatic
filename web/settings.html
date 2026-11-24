@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Settings</title>
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<style>
+  fieldset { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; margin: 12px 0; }
+  legend { font-weight: 600; padding: 0 4px; }
+  .choice { display: flex; flex-wrap: wrap; gap: 6px 20px; align-items: center; }
+  .choice label, label.check { display: inline-flex; gap: 6px; align-items: center; }
+  .help { color: var(--muted); font-size: .9em; margin: 6px 0 0; max-width: 72ch; }
+  .tex td, .tex th { vertical-align: middle; }
+  .tex td.c, .tex th.c { text-align: center; width: 6em; }
+  input[type=number] { width: 6em; font: inherit; }
+  select, input[type=number] { padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg); }
+  .grid { display: grid; grid-template-columns: max-content 1fr; gap: 10px 18px; align-items: center; }
+  .grid > label { color: var(--muted); }
+  .src { font-size: .9em; }
+  nav.links { display: flex; gap: 16px; flex-wrap: wrap; margin: 4px 0 0; }
+  @media (max-width: 640px) { .grid { grid-template-columns: 1fr; gap: 4px; } .grid > label { margin-top: 8px; } }
+</style>
+<script type="module" src="settings.js"></script>
+</head>
+<body>
+<header>
+  <h1>Settings</h1>
+  <nav class="links"><a href="./play.html">Play</a><a href="./index.html">Import page</a></nav>
+  <p class="lede">What the original's <em>Startup Menu</em> set before the game started, and this browser port's own settings.
+  The game reads its choices from its own files (<code>app.cfg</code>, <code>cfg.cfg</code>) in this browser's storage,
+  so, as in the original, changes take effect the next time the game starts.</p>
+  <p id="running" class="banner error" hidden>The game is running in another tab. It writes its settings back while it runs and would undo changes made here: close it first, then save.</p>
+  <p id="message" class="banner" role="status" aria-live="polite" hidden></p>
+</header>
+
+<main>
+<form id="form" autocomplete="off">
+<section aria-labelledby="launcher-h">
+  <h2 id="launcher-h">Startup Menu</h2>
+  <p class="src muted" id="src-app">Reading <code>app.cfg</code>…</p>
+
+  <fieldset>
+    <legend>Video mode</legend>
+    <div class="choice">
+      <label><input type="radio" name="screenMode" value="fullscreen"> Use full screen mode</label>
+      <label><input type="radio" name="screenMode" value="windowed"> Use windowed mode</label>
+    </div>
+    <p class="help">Stored in <code>app.cfg</code> as the original does. The port cannot put the game itself in
+    exclusive full-screen mode, so it starts the game windowed whichever is chosen (the original's first start
+    defaults to full screen) and the game then saves "windowed". Full screen in the browser is the game page's own
+    business: see <a href="./README.md">web/README.md</a> (full screen).</p>
+  </fieldset>
+
+  <fieldset>
+    <legend>Color depth</legend>
+    <div class="choice">
+      <label><input type="radio" name="colorDepth" value="16"> 16-bit color</label>
+      <label><input type="radio" name="colorDepth" value="32"> 32-bit color (Req. 64MB VRAM)</label>
+    </div>
+    <p class="help">The display mode the original asks for in full-screen mode. In windowed mode, which is what the port
+    runs, the game ignores it; it is kept so the files stay what the original would write.</p>
+  </fieldset>
+
+  <fieldset>
+    <legend>Controllers</legend>
+    <p class="help">The launcher's <em>Controller 1 config</em>, <em>Controller 2 config</em> and <em>Controller defaults</em>
+    buttons belong to the controller and key assignment work: see <a href="./README.md">web/README.md</a> (gamepads).
+    The keyboard keys of the browser port are listed on the <a href="./play.html">game page</a>.</p>
+    <p class="help" id="controller-note"></p>
+  </fieldset>
+</section>
+
+<section aria-labelledby="detail-h">
+  <h2 id="detail-h">Detailed configuration</h2>
+  <p class="help">Colour precision of the game's textures, by group, as in the original's <em>Detailed configuration</em>
+  dialog. 16-bit textures show visible banding; 32-bit ones need more memory, which no longer matters.</p>
+  <div class="table-scroll">
+  <table class="tex" id="tex">
+    <thead><tr><th scope="col">Graphics</th><th scope="col" class="c">16-bit</th><th scope="col" class="c">32-bit</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  </div>
+  <fieldset>
+    <legend>Problem evasion</legend>
+    <label class="check"><input type="checkbox" id="evasion"> Problem evasion check</label>
+    <p class="help">A workaround the original offered for graphics drivers that drew some images wrongly: those images
+    are loaded and drawn as whole large textures instead of the usual way. Off by default.</p>
+  </fieldset>
+  <fieldset>
+    <legend>Game speed</legend>
+    <div class="choice">
+      <label>Game speed (1-1000) <input type="number" id="gameSpeed" min="1" max="1000" step="1" required></label>
+      <span class="muted">frames per second; 60 is normal speed</span>
+    </div>
+    <p class="help">The original resets this to 60 at every start, so it had to be set again each time. This page keeps it
+    and the port enters it in the dialog at every start. Above the display's refresh rate the game still speeds up,
+    but not every frame is shown.</p>
+  </fieldset>
+  <div class="row">
+    <button type="button" id="detail-default" class="secondary">Default (as the dialog's button)</button>
+  </div>
+</section>
+
+<section aria-labelledby="host-h">
+  <h2 id="host-h">This browser</h2>
+  <p class="help">Settings of the browser port that the original had no equivalent for. They are kept in this browser,
+  apart from the game's files. The game page's URL parameters (<code>?scale=</code>, <code>?smooth=</code>,
+  <code>?sound=</code>, <code>?audioLatency=</code>) still override them.</p>
+  <div class="grid">
+    <label for="scale">Picture size</label>
+    <select id="scale">
+      <option value="fit">Fit the window</option>
+      <option value="1">640 × 480</option>
+      <option value="2">1280 × 960</option>
+      <option value="3">1920 × 1440</option>
+      <option value="4">2560 × 1920</option>
+    </select>
+    <label for="smooth">Scaling</label>
+    <span><label class="check"><input type="checkbox" id="smooth"> Smooth (bilinear) instead of sharp pixels</label></span>
+    <label for="sound">Sound</label>
+    <span><label class="check"><input type="checkbox" id="sound"> Sound on</label></span>
+    <label for="volume">Volume</label>
+    <span><input type="range" id="volume" min="0" max="100" step="1"> <output id="volume-out" for="volume"></output>
+      <span class="muted">(on top of the game's own BGM and effects volumes)</span></span>
+    <label for="audioLatency">Audio latency</label>
+    <span><input type="number" id="audioLatency" min="10" max="500" step="5"> ms <span class="muted">(how far the sound plays behind the game; raise it if the sound crackles)</span></span>
+  </div>
+</section>
+
+<section aria-labelledby="game-h">
+  <h2 id="game-h">Set in the game</h2>
+  <p class="help">These are changed in the game's own <em>Options</em> menu (title screen), not here. Read from
+  <code>cfg.cfg</code>, which also holds your key assignments, unlocks and records.</p>
+  <p class="src muted" id="src-cfg">Reading <code>cfg.cfg</code>…</p>
+  <dl class="kv" id="game-options"></dl>
+</section>
+
+<section aria-labelledby="save-h">
+  <h2 id="save-h">Save</h2>
+  <div class="row">
+    <button type="submit" id="save">Save</button>
+    <button type="button" id="revert" class="secondary">Undo changes</button>
+    <button type="button" id="reset" class="danger">Reset to defaults…</button>
+  </div>
+  <p class="help">Reset puts the Startup Menu, Detailed configuration and browser settings back to what the game uses on
+  its first start. It keeps <code>cfg.cfg</code> (your in-game options, keys, unlocks and records).</p>
+  <h3>Export and import</h3>
+  <div class="row">
+    <button type="button" id="export" class="secondary">Export settings (zip)</button>
+    <label class="filebtn secondary">Import settings (zip)&hellip;<input id="import" type="file" accept=".zip,application/zip"></label>
+  </div>
+  <p class="help">The zip holds <code>ReACT/app.cfg</code>, <code>ReACT/cfg.cfg</code> and <code>mbr-settings.json</code>
+  (this browser's settings). Importing replaces those files; <code>cfg.cfg</code> carries your progress with it.
+  The whole user area (replays too) is exported on the <a href="./index.html">import page</a>.</p>
+</section>
+</form>
+</main>
+
+<dialog id="confirm">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <div class="row end">
+      <button value="cancel" class="secondary">Cancel</button>
+      <button value="ok" id="confirm-ok" class="danger">OK</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

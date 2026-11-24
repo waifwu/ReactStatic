@@ -15,7 +15,7 @@
 
 const RATE_DEFAULT = 44100;
 
-export function createAudioOutput({ workletUrl, latency = 0.04, mute = false, onState = () => {} }) {
+export function createAudioOutput({ workletUrl, latency = 0.04, mute = false, volume = 1, onState = () => {} }) {
   const a = {
     rate: RATE_DEFAULT, latency, state: 'off', ctx: null, node: null, port: null,
     pending: [], commit: -1, queued: false, backlog: [], stats: null, error: null,
@@ -66,7 +66,8 @@ export function createAudioOutput({ workletUrl, latency = 0.04, mute = false, on
         numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
         processorOptions: { rate: a.rate, latency: a.latency },
       });
-      if (mute) { const g = ctx.createGain(); g.gain.value = 0; node.connect(g).connect(ctx.destination); } else node.connect(ctx.destination);
+      const gain = mute ? 0 : volume; // volume: the settings page's master volume
+      if (gain !== 1) { const g = ctx.createGain(); g.gain.value = gain; node.connect(g).connect(ctx.destination); } else node.connect(ctx.destination);
       node.port.onmessage = (e) => { if (e.data.type === 'stats') a.stats = e.data; };
       a.node = node;
       a.port = node.port;
@@ -92,7 +93,7 @@ export function createAudioOutput({ workletUrl, latency = 0.04, mute = false, on
   });
 
   a.summary = () => ({
-    state: a.state, error: a.error, mute,
+    state: a.state, error: a.error, mute, volume,
     contextRate: a.ctx ? a.ctx.sampleRate : null,
     baseLatency: a.ctx && a.ctx.baseLatency !== undefined ? a.ctx.baseLatency : null,
     outputLatency: a.ctx && a.ctx.outputLatency !== undefined ? a.ctx.outputLatency : null,
