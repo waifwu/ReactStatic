@@ -1,0 +1,30 @@
+/* DirectSound 8 HLE and its mixer (hle_dsound.c), and the hooks the scheduler, the frame
+ * limiter and KERNEL32 need from it. See PROGRESS-audio.md for the design.
+ *
+ * Two cursors. Everything the game can observe (play cursors, GetStatus, notification
+ * events, the stop event) follows the *sound clock* (hle_sound_clock in hle_thread.c): real
+ * time in paced runs, and in unpaced runs the virtual clock without its per-query creep, so
+ * it moves only with presented frames and scheduler jumps. The mixer renders 44,100 Hz
+ * stereo up to the sound clock on the main thread. The host's audio device (SDL natively,
+ * an AudioWorklet in the browser) only drains a FIFO of samples already mixed, so it never
+ * touches guest state, and nothing the game sees depends on the host's audio timing. */
+#pragma once
+#include <stdint.h>
+#include <stdio.h>
+
+#define SND_RATE 44100
+
+int snd_enabled(void);         /* MBR_SOUND, resolved: DirectSound is emulated */
+int snd_active(void);          /* a DirectSound object exists and the mixer runs */
+void snd_advance(void);        /* mix up to the sound clock; fires notifications */
+double snd_next_wake(void);    /* sound-clock time of the next notification crossing, or -1 */
+void snd_pump(void);           /* advance (and so feed the host FIFO); cheap when idle */
+void snd_frame(unsigned frame);/* once per presented frame */
+void snd_report(FILE *f);      /* end-of-run counters */
+void snd_shutdown(void);       /* finish the capture file */
+
+/* KERNEL32 side (hle_kernel32.c) */
+void hle_event_set(uint32_t handle);           /* signal an event (DirectSound notifications) */
+uint32_t hle_arena_alloc(uint32_t bytes);      /* zeroed guest memory for sound buffers and file views */
+void hle_arena_free(uint32_t p);
+void hle_arena_report(FILE *f);

@@ -135,17 +135,8 @@ static uint32_t i_DirectInput8Create(HleCtx *c)
     return 0;
 }
 
-/* ------------------------------------------------------------------ DSOUND */
-static uint32_t s_DirectSoundCreate8(HleCtx *c)
-{
-    if (ARG(1)) wr32(ARG(1), 0);
-    if (!hle_config()->sound) {
-        hle_log("  no sound device (MBR_SOUND unset): E_INVALIDARG, as the Wine reference with audio disabled\n");
-        return 0x80070057u;
-    }
-    hle_log("  MBR_SOUND=1 but DirectSound is not emulated yet\n");
-    return 0x88780078u; /* DSERR_NODRIVER */
-}
+/* ------------------------------------------------------------------ DSOUND: hle_dsound.c */
+uint32_t snd_DirectSoundCreate8(HleCtx *c);
 
 /* ------------------------------------------------------------------ table */
 const HleDef hle_misc[] = {
@@ -157,7 +148,7 @@ const HleDef hle_misc[] = {
     { "OLE32.DLL", "CoUninitialize", -1, "", ok0 },
     { "OLE32.DLL", "CoCreateInstance", -1, "gxxgx", o_CoCreateInstance },
     { "DINPUT8.DLL", "DirectInput8Create", -1, "xxgxx", i_DirectInput8Create },
-    { "DSOUND.DLL", "DirectSoundCreate8", -1, "gxx", s_DirectSoundCreate8 },
+    { "DSOUND.DLL", "DirectSoundCreate8", -1, "gxx", snd_DirectSoundCreate8 },
     { "DINPUT.DLL", "DirectInputCreateA", 16, "xxxx", NULL },
 };
 const size_t hle_misc_count = sizeof hle_misc / sizeof hle_misc[0];

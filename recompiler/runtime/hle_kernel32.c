@@ -6,6 +6,7 @@
 #include "hle_thread.h"
 #include "hle_gfx.h"
 #include "hle_file.h"
+#include "hle_sound.h"
 #include "layout.h"
 
 #include <ctype.h>
@@ -19,7 +20,12 @@ uint32_t g_last_error;
 
 /* ------------------------------------------------------------------ handles */
 enum { H_FREE, H_FILE, H_MUTEX, H_EVENT, H_THREAD, H_MAPPING, H_FIND };
-typedef struct { int kind; int fd; int thread; uint32_t thread_gen; char path[1024]; } Handle;
+typedef struct {
+    int kind; int fd; int thread; uint32_t thread_gen;
+    int signaled, manual;   /* H_EVENT */
+    char path[1024];        /* H_FILE: where the backend found it (for the log) */
+    char gpath[260];        /* H_FILE, H_MAPPING: the guest path, to open the file again */
+} Handle;
 #define H_BASE 0xACu
 #define H_MAX 256
 static Handle handles[H_MAX];
@@ -30,7 +36,9 @@ static uint32_t handle_new(int kind)
         if (handles[i].kind == H_FREE) {
             handles[i].kind = kind;
             handles[i].fd = -1;
+            handles[i].signaled = handles[i].manual = 0;
             handles[i].path[0] = 0;
+            handles[i].gpath[0] = 0;
             return H_BASE + 4u * (uint32_t)i;
         }
     return 0;
@@ -54,6 +62,7 @@ static uint32_t k_CreateFileA(HleCtx *c)
     Handle *p = handle_get(h);
     p->fd = fd;
     snprintf(p->path, sizeof p->path, "%s", where);
+    snprintf(p->gpath, sizeof p->gpath, "%s", gstr(ARG(0)));
     hle_log("  -> %s\n", where);
     SETERR(0);
     return h;
@@ -258,6 +267,113 @@ static uint32_t k_FileTimeToDosDateTime(HleCtx *c)
 
 static uint32_t k_FlushFileBuffers(HleCtx *c) { (void)c; return 1; }
 
+/* ---- the 16-bit-style file calls: only the sound code uses them (FUN_00419db0 loads a
+ * character voice from a loose .wav when the archives lack it; most lookups fail) ---- */
+#define HFILE_ERROR 0xFFFFFFFFu
+static uint32_t k_OpenFile(HleCtx *c)
+{
+    const char *name = gstr(ARG(0));
+    uint32_t of = ARG(1), style = ARG(2);
+    if (style & 0xFFFFu) {
+        char s[120];
+        snprintf(s, sizeof s, "OpenFile with style %04x is not implemented (only OF_READ)", style);
+        hle_stop(s);
+    }
+    char where[1100];
+    uint32_t err = 0;
+    int fd = hf_open(name, 0x80000000u, 3, &err, where, sizeof where); /* GENERIC_READ, OPEN_EXISTING */
+    if (of) {
+        guest_memset(of, 0, 136);
+        wr8(of, 136);
+        wr8(of + 1, 1);
+        wr16(of + 2, fd < 0 ? err : 0);
+        gput_str(of + 8, name, 128);
+    }
+    if (fd < 0) { SETERR(err); return HFILE_ERROR; }
+    uint32_t h = handle_new(H_FILE);
+    Handle *p = handle_get(h);
+    p->fd = fd;
+    snprintf(p->path, sizeof p->path, "%s", where);
+    snprintf(p->gpath, sizeof p->gpath, "%s", name);
+    hle_log("  -> %s\n", where);
+    return h;
+}
+
+static uint32_t k__llseek(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    uint64_t r;
+    if (!p || p->fd < 0 || hf_seek(p->fd, (int32_t)ARG(1), ARG(2) == 0 ? 0 : ARG(2) == 1 ? 1 : 2, &r) != 0) return HFILE_ERROR;
+    return (uint32_t)r;
+}
+
+static uint32_t k__lread(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    if (!p || p->fd < 0) return HFILE_ERROR;
+    return hf_read(p->fd, ARG(1), ARG(2));
+}
+
+static uint32_t k__lclose(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    if (!p) return HFILE_ERROR;
+    if (p->fd >= 0) hf_close(p->fd);
+    p->kind = H_FREE;
+    return 0;
+}
+
+/* ---- file mapping: only the BGM streamer maps a window of an archive (FUN_0041a1a0, one
+ * MP3 entry of 10.p or data00.p). A view is a copy read into the arena when it is mapped,
+ * through a descriptor of its own, so the archive handle's file pointer does not move and
+ * that handle may be closed while the view lives. Read-only, so a copy is exact. ---- */
+static uint32_t k_CreateFileMappingA(HleCtx *c)
+{
+    Handle *f = handle_get(ARG(0));
+    uint32_t protect = ARG(2);
+    if (!f || f->kind != H_FILE || !f->gpath[0]) { SETERR(6); return 0; }
+    if ((protect & 0xFF) != 2) hle_stop("CreateFileMappingA: only PAGE_READONLY is implemented");
+    if (ARG(5)) hle_stop("CreateFileMappingA: named mappings are not implemented");
+    uint32_t h = handle_new(H_MAPPING);
+    Handle *p = handle_get(h);
+    snprintf(p->gpath, sizeof p->gpath, "%s", f->gpath);
+    snprintf(p->path, sizeof p->path, "%s", f->path);
+    return h;
+}
+
+static uint32_t k_MapViewOfFile(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    uint32_t access = ARG(1), off_hi = ARG(2), off = ARG(3), size = ARG(4);
+    if (!p || p->kind != H_MAPPING) { SETERR(6); return 0; }
+    if (access & ~4u) hle_stop("MapViewOfFile: only FILE_MAP_READ is implemented");
+    if (off_hi || (off & 0xFFFFu)) { SETERR(87); return 0; } /* offsets must be multiples of the allocation granularity */
+    char where[1100];
+    uint32_t err = 0;
+    int fd = hf_open(p->gpath, 0x80000000u, 3, &err, where, sizeof where);
+    if (fd < 0) { SETERR(err); return 0; }
+    uint64_t fsize = 0, pos;
+    hf_size(fd, &fsize);
+    if (off >= fsize) { hf_close(fd); SETERR(87); return 0; }
+    if (size == 0 || off + (uint64_t)size > fsize) {
+        if (size) { hf_close(fd); SETERR(8); return 0; } /* a view past the end of a read-only file */
+        size = (uint32_t)(fsize - off);
+    }
+    uint32_t mem = hle_arena_alloc(size);
+    uint32_t got = 0;
+    if (hf_seek(fd, off, 0, &pos) == 0) got = hf_read(fd, mem, size);
+    hf_close(fd);
+    hle_log("  view of %s: offset %08x, %u bytes at %08x (%u read)\n", p->gpath, off, size, mem, got);
+    if (got != size) { hle_arena_free(mem); SETERR(30); return 0; }
+    return mem;
+}
+
+static uint32_t k_UnmapViewOfFile(HleCtx *c)
+{
+    hle_arena_free(ARG(0));
+    return 1;
+}
+
 /* ------------------------------------------------------------------ heap */
 /* One allocator for every heap handle: 8-byte header [size][capacity] before each
  * block, 8-byte aligned blocks, segregated free lists. */
@@ -398,6 +514,70 @@ static void heap_free(uint32_t p)
     freelist[cls] = p;
 }
 
+/* ---- the arena: DirectSound buffers and file views (MapViewOfFile), in [ARENA_LO, ARENA_HI),
+ * apart from both the game's heap and the regions, so turning sound on moves none of the
+ * game's own allocations. 64-byte granular, first fit. ---- */
+#define ARENA_LO 0x28000000u
+#define ARENA_HI GUEST_HEAP_HI
+static Region afree[MAX_REGIONS], aused[MAX_REGIONS];
+static int afree_n = -1, aused_n;
+static uint32_t arena_top;
+
+uint32_t hle_arena_alloc(uint32_t bytes)
+{
+    if (afree_n < 0) { afree[0].base = ARENA_LO; afree[0].size = ARENA_HI - ARENA_LO; afree_n = 1; }
+    uint32_t need = (bytes + 63u) & ~63u;
+    if (!need) need = 64;
+    for (int i = 0; i < afree_n; i++) {
+        if (afree[i].size < need) continue;
+        uint32_t base = afree[i].base;
+        afree[i].base += need;
+        afree[i].size -= need;
+        if (!afree[i].size) { memmove(&afree[i], &afree[i + 1], sizeof(Region) * (size_t)(afree_n - i - 1)); afree_n--; }
+        if (aused_n == MAX_REGIONS) hle_stop("sound arena: too many blocks");
+        aused[aused_n].base = base;
+        aused[aused_n].size = need;
+        aused_n++;
+        if (base + need > arena_top) arena_top = base + need;
+        memset(G2H(base), 0, need);
+        return base;
+    }
+    hle_stop("sound arena exhausted (128 MiB)");
+}
+
+void hle_arena_free(uint32_t p)
+{
+    int u;
+    for (u = 0; u < aused_n; u++)
+        if (aused[u].base == p) break;
+    if (u == aused_n) return;
+    Region r = aused[u];
+    aused[u] = aused[--aused_n];
+    int i = 0;
+    while (i < afree_n && afree[i].base < r.base) i++;
+    memmove(&afree[i + 1], &afree[i], sizeof(Region) * (size_t)(afree_n - i));
+    afree[i] = r;
+    afree_n++;
+    if (i + 1 < afree_n && afree[i].base + afree[i].size == afree[i + 1].base) {
+        afree[i].size += afree[i + 1].size;
+        memmove(&afree[i + 1], &afree[i + 2], sizeof(Region) * (size_t)(afree_n - i - 2));
+        afree_n--;
+    }
+    if (i > 0 && afree[i - 1].base + afree[i - 1].size == afree[i].base) {
+        afree[i - 1].size += afree[i].size;
+        memmove(&afree[i], &afree[i + 1], sizeof(Region) * (size_t)(afree_n - i - 1));
+        afree_n--;
+    }
+}
+
+void hle_arena_report(FILE *f)
+{
+    uint32_t used = 0;
+    for (int i = 0; i < aused_n; i++) used += aused[i].size;
+    fprintf(f, "    sound arena: %d blocks live (%.1f MiB), highest address %08x (limit %08x); VirtualAlloc up to %08x\n", aused_n,
+            used / 1048576.0, arena_top, ARENA_HI, va_brk);
+}
+
 /* HLE-internal guest memory: separate regions, so the game's own heap layout does not
  * depend on what the HLE allocates (regions are always zeroed) */
 uint32_t hle_heap_alloc(uint32_t size, int zero)
@@ -457,7 +637,7 @@ static uint32_t k_VirtualAlloc(HleCtx *c)
     if (addr) return addr; /* commit inside an earlier reservation */
     uint32_t a = (va_brk + 0xFFFFu) & ~0xFFFFu;
     uint32_t sz = (size + 0xFFFu) & ~0xFFFu;
-    if (a + sz > GUEST_HEAP_HI) { SETERR(8); return 0; }
+    if (a + sz > ARENA_LO) { SETERR(8); return 0; } /* the sound arena starts there */
     va_brk = a + sz;
     memset(G2H(a), 0, sz);
     return a;
@@ -630,7 +810,40 @@ static uint32_t k_OutputDebugStringA(HleCtx *c) { (void)c; return 0; }
 
 static uint32_t k_CreateMutexA(HleCtx *c) { (void)c; SETERR(0); return handle_new(H_MUTEX); }
 static uint32_t k_ReleaseMutex(HleCtx *c) { (void)c; return 1; }
-static uint32_t k_CreateEventA(HleCtx *c) { (void)c; return handle_new(H_EVENT); }
+static uint32_t k_CreateEventA(HleCtx *c)
+{
+    uint32_t h = handle_new(H_EVENT);
+    Handle *p = handle_get(h);
+    if (p) {
+        p->manual = ARG(1) != 0;
+        p->signaled = ARG(2) != 0;
+    }
+    return h;
+}
+
+/* SetEvent is not imported: only DirectSound's notifications signal events (hle_dsound.c) */
+void hle_event_set(uint32_t h)
+{
+    Handle *p = handle_get(h);
+    if (p && p->kind == H_EVENT) p->signaled = 1;
+}
+
+/* signalled state of a waitable handle; with `consume` a satisfied wait also resets an
+ * auto-reset event (thr_wait_objects calls it that way exactly once per handle it takes) */
+static int wait_test(uint32_t h, int consume)
+{
+    Handle *p = handle_get(h);
+    if (!p) return 1; /* stale handle: treated as signalled rather than hanging */
+    switch (p->kind) {
+    case H_THREAD: return thr_gen(p->thread) != p->thread_gen || thr_done(p->thread);
+    case H_EVENT:
+        if (!p->signaled) return 0;
+        if (consume && !p->manual) p->signaled = 0;
+        return 1;
+    default: return 1; /* mutexes: one fiber runs at a time, so the caller owns it at once */
+    }
+}
+
 static uint32_t wait_one(uint32_t h, uint32_t timeout)
 {
     Handle *p = handle_get(h);
@@ -639,13 +852,7 @@ static uint32_t wait_one(uint32_t h, uint32_t timeout)
         if (thr_gen(p->thread) != p->thread_gen) return 0; /* that thread finished and its fiber slot was reused */
         return thr_wait(p->thread, timeout);
     }
-    if (p->kind == H_EVENT) {
-        /* only DirectSound notifications use events, and DirectSound is not emulated */
-        hle_log("  wait on event %08x: never signalled without DirectSound\n", h);
-        if (timeout == 0xFFFFFFFFu) hle_stop("infinite wait on an event that nothing signals");
-        thr_sleep(timeout);
-        return 0x102;
-    }
+    if (p->kind == H_EVENT) return thr_wait_objects(1, &h, 0, timeout, wait_test);
     return 0; /* mutexes: one fiber runs at a time, so the caller owns it at once */
 }
 
@@ -654,18 +861,32 @@ static uint32_t k_WaitForSingleObject(HleCtx *c) { return wait_one(ARG(0), ARG(1
 static uint32_t k_WaitForMultipleObjects(HleCtx *c)
 {
     uint32_t n = ARG(0), hs = ARG(1), all = ARG(2), timeout = ARG(3);
-    if (n == 1 || all) {
+    if (n == 0 || n > 64) { SETERR(87); return 0xFFFFFFFFu; }
+    uint32_t h[64];
+    int events = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        h[i] = rd32(hs + 4 * i);
+        Handle *p = handle_get(h[i]);
+        if (!p) { SETERR(6); return 0xFFFFFFFFu; }
+        if (p->kind == H_EVENT) events = 1;
+    }
+    if ((n == 1 || all) && !events) { /* threads only: the path every sound-off run takes */
         for (uint32_t i = 0; i < n; i++) {
-            uint32_t r = wait_one(rd32(hs + 4 * i), timeout);
+            uint32_t r = wait_one(h[i], timeout);
             if (r) return r;
         }
         return 0;
     }
-    hle_log("  WaitForMultipleObjects(%u handles, any) is not implemented\n", n);
-    hle_stop("WaitForMultipleObjects for any of several objects");
+    return thr_wait_objects((int)n, h, all != 0, timeout, wait_test);
 }
 
-static uint32_t k_SetThreadPriority(HleCtx *c) { (void)c; return 1; }
+static uint32_t k_SetThreadPriority(HleCtx *c)
+{
+    Handle *p = handle_get(ARG(0));
+    if (!p || p->kind != H_THREAD) { SETERR(6); return 0; }
+    if (thr_gen(p->thread) == p->thread_gen) thr_set_priority(p->thread, (int32_t)ARG(1));
+    return 1;
+}
 
 static uint32_t k_CreateThread(HleCtx *c)
 {
@@ -991,6 +1212,8 @@ const HleDef hle_kernel32[] = {
     K(CloseHandle, ""), K(GetFileAttributesA, "s"), K(SetFileAttributesA, "sx"), K(DeleteFileA, "s"), K(FindFirstFileA, "sx"),
     K(FindNextFileA, ""), K(FindClose, ""), K(GetFileTime, ""), K(FileTimeToLocalFileTime, ""),
     K(FileTimeToSystemTime, ""), K(FileTimeToDosDateTime, ""), K(FlushFileBuffers, ""),
+    K(OpenFile, "sxx"), K(_llseek, ""), K(_lread, ""), K(_lclose, ""),
+    K(CreateFileMappingA, "xxxxxs"), K(MapViewOfFile, ""), K(UnmapViewOfFile, ""),
     K(HeapCreate, ""), K(HeapDestroy, ""), K(HeapAlloc, ""), K(HeapFree, ""), K(HeapSize, ""), K(HeapReAlloc, ""),
     K(GlobalAlloc, ""), K(GlobalFree, ""), K(VirtualAlloc, ""), K(VirtualFree, ""),
     K(GetVersion, ""), K(GetVersionExA, ""), K(GetCommandLineA, ""),

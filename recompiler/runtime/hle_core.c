@@ -1,6 +1,7 @@
 /* HLE core: configuration, thunks, import binding, call log, callbacks, COM objects. */
 #include "hle.h"
 #include "layout.h"
+#include "hle_sound.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -49,7 +50,7 @@ void hle_config_init(void)
     const char *st = getenv("MBR_STOP_AT"); /* set but empty: never stop */
     snprintf(cfg.stop_at, sizeof cfg.stop_at, "%s", st ? st : "");
     const char *s = getenv("MBR_SOUND");
-    cfg.sound = s && *s == '1';
+    cfg.sound = s && *s ? *s == '1' : -1;
     s = getenv("MBR_INITIAL_ESP");
     cfg.initial_esp = s ? (uint32_t)strtoul(s, NULL, 16) : 0x0012FF00u; /* matches Wine: GetVersionExA(0012fddc) */
     mkdirs(cfg.overlay_dir);
@@ -128,6 +129,8 @@ void hle_stop(const char *why)
     if (rt_functions_entered())
         fprintf(stderr, "  distinct guest functions entered: %u of %zu\n", rt_functions_entered(), g_guest_func_count);
     hle_frame_report(stderr);
+    snd_report(stderr);
+    snd_shutdown();
     fprintf(stderr, "  call log: %s\n", cfg.log_path);
     hle_flush_log();
     int ok = strncmp(why, "reached ", 8) == 0 || strncmp(why, "exit: ", 6) == 0 || strcmp(why, "ExitProcess(0)") == 0;

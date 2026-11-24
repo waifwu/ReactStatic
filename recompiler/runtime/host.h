@@ -22,6 +22,24 @@ double host_now(void);              /* seconds, monotonic */
 void host_sleep(double seconds);
 void host_shutdown(void);
 
+/* Audio output (hle_sound.h): interleaved stereo int16 frames at SND_RATE, mixed on the
+ * main thread and pushed into a FIFO that the host's audio device drains in real time.
+ * The device side may resample by a fraction of a percent to follow the drift between its
+ * clock and the guest clock; that never feeds back into guest state. */
+typedef struct HostAudioStats {
+    int open;                         /* the device is running */
+    double target;                    /* seconds of FIFO the drift control aims at */
+    double device_buffer;             /* the device's own buffer, seconds */
+    unsigned long callbacks, underruns;/* device callbacks; those that found the FIFO short */
+    unsigned long long frames_out, frames_silence, frames_dropped;
+    double fifo_min, fifo_max, fifo_sum; /* FIFO depth seen by the callbacks, seconds (sum / callbacks = mean) */
+    double ratio_min, ratio_max;      /* drift resampling ratio range */
+} HostAudioStats;
+int host_audio_open(int rate, double target_seconds); /* 0 on success */
+void host_audio_push(const int16_t *lr, int frames);
+void host_audio_stats(HostAudioStats *s);
+void host_audio_close(void);
+
 #if defined(__EMSCRIPTEN__)
 /* Browser only. All three suspend the calling wasm stack and return later. */
 void host_frame_wait(void);         /* until the next 60 Hz frame boundary, on a display refresh */

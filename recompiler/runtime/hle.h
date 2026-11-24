@@ -45,7 +45,7 @@ typedef struct HleConfig {
     char guest_dir[260];          /* MBR_GUEST_DIR: the game folder as the game sees it */
     char log_path[1024];          /* MBR_LOG */
     char stop_at[128];            /* MBR_STOP_AT: import name that ends the run */
-    int sound;                    /* MBR_SOUND=1: DirectSoundCreate8 succeeds */
+    int sound;                    /* MBR_SOUND: 1 on, 0 off, -1 unset (on in real-time runs only; hle_sound.h) */
     uint32_t initial_esp;
 } HleConfig;
 void hle_config_init(void);
