@@ -75,7 +75,7 @@ Run 2026-11-24 (`port-work/tools/ref_run.sh`, `MBPROBE_EXIT_AT=8800`, `WINEDEBUG
 - **Decoding only happens in paced runs** (or with `MBR_MOVIE_DECODE=1`), lazily at the first picture request, and only from the poll/present path (a guest call is in progress there, so a suspending read is allowed; the mixer never decodes).
 - **Picture**: frames are decoded in order; the newest one whose time is <= the position is converted to RGBA on the CPU and written into the movie target (`gfx_target_write`).
 - **Sound**: decoded 0.6 s ahead of the position into a 4 s ring of 16-bit stereo samples indexed by stream sample number. The mixer (`hle_dsound.c`, new extra-source hook `snd_set_extra_source`) adds `movie_be_mix(acc, t - t_run, n)` for the frames it renders, committed and speculative alike. The sound is therefore placed by the same clock as the picture and the timeline: sync by construction, no drift.
-- pl_mpeg allocates with the host's malloc, outside guest memory. Nothing it does reaches guest state except the 64 KB read block (arena addresses: §6).
+- pl_mpeg allocates with the host's malloc, outside guest memory. Nothing it does reaches guest state except the 64 KB read block in the sound arena; decoder on vs off was compared on the full state set with sound on and is identical (§4).
 
 ### Options considered for the browser (asked and decided 2026-11-24: A)
 | Option | What | Measured / known | Verdict |
@@ -102,13 +102,17 @@ Native unpaced runs with `MBR_EPOCH=1700000000`, a fresh overlay and the full st
 | What | How | Result |
 |---|---|---|
 | Duration | the HLE's PTS walk vs ffprobe | 86.418 s; ffprobe: start 0.381944, audio to 86.795, video to 86.198 (+1 frame) |
-| Picture content | `MBR_MOVIE_DECODE=1 MBR_MOVIE_DUMP=0.5,10,30,60,85.5`; ffmpeg frames 15, 300, 900, 1800, 2565; `--imgdiff` | identical (black frames) or PSNR 46.5–49.7 dB, max 10 levels (YCbCr→RGB rounding); neighbouring ffmpeg frames 26–42 dB, so the frame shown at each position is the right one |
+| Picture content (decoded) | `MBR_MOVIE_DECODE=1 MBR_MOVIE_DUMP=0.5,10,30,60,85.5`; ffmpeg frames 15, 300, 900, 1800, 2565; `--imgdiff` | identical (black frames) or PSNR 46.5–49.7 dB, max 10 levels (YCbCr→RGB rounding); neighbouring ffmpeg frames 26–42 dB, so the frame shown at each position is the right one |
 | Picture timing | the dump log: position vs picture time | picture time = position rounded down to the 1/30 s frame, within one pump pass (10 ms) unpaced; real time: largest lag 39.8 ms (native), 2,588 of 2,591 pictures shown |
 | Sound content | capture (`MBR_SOUND=1 MBR_SOUND_CAPTURE`) vs ffmpeg's decode of the MP2 track, aligned by search | mean 1.77 LSB, max 50, aligned to the sample, no drift over 86 s (best offset 0 at 1 s … 80 s); equal to pl_mpeg's own standalone decode on 99.98 % of samples (the rest ±1, float rounding) |
 | Sound continuity | counter of mixer requests for samples not yet decoded; the page's AudioWorklet counters | 0 (native real time; Chrome real time); worklet: 0 underruns, 0 silence over 264 s including the movie |
 | Real time in Chrome | `webrun --paced --audio` (visible test window, gain 0), Chrome 158 JSPI | 2,591 pictures, largest lag 42.0 ms, `EC_COMPLETE` at 86.426 s; skip at 20 s (`MBR_MOVIE_KEY`): stopped on that pass, title on the next frame (`0xa477b8 = 2`) |
 | Cost | host time in the decoder, native real time | 5.1 s over 86.4 s (6 % of a core), longest call 14.3 ms |
 | Browser = native | Chrome 158 JSPI and Asyncify, Firefox 161, unpaced with decoding forced | `frames.log` identical, 45.9 MB capture byte-identical, movie dumps identical |
+| Picture as presented | the dump reads the movie render target back from GL after the present; in the browser the page also captures the canvas itself right after it (`canvas_9000NN.png`) | target readback = decoded frame (identical); Chrome canvas 640x480 = the movie picture, identical (not flipped, not mis-scaled) |
+| Decoder on vs off | unpaced, `MBR_SOUND=1 MBR_HASH=1 MBR_STATESET`, two full movie cycles to frame 26,000, `MBR_MOVIE_DECODE=1` vs `0` | identical on all 26,000 rows (the 64 KB read block and the decoder leave game state alone) |
+| Second movie | the same runs: the attract loop plays the movie again at frame 23,647 | new graph, 2,591 pictures and 3,308 sound frames again, `EC_COMPLETE` at 86.420 s, 0 samples missing (after priming the decoder in `Run`; before that the second cycle missed 441 samples = one 10 ms pass at the start) |
+| Browser, two cycles | Chrome 158 JSPI, same run as above | `frames.log` identical on all 26,000 rows (state set), 107 MB capture byte-identical, dumps identical |
 | Wasm size | `make wasm-all` before/after | JSPI 3,224,546 → 3,269,572 bytes (+45 KB); Asyncify 4,023,064 → 4,087,730 (+65 KB) |
 | Existing checks | `make title`, `make -C tests`, `tools/web_check.sh chrome jspi --headless` on the final code | pass: title frames 60–900 identical, 1,200 the same 2 pixels; lifter suite 0 FAIL; web_check all identical, VS04 4,634/4,634, capture and sound.log identical |
 
@@ -116,7 +120,11 @@ Native unpaced runs with `MBR_EPOCH=1700000000`, a fresh overlay and the full st
 - **Nobody has watched or heard it.** The checks above compare against ffmpeg, not against a person. To see it: `make run` (or the game page), leave the title alone for about 2 min 50 s (with sound on); the logos show, then the movie. Look for: the picture filling the window like the game does, smooth 30 fps motion, no tearing or colour cast; lips/hits in sync with the sound; sound level comparable to the game's own BGM; that a button press skips straight to the title (only N, the default confirm key, was tested; which keys `FUN_00438b60` accepts was not read in full); that closing the window during the movie quits cleanly.
 - **Safari** was not run (it would need the 2 GB import into your own Safari profile). The Asyncify build it uses was checked in Chrome.
 - **A real `KeyboardEvent` during the movie in the browser** was not sent by the harness (its `--key` is per frame, and frames stop); the skip was tested with `MBR_MOVIE_KEY`, which goes through the same DirectInput read. The DOM key path is the page's ordinary one and the event loop runs every 10 ms during the movie, so it should work; try it.
+- **A missing or unreadable movie file** (the `Run` completes-at-once path) was not run: the base game's files cannot be hidden from a run without changing the install.
+- **Header review**: of `pl_mpeg.h` the API, the high-level layer, the buffer, the demuxer and the audio decoder were read; the video decoder was scanned for what it calls (only `memset`, `memcpy` and its own functions) and checked by its output, not read line by line.
+- **`LICENSE`** is the standard MIT text with the author named as in the header; upstream's own LICENSE file was not downloaded (the approval covered `pl_mpeg.h` only).
 - **Seeking/looping**: the game never seeks except to 0 and never loops (`VP` clears the flag). Backward seeks reopen the decoder; untested.
+- **After a skip**, movie sound already mixed speculatively ahead of the committed position is replaced: `Stop` marks the speculation stale (`snd_set_extra_source`). Listen for a tail of movie sound after skipping anyway.
 - **Windows itself**: no Windows machine was used; the reference (Wine) cannot render the file.
 
 ## 7. Corrections to the plan and notes
@@ -125,6 +133,7 @@ Native unpaced runs with `MBR_EPOCH=1700000000`, a fresh overlay and the full st
 - §2.2 (draw slots): "one (`0x4190fe`) on the object at `0x696064` in the movie code" is `IVideoWindow::put_Owner` (+0x74), not a draw call.
 - §4.3 / the movie bullet ("v1: report complete at once"): with no decoder, the game's natural path after `EC_COMPLETE` is the demo match, not the title; "as if skipped" would be the title. The port does the former (`MBR_MOVIE=end`).
 - The brief's "basic audio" interface: the game uses IMediaPosition (`56a868b2`) and IMediaSeeking, no IBasicAudio; it sets `TIME_FORMAT_BYTE`, not media time.
+- The brief suggested a `<video>` element and a module under `web/lib/`; with option A (approved) the browser needs neither: the wasm decodes and draws into the canvas, and `play.js`/`play.html` are untouched.
 - Plan §9 (what is shareable) should list `recompiler/runtime/third_party/pl_mpeg/` (MIT, the first third-party source).
 
 ## 8. Next steps

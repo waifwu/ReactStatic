@@ -397,8 +397,16 @@ static uint32_t mc_Run(HleCtx *c)
     if (g.state != 2) {
         g.state = 2;
         g.t0 = hle_sound_clock() - g.pos;
+        snd_set_extra_source(mix_movie); /* re-speculate the mix with the movie's sound in it */
         hle_log("  DirectShow: Run at position %.3f s, frame %u\n", g.pos, hle_frame_number());
         if (g.shows) movie_be_state(1, g.pos);
+        const HostConfig *hc = host_config();
+        if (g.shows && hc && (hc->pace || force_decode)) {
+            /* decode the first picture and sound now, before the mixer next runs */
+            const uint8_t *px;
+            int w, h;
+            movie_be_frame(g.pos, &px, &w, &h);
+        }
     }
     if (!g.rendered) raise_complete("nothing rendered");
     else if (!mode_play()) raise_complete(movie_mode == 0 ? "MBR_MOVIE=end" : "no back end shows it");
@@ -407,6 +415,7 @@ static uint32_t mc_Run(HleCtx *c)
 }
 static void to_state(int st)
 {
+    if (g.state == 2) snd_set_extra_source(mix_movie); /* marks the speculative mix stale: no movie sound past a stop */
     if (g.state == 2) {
         g.pos = now_pos();
         if (g.pos > g.duration && g.rendered) g.pos = g.duration;
@@ -657,13 +666,25 @@ const uint8_t *hle_dshow_keys(void)
 
 static void present_movie(void);
 
-static void dump_pictures(double pos, const uint8_t *px, int w, int h)
+/* MBR_MOVIE_DUMP: after the present, the movie render target as presented (read back from
+ * GL, so the check covers the upload too), and in the browser the canvas itself
+ * (canvas_9000NN.png, NN = the dump's index: the frame counter does not move here). */
+static void dump_pictures(double pos)
 {
     while (dump_i < dump_n && pos >= dump_t[dump_i]) {
         const char *o = getenv("MBR_OUT");
         char path[1100];
         snprintf(path, sizeof path, "%s/movie_%06d.png", o && *o ? o : "out/run/frames", (int)lround(dump_t[dump_i] * 1000));
-        int ok = png_write(path, w, h, 4, px) == 0;
+        uint8_t *px = malloc((size_t)movie_rt_w * (size_t)movie_rt_h * 4);
+        int ok = 0;
+        if (px) {
+            gfx_target_read(movie_rt, px);
+            ok = png_write(path, movie_rt_w, movie_rt_h, 4, px) == 0;
+            free(px);
+        }
+#if defined(__EMSCRIPTEN__)
+        host_canvas_capture(900000u + (unsigned)dump_i);
+#endif
         hle_log("  DirectShow: MBR_MOVIE_DUMP %.3f s: position %.4f s, picture time %.4f s -> %s%s\n", dump_t[dump_i], pos,
                 movie_be_picture_time(), path, ok ? "" : " (write failed)");
         dump_i++;
@@ -734,7 +755,6 @@ static void present_movie(void)
         if (dt > decode_max) decode_max = dt;
     }
     n_presents++;
-    if (r >= 0 && px) dump_pictures(pos, px, w, h);
     if (r == 1 && px && (!movie_rt || w != movie_rt_w || h != movie_rt_h)) {
         movie_rt = gfx_target_new(w, h);
         movie_rt_w = w;
@@ -755,6 +775,7 @@ static void present_movie(void)
         movie_rt_blank = 1;
     }
     gfx_present(movie_rt);
+    if (r >= 0 && dump_i < dump_n) dump_pictures(pos);
 }
 
 void hle_dshow_report(void *file)
