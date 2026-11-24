@@ -73,8 +73,7 @@ EM_JS(void, js_host_keyboard, (uint8_t *keys, uint8_t *quit), {
 
 /* the page reads the wasm memory for its statistics; hand it over without relying on
  * which views this Emscripten version exports on Module */
-EM_JS(void, js_host_ready, (int unused), { Module.mbr.heap = HEAPU8; });
-static int HEAPU8_dummy(void) { return 0; }
+EM_JS(void, js_host_ready, (void), { Module.mbr.heap = HEAPU8; });
 
 int host_init(int w, int h)
 {
@@ -103,7 +102,7 @@ int host_init(int w, int h)
         return -1;
     }
     emscripten_webgl_make_context_current(ctx);
-    js_host_ready(HEAPU8_dummy());
+    js_host_ready();
     js_host_keyboard(hc.headless ? NULL : keys, &quit_req);
     return 0;
 }

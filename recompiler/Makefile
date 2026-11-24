@@ -110,8 +110,9 @@ WASM_FILES  ?= vfs
 WASM_OPT    ?= -O2
 WASM_GENOPT ?= -O1
 WASM_HOST_MB ?= 64
-GUEST_TOP_HEX := 0x30000000
-WASM_MEMORY := $(shell echo $$(( $(GUEST_TOP_HEX) + $(WASM_HOST_MB) * 1048576 )))
+# GUEST_TOP of runtime/layout.h (0x30000000), in decimal: Emscripten 7 rejects hex sizes
+GUEST_TOP_DEC := 805306368
+WASM_MEMORY := $(shell echo $$(( $(GUEST_TOP_DEC) + $(WASM_HOST_MB) * 1048576 )))
 WASM_OUT    := $(OUT)/web
 WASM_NAME   := mbr-$(WASM_MODE)$(if $(filter posix,$(WASM_FILES)),-node)$(WASM_SUFFIX)
 WBUILD      := $(OUT)/build-wasm
@@ -127,7 +128,7 @@ WASM_RT_SRC := $(filter-out $(NATIVE_ONLY_SRC) $(if $(filter posix,$(WASM_FILES)
 WASM_GEN_OBJ := $(patsubst $(OUT)/gen/%.c,$(WGEN)/%.o,$(GEN_SRC))
 WASM_RT_OBJ  := $(patsubst runtime/%.c,$(WRT)/%.o,$(WASM_RT_SRC)) $(WRT)/wasm_stack.o
 
-WASM_LINK := $(WASM_OPT) -sGLOBAL_BASE=$(GUEST_TOP_HEX) -sINITIAL_MEMORY=$(WASM_MEMORY) -sALLOW_MEMORY_GROWTH=0 \
+WASM_LINK := $(WASM_OPT) -sGLOBAL_BASE=$(GUEST_TOP_DEC) -sINITIAL_MEMORY=$(WASM_MEMORY) -sALLOW_MEMORY_GROWTH=0 \
     -sSTACK_SIZE=2097152 -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createMbr -sINVOKE_RUN=0 -sEXIT_RUNTIME=1 \
     -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,ENV -sEXPORTED_FUNCTIONS=_main,_mbr_main,_fflush \
     -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 $(WASM_LDEXTRA)
