@@ -70,7 +70,8 @@ All runs unpaced on the virtual clock with `MBR_EPOCH` pinned; frames.log compar
 | Check | Result |
 |---|---|
 | `make title` | frames 60–900 identical to the reference, 1,200 differs in 2 pixels (as before) |
-| `tools/web_check.sh chrome jspi --headless --port 8671` | title pixel-identical, call count 62,430; rec5 7,672 of 7,672 frames, 1,042,179 calls; VS04 replay 8,715 of 8,715 and 4,634 of 4,634 against the reference playback; snd5 8,785 of 8,785, capture byte-identical |
+| `tools/web_check.sh chrome jspi --headless --port 8671` (run again on the final commit with fresh native baselines) | title pixel-identical, call count 62,430; rec5 7,672 of 7,672 frames, 1,042,179 calls; VS04 replay 8,715 of 8,715 and 4,634 of 4,634 against the reference playback; snd5 8,785 of 8,785, capture byte-identical |
+| Native baselines of `web_check.sh` (title, rec5, play5, snd5) on the final commit vs the same runs built from `main` | all four frames.log identical, HLE call counts identical (62,430; 1,042,179; 1,148,175; 1,216,348), snd5 capture byte-identical |
 | `make -C recompiler/tests` | PASS, 0 FAIL |
 | No controller, keyboard script (`pad_check.sh` kbd0) vs the baseline from `main` | 7,672 of 7,672 identical, same call count (1,042,179) |
 | Same script with two idle joysticks (kbd2) vs kbd0 | 7,672 of 7,672 identical (state set; the call count grows by the joystick polls) |
