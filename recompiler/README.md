@@ -1,10 +1,10 @@
 # recompiler: static x86 → C recompiler for ReACT's `mbr.exe`
 
-Phase 2 of [`../BROWSER_PORT_PLAN.md`](../BROWSER_PORT_PLAN.md). It turns the user's own English v2.0 `mbr.exe` (SHA-256 `2dbfbf2fc32042cc…`) into C, one C function per guest function, and links it with a hand-written Win32/DirectX replacement layer ("HLE") into a native macOS program. The same C is meant to build to wasm later.
+Phase 2 of [`../BROWSER_PORT_PLAN.md`](../BROWSER_PORT_PLAN.md). It turns the user's own English v2.0 `mbr.exe` (SHA-256 `2dbfbf2fc32042cc…`) into C, one C function per guest function, and links it with a hand-written Win32/DirectX replacement layer ("HLE") into a native macOS program. The same C also builds to WebAssembly and runs in a browser tab from the files imported by [`../web/`](../web/README.md) (see [WebAssembly build](#webassembly-build-browser)).
 
 **Nothing generated here may be committed or shared.** The generated C, the build and the run output are derived from the game and live in `out/`, which `.gitignore` excludes (plan §9). Only this directory's source is tracked.
 
-Current milestone: the native build runs the game in a window: warning screen, title, menus, character select, VS COM matches and replay playback, through a DirectDraw 7 / Direct3D 7 replacement on OpenGL. Frames 60–900 of the start-up are pixel-identical to the Wine reference's screenshots, and the title at frame 1,200 differs in 2 pixels (see [Status](#status) and [`PROGRESS-graphics.md`](PROGRESS-graphics.md)). Milestone 1, start-up to the first `DirectDrawCreateEx` with a call log matching a Wine relay trace, still holds.
+Current milestones: the wasm build runs in Chrome, Firefox and Safari with game state identical to the native build frame for frame ([`PROGRESS-wasm.md`](PROGRESS-wasm.md)). The native build runs the game in a window: warning screen, title, menus, character select, VS COM matches and replay playback, through a DirectDraw 7 / Direct3D 7 replacement on OpenGL. Frames 60–900 of the start-up are pixel-identical to the Wine reference's screenshots, and the title at frame 1,200 differs in 2 pixels (see [Status](#status) and [`PROGRESS-graphics.md`](PROGRESS-graphics.md)). Milestone 1, start-up to the first `DirectDrawCreateEx` with a call log matching a Wine relay trace, still holds.
 
 ## Requirements
 
@@ -13,6 +13,7 @@ Current milestone: the native build runs the game in a window: warning screen, t
 - The user's `mbr.exe` and game folder. By default the Makefile uses the Phase 0 Wine install, `../port-work/prefix/drive_c/Games/MeltyBloodReACT` (it also finds it from a `.claude/worktrees/<name>` checkout). Override with `GAME_DIR=...`.
 - Optional: the Ghidra export in `../port-work/analysis/mbr_ft_decomp` (extra discovery seeds; `GHIDRA=` to override or disable).
 - For the comparison: a Wine `+relay` log of the reference start-up (below).
+- For the wasm build: Emscripten (`emcc`), Node 20 or newer, and a browser with OPFS. See [WebAssembly build](#webassembly-build-browser).
 
 ## Run it
 
@@ -66,6 +67,60 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 
 `tools/compare_trace.py` keeps only calls made from the game's `.text` (Wine `ret=` inside the exe) and the messages delivered to the window procedure `0x45d380`, up to the first `DirectDrawCreateEx`. It aligns both sequences by call name (`HeapAlloc` also by size) and lists the calls present on one side only. For the aligned calls it sorts every argument and return-value difference into known causes (handle numbering, heap addresses, HLE thunks, the environment, time zone, stack depth inside callbacks) and prints the rest in full as unexplained. It never copies Wine's string arguments into the report.
 
+## WebAssembly build (browser)
+
+The same generated C and runtime, compiled with Emscripten. Decisions, measurements and what was verified are in [`PROGRESS-wasm.md`](PROGRESS-wasm.md).
+
+### Build
+
+```bash
+make gen
+```
+```bash
+make wasm-all -j8
+```
+
+`make wasm` builds one mode into `out/web/`: `mbr-jspi.mjs` + `mbr-jspi.wasm` (default), or with `WASM_MODE=asyncify` `mbr-asyncify.*`. `make wasm-all` builds both, so the page can pick by browser. Like everything in `out/`, these files are generated from your exe and must never be committed or hosted.
+
+- **Emscripten.** `emcc` is taken from `PATH`; `EMCC=/path/to/emcc` overrides it. No Emscripten port is used (no SDL2, no zlib), so nothing is downloaded during the build.
+- **Tested with Emscripten 3.1.39 only** (the copy that Unity's WebGL build support ships, run through a wrapper script with a private copy of its library cache). A current Emscripten has not been tried; the build uses no version-specific feature on purpose (JSPI is wrapped by the page, see below).
+- **Modes.** `jspi`: the wasm is a plain module, and the page wraps the few suspending imports and the entry points with `WebAssembly.Suspending` / `WebAssembly.promising` ([`../web/lib/jspi.js`](../web/lib/jspi.js)). `asyncify`: Binaryen's Asyncify transformation (`-sASYNCIFY=1`), for browsers without JSPI; about 25 % larger.
+- **Other variables:** `WASM_GENOPT` (optimisation of the generated code, `-O1`), `WASM_OPT` (link, `-O2`), `WASM_HOST_MB` (memory above the guest space, 64), `WASM_SUFFIX` and `WASM_LDEXTRA`/`EXTRA_CFLAGS` for experiment builds (`WASM_SUFFIX=-names WASM_LDEXTRA=--profiling-funcs` keeps function names in traps).
+
+### Serve and play
+
+```bash
+node ../web/tools/serve.mjs
+```
+
+It serves `web/` at `http://localhost:8642/` and maps `/build/` to `recompiler/out/web/`. Import your files once on the import page (`/`, see [`../web/README.md`](../web/README.md)), then open `http://localhost:8642/play.html`.
+
+- The page loads the JSPI build when the browser has JSPI and the Asyncify build otherwise (`?mode=jspi|asyncify` forces one). It says so plainly when the files have not been imported or the build is missing.
+- Keys are the game's defaults by physical key position: Player 1 arrows and `N M , . J K L` (`N` confirms). The canvas is 640x480, scaled to the window with sharp pixels (`?scale=2` for a fixed size, `?smooth=1` for bilinear).
+- Files the game writes (`cfg.cfg`, `app.cfg`, `_Path.dat`, `Debug.txt`, replays) go to the import module's user area (`mbr/user/ReACT/` in OPFS). The imported files are never modified.
+- There is no sound yet (DirectSound is not implemented), and no gamepad.
+- OPFS belongs to the origin, port included: import and play on the same host and port.
+
+### Unattended runs and checks
+
+`tools/webrun.mjs` starts a real browser on the page with a run configuration (the same `MBR_*` variables and scripts as the native build) and collects `frames.log`, the frame dumps, the HLE log, the stop summary, frame times and read statistics into `out/webrun/<name>/`. Chrome and Firefox run with their own profiles under `out/browser-profiles/`; Safari has no separate profile, so its runs open tabs in your Safari and use its storage for `localhost:8642`.
+
+```bash
+node tools/webrun.mjs import --browser chrome --headless
+```
+```bash
+node tools/webrun.mjs run --browser chrome --headless --name title --env MBR_EXIT_AT=1300 --env MBR_DUMP_AT=60,180,300,600,900,1200
+```
+```bash
+tools/web_check.sh chrome jspi --headless
+```
+
+- `import` fills that browser's OPFS from your game folders through the import worker and its checks, without a folder picker (once per browser profile; about 17 s).
+- `run` is unpaced on the virtual clock by default, like `MBR_HEADLESS=1` natively; `--paced` runs in real time and needs a visible window. Before each run the user area is emptied and seeded with `cfg.cfg`, `app.cfg`, `_Path.dat` and `replay/*.rpd` from the game folder, so the game sees the same files as a native run with a fresh overlay (`--no-seed`, `--keep-user` change that). The header of `tools/webrun.mjs` lists every option.
+- `tools/web_check.sh BROWSER [jspi|asyncify]` runs the start-up, a scripted VS COM match and the playback of the reference replay VS04 natively and in the browser, and compares them: frame dumps pixel for pixel (`--imgdiff`), `frames.log` row for row (`tools/frames_equal.py`), and the replay against the reference playback (`compare_hashes.py --segments`).
+- `tools/frame_stats.py out/webrun/<name> --scene 1` prints frame rate and frame-interval statistics for the battle frames of a run.
+- `make wasm-node` builds the same wasm with the native file backend for Node; `tools/wasm_node.mjs` runs it up to the first frame (there is no canvas), e.g. with `MBR_STOP_AT=DirectDrawCreateEx` to compare the call log with the native build's.
+
 ## Environment variables (runtime)
 
 | Variable | Default | Meaning |
@@ -95,7 +150,13 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 | `MBR_EPOCH` | | Pin the wall clock to this Unix time plus the guest clock. The game seeds its RNG from the date, so this, with a fresh `MBR_OVERLAY`, makes runs repeat exactly |
 | `MBR_LOG_FRAMES` | `3` | Log every HLE call until this frame, then each entry point only for its first `MBR_LOG_REPEAT` (20) calls |
 | `MBR_LOG_WINDOW` | | `A-B`: log frames A..B in full again, including every draw's state |
-| `MBR_WATCHDOG` | `20` if headless | Seconds without a frame before the run stops and prints every fiber's state |
+| `MBR_WATCHDOG` | `20` if headless | Seconds without a frame before the run stops and prints every fiber's state (native only; in the browser the harness times out) |
+| `MBR_FRAMES_LOG` | on | `0`: write no `frames.log` (the game page sets it for interactive play) |
+| `MBR_CANVAS_AT` | | Browser only: frames at which the page also captures the canvas itself, after the present (`canvas_NNNNNN.png` next to the dumps) |
+| `MBR_LOG_READS` | | One log line per `ReadFile` with a checksum of the data, to compare the file backends |
+| `MBR_LOG_UNBUFFERED` | | Write the call log unbuffered, so nothing is lost when a run dies in a trap |
+
+In the browser the same variables come from the run configuration (`tools/webrun.mjs --env`); the page sets `MBR_EXE`, `MBR_LOG`, `MBR_OUT` and `MBR_GUEST_DIR` itself, and `MBR_GAME_DIR`, `MBR_DRIVE_C` and `MBR_OVERLAY` have no meaning there (files come from `web/lib/vfs.js`).
 
 ## Layout
 
@@ -110,12 +171,17 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 | `runtime/rt.h`, `rt.c` | CPU state, guest memory, dispatch, traps, x87 helpers, `main()` |
 | `runtime/layout.h` | Guest address-space layout |
 | `runtime/hle_*.c` | Win32/DirectX HLE: core (thunks, log, callbacks, COM), kernel32, user32/gdi32, `hle_ddraw.c` (DirectDraw/Direct3D 7), `hle_frame.c` (limiter override, scripts, dumps), `hle_thread.c` (fibers, guest clock), the rest |
+| `runtime/hle_file.h`, `hle_file_posix.c`, `hle_file_web.c` | File backend behind the KERNEL32 file calls: host folders with an overlay (native, Node), or `web/lib/vfs.js` (browser) |
 | `runtime/gfx.h`, `gfx_gl.c` | Renderer, GLES 3.0 / WebGL2 feature level (one shader) |
-| `runtime/host.h`, `host_sdl.c` | Window, GL context, keyboard, clock (SDL2) |
+| `runtime/host.h`, `host_sdl.c`, `host_web.c` | Window or canvas, GL context, keyboard, clock, frame wait: SDL2 natively, the browser's own APIs in the wasm build |
+| `runtime/host_async.h`, `wasm_stack.S` | Browser build: calls that suspend the wasm stack (JSPI or Asyncify), and the shadow-stack pointer setter for JSPI fibers |
 | `runtime/png.c` | PNG writer/reader for dumps and `--imgdiff` |
 | `PROGRESS-graphics.md` | What the graphics milestone did, how it was checked, plan corrections |
+| `PROGRESS-wasm.md` | The WebAssembly build and browser host: decisions, measurements, verification |
 | `tools/compare_trace.py` | HLE log vs Wine relay trace |
-| `out/` | Generated: `gen/` (C + `report.txt`), `build/`, `mbr_native`, `run/` (log, overlay), `compare.txt` |
+| `tools/webrun.mjs`, `web_check.sh`, `wasm_node.mjs` | Unattended browser runs, the browser-vs-native check, the Node runner |
+| `tools/frames_equal.py`, `frame_stats.py` | Row-for-row comparison of two `frames.log` files; frame-time statistics of a browser run |
+| `out/` | Generated: `gen/` (C + `report.txt`), `build/`, `mbr_native`, `run/` (log, overlay), `compare.txt`; `build-wasm/`, `web/` (the wasm builds), `webrun/` (browser run results), `browser-profiles/` |
 
 ## How it works
 
@@ -133,7 +199,8 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 - Instructions the lifter cannot handle become a trap that names them, and are listed in `out/gen/report.txt`.
 
 ### Runtime and HLE
-- **Memory:** a 4 GB `PROT_NONE` reservation with only the used regions committed (`runtime/layout.h`): stack `0x30000–0x130000` (same top as Windows/Wine), HLE-owned guest data `0x140000–0x380000`, HLE thunks `0x380000–0x400000`, the image, guest heap from `0x1000000`, TEB/PEB at `0x7FFDE000`. `.text` is mapped read-only. Stray accesses fault with the guest address and function.
+- **Memory:** a 4 GB `PROT_NONE` reservation with only the used regions committed (`runtime/layout.h`): stack `0x30000–0x130000` (same top as Windows/Wine), the main thread's TEB/PEB at `0x13E000`, HLE-owned guest data `0x140000–0x380000`, HLE thunks `0x380000–0x400000`, the image, guest heap `0x1000000–0x30000000`. `.text` is mapped read-only. Stray accesses fault with the guest address and function.
+- **Memory in the wasm build:** guest address = offset in the wasm memory, so an access is a plain load or store. Emscripten's own data, C stack and heap are linked above the guest space (`-sGLOBAL_BASE=0x30000000`); start-up checks that and stops otherwise. The memory is a fixed 832 MiB of address space, of which a full match touches about 140 MiB. Nothing is protected there: a stray access below 832 MiB goes unnoticed, one above it traps.
 - **Thunks:** every import, `GetProcAddress` result and COM method has a unique address in the thunk range. The guest only ever calls through them.
 - **Call log:** relay-shaped, `Call KERNEL32.CreateFileA(0047d03c "_Path.dat",…) ret=0042dd5d` and `Ret … retval=…`, with strings escaped like Wine's `debugstr_a`/`debugstr_w`. Window and dialog procedure calls are logged like Wine's (`Call window proc 0045D380 (hwnd=…,msg=WM_CREATE,…)`). COM calls are logged as `Call COM IDirectDraw::QueryInterface(…)`.
 - **Callbacks:** `guest_call` pushes arguments and a sentinel return address, runs the guest procedure, checks it returned to the sentinel and preserved `ebx/esi/edi/ebp`. Window creation sends the message sequence Wine sent (`WM_NCCREATE` … `WM_WINDOWPOSCHANGED`, minus IME and macOS-driver resize messages). `DialogBoxParamA` runs the guest dialog procedure: `WM_INITDIALOG`, then `IDOK` if the procedure has not ended the dialog, like the Phase 0 probe.
@@ -142,7 +209,9 @@ make compare REF_TRACE=../port-work/logs/reference_YYYYMMDD_HHMMSS.log
 - **Heap:** one allocator for every heap handle. Like Windows' and Wine's heaps, large blocks are separate 64 KB-aligned, zeroed regions at base + 0x20 (threshold 0x7F000 bytes **[A]**: recalled, not measured; the blocks involved are 0xb3530 bytes or more); the game keeps pointers into such blocks in its actor structures, so their low bits must not depend on allocation history. HLE-internal memory (surface pixels, fiber stacks) comes from the same region allocator, outside the game's own heap.
 - **Graphics:** surfaces are CPU buffers in guest memory, uploaded as RGBA8 textures when dirty, or GL render targets when a device draws to them (read back on `Lock`). Every draw is pre-transformed (`XYZRHW`); positions get D3D's pixel-centre mapping (+0.5), depth is clamped rather than clipped (the fighters are drawn at z ≈ 500), and one shader does the two texture stages, specular add and alpha test. The enumerations offer the lists, names and formats the Wine reference offered (the device capability bits are this HLE's choice); the game picks the T&L HAL device, windowed `DDSCL_NORMAL`, and a 640x480 X8R8G8B8 back buffer.
 - **Frame limiter:** `FUN_0040f8a0` is replaced by an override (`RT_IS_OVERRIDE` in `rt.h`, zero cost elsewhere). Per call: frame counter, `frames.log`, script, dumps, message pump, fibers, pacing, present of the back buffer (`0x64837c`), last HRESULT `0x647dd4` = 0.
-- **Threads:** each `CreateThread` becomes a cooperative fiber with its own host stack, guest stack, CPU state and TEB. Fibers switch at `Sleep`, waits, `ExitThread` and the limiter. The guest clock (QPC, `GetTickCount`, `timeGetTime`, `rdtsc`, `Sleep`) is real time when paced, and virtual (1/60 s per frame) when not.
+- **Threads:** each `CreateThread` becomes a cooperative fiber with its own host stack, guest stack, CPU state and TEB. Fibers switch at `Sleep`, waits, `ExitThread` and the limiter. The guest clock (QPC, `GetTickCount`, `timeGetTime`, `rdtsc`, `Sleep`) is real time when paced, and virtual (1/60 s per frame) when not. The scheduler is shared by three switch backends: `ucontext` natively; in the JSPI build one `WebAssembly.promising` call per fiber, parked in a suspending import, each with its own C shadow stack; `emscripten_fiber_t` in the Asyncify build.
+- **Browser host:** everything runs on the page's main thread. The game's code returns to the event loop only by suspending its wasm stack, at three kinds of call: the frame wait in the limiter (ended by the `requestAnimationFrame` callback that carries the next 60 Hz deadline; unpaced runs instead yield through a `MessageChannel` every 100 ms), a file read that misses the block cache (awaits the OPFS read; no other fiber runs meanwhile, so to the game the read blocked), and a fiber switch. Keyboard events only write the key table in wasm memory.
+- **Launcher default:** with no `app.cfg` (a copy that has never run, which is what a fresh import is) the launcher dialog starts on "full screen". Exclusive mode is not implemented, so the HLE picks "windowed" there, as the Phase 0 probe did.
 
 ## Status
 

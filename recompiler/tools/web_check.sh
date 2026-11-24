@@ -46,7 +46,7 @@ for n in title rec5 play5; do echo "  $n: $(head -1 out/check/native/$n/stderr.t
 
 web() { # name, webrun options...
     local name=$1; shift
-    node tools/webrun.mjs run --browser "$browser" --mode "$mode" --name "check-$browser-$mode-$name" --env MBR_EPOCH=$EPOCH "$@" "${extra[@]}" | sed -n '2,$p' | grep -v '^results in' | sed 's/^/  /'
+    node tools/webrun.mjs run --browser "$browser" --mode "$mode" --name "check-$browser-$mode-$name" --env MBR_EPOCH=$EPOCH "$@" ${extra[@]+"${extra[@]}"} | sed -n '2,$p' | grep -v '^results in' | sed 's/^/  /'
 }
 W=out/webrun/check-$browser-$mode
 echo "== title in $browser ($mode)"

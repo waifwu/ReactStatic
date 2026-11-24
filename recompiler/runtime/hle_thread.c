@@ -108,7 +108,21 @@ static double clock_peek(void)
 double hle_clock(void)
 {
     clock_init();
-    if (!clock_virtual) return host_now() - rclock0;
+    if (!clock_virtual) {
+        double t = host_now() - rclock0;
+#if defined(__EMSCRIPTEN__)
+        /* Browsers coarsen performance.now() (5 us to 1 ms steps), and the game divides by
+         * clock differences: its refresh-rate measurement at start-up (two
+         * WaitForVerticalBlank + QueryPerformanceCounter pairs, 0x40d4f0) got the same time
+         * twice and died in a divide error. So no two queries return the same time: each is
+         * at least 100 ns (one QueryPerformanceCounter tick) after the previous one, which
+         * is also about what a query costs, so a polling loop still tracks real time. */
+        static double last;
+        if (t < last + 1e-7) t = last + 1e-7;
+        last = t;
+#endif
+        return t;
+    }
     vclock += 1e-6;
     return vclock;
 }
