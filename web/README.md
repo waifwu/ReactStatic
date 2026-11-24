@@ -328,3 +328,17 @@ Two things the module could do better for this host, found while connecting it (
 
 - `open()` numbers descriptors upwards without reuse. The game opens and closes an archive for every entry it loads, so the host keeps its own small descriptor table.
 - Listings carry no modification time (the user area tracks one internally), so `FindFirstFileA` and `GetFileTime` report 1970 for every file.
+
+## 10. Fullscreen
+
+`lib/fullscreen.js` gives the game page fullscreen. It has one hook in `play.js` (`setupFullscreen`, and `host.onDisplayMode`) and a button in `play.html`. Design and measurements are in [`../recompiler/PROGRESS-fullscreen.md`](../recompiler/PROGRESS-fullscreen.md).
+
+- **Entering and leaving.** Use the **Full screen** button in the bar, or **Alt+Enter** (Option+Enter on a Mac keyboard). Browsers reserve F11, and Alt combinations never reach the game's keys. The stage (the canvas and its messages) goes fullscreen through the Fullscreen API, which a browser allows only during a click or key press.
+- **The game's own full-screen setting.** This is the launcher's choice, stored in `app.cfg`. When it is on, the game runs its full-screen path: DirectDraw exclusive mode at 640×480, 16 or 32 bits. The page marks its button and enters fullscreen on the first click or key press after that, once; leaving it is respected. `?fullscreen=off` turns that off. Host fullscreen never changes the game's state, and the game's setting does not depend on it.
+- **Scaling.** The picture is 4:3 on the whole screen, with sharp pixels (`image-rendering: pixelated`), or bilinear with `?smooth=1`. `?integer=1` scales by whole multiples of device pixels only, windowed and fullscreen.
+- **Escape.**
+  - In Chrome and Edge the page locks Escape while fullscreen (Keyboard Lock). Escape then reaches the game, as in the original's full-screen mode, and **holding** Escape leaves fullscreen; the browser shows how.
+  - In Firefox and Safari, or with `?escape=browser`, Escape leaves fullscreen at once and the game does not see it.
+- **Keys and focus.** Every change of fullscreen releases all keys, so none stays held. On a tab switch the game pauses (requestAnimationFrame stops) and the browser leaves fullscreen. The original quits on focus loss in full-screen mode; this port does not.
+- **Pointer.** It is hidden after 2 s without movement over the stage.
+- **Tests.** `node web/tests/fullscreen-cdp.mjs [--port 8673] [--query integer=1]` runs `tests/browser/fullscreen.html`, a test pattern with no game, in Chrome over the DevTools protocol, and checks each of the above. CDP input counts as a user gesture; the script emulates page focus, without which Chrome refuses fullscreen. What a person should still try by hand is listed in `PROGRESS-fullscreen.md`.

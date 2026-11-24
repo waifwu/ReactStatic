@@ -20,6 +20,7 @@
  * Unattended runs (MBR_HEADLESS=1) never go fullscreen. */
 #include "host.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -51,6 +52,9 @@ static void set_fullscreen(int on)
     if (SDL_SetWindowFullscreen(w, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) != 0) return;
     is_fs = on;
     SDL_ShowCursor(on ? SDL_DISABLE : SDL_ENABLE); /* the original hides it too (ShowCursor(0) after Direct3D init) */
+    int dw, dh;
+    SDL_GL_GetDrawableSize(w, &dw, &dh);
+    fprintf(stderr, "host: fullscreen %s (drawable %dx%d)\n", on ? "on" : "off", dw, dh);
 }
 
 void host_display_game_mode(int exclusive, int w, int h, int bpp)

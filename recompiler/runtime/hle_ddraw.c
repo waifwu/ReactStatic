@@ -24,10 +24,11 @@
 #define DDERR_NOTFOUND 0x887600FFu
 #define DDERR_INVALIDPARAMS 0x80070057u
 #define DDERR_INVALIDPIXELFORMAT 0x88760091u
-#define DDERR_NOTLOCKED 0x887601CCu
-#define DDERR_INVALIDMODE 0x88760050u
+#define DDERR_NOTLOCKED 0x88760248u   /* MAKE_DDHRESULT(584); the game's Unlock wrapper (0x411736) fails on it and retries on anything else */
+#define DDERR_INVALIDMODE 0x88760078u
 #define DDERR_NOEXCLUSIVEMODE 0x887600E1u
-#define DDERR_NOTFLIPPABLE 0x887600E9u
+#define DDERR_NOTFLIPPABLE 0x88760246u
+#define DDERR_NOCOLORKEY 0x887600D7u
 #define E_NOINTERFACE 0x80004002u
 
 /* ------------------------------------------------------------------ display (as the Wine reference) */
@@ -434,7 +435,7 @@ static uint32_t dds_SetColorKey(HleCtx *c)
 static uint32_t dds_GetColorKey(HleCtx *c)
 {
     Surf *s = &surfs[surf_of(ARG(0))];
-    if (!s->has_ck) return 0x887601C2u; /* DDERR_NOCOLORKEY */
+    if (!s->has_ck) return DDERR_NOCOLORKEY;
     wr32(ARG(2), s->ck_lo);
     wr32(ARG(2) + 4, s->ck_hi);
     return DD_OK;
