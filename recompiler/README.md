@@ -83,7 +83,7 @@ make wasm-all -j8
 `make wasm` builds one mode into `out/web/`: `mbr-jspi.mjs` + `mbr-jspi.wasm` (default), or with `WASM_MODE=asyncify` `mbr-asyncify.*`. `make wasm-all` builds both, so the page can pick by browser. Like everything in `out/`, these files are generated from your exe and must never be committed or hosted.
 
 - **Emscripten.** `emcc` is taken from `PATH`; `EMCC=/path/to/emcc` overrides it. No Emscripten port is used (no SDL2, no zlib), so nothing is downloaded during the build.
-- **Tested with Emscripten 3.1.39 only** (the copy that Unity's WebGL build support ships, run through a wrapper script with a private copy of its library cache). A current Emscripten has not been tried; the build uses no version-specific feature on purpose (JSPI is wrapped by the page, see below).
+- **Tested with Emscripten 7.0.1** (Homebrew) and, before that was installed, with 3.1.39 (the copy that Unity's WebGL build support ships, run through `tools/unity_emcc.sh` with a private copy of its library cache). The build uses no version-specific feature on purpose (JSPI is wrapped by the page, see below).
 - **Modes.** `jspi`: the wasm is a plain module, and the page wraps the few suspending imports and the entry points with `WebAssembly.Suspending` / `WebAssembly.promising` ([`../web/lib/jspi.js`](../web/lib/jspi.js)). `asyncify`: Binaryen's Asyncify transformation (`-sASYNCIFY=1`), for browsers without JSPI; about 25 % larger.
 - **Other variables:** `WASM_GENOPT` (optimisation of the generated code, `-O1`), `WASM_OPT` (link, `-O2`), `WASM_HOST_MB` (memory above the guest space, 64), `WASM_SUFFIX` and `WASM_LDEXTRA`/`EXTRA_CFLAGS` for experiment builds (`WASM_SUFFIX=-names WASM_LDEXTRA=--profiling-funcs` keeps function names in traps).
 

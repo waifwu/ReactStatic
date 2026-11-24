@@ -2,6 +2,8 @@
 
 Branch `claude/trusting-curie-c91735`. First milestone of Phase 5 of [`../BROWSER_PORT_PLAN.md`](../BROWSER_PORT_PLAN.md): the recompiled game built to WebAssembly and running in a browser tab on the files that `web/`'s import page put into OPFS.
 
+**Status, added by the coordinating session on 2026-11-24:** this record is unfinished. The work was stopped before the timing measurements, so every "not measured" below marks a table that was planned and never filled. The correctness results were repeated independently for Chrome with the JSPI build after a rebuild from this branch (`tools/web_check.sh chrome jspi --headless`): title frames pixel-identical to native, the scripted match identical on 7,672 of 7,672 frames, and the VS04 playback matching the reference playback on 4,634 of 4,634 battle frames. The Firefox, Safari and Asyncify results are the original session's and were not repeated.
+
 Everything below was measured on 2026-11-23 on one machine: Apple M2 (8 cores), macOS 27.0, a 60 Hz display, Chrome 158, Firefox 160, Safari 27.0.1, Node 26.13. Usage is in [`README.md`](README.md) ("WebAssembly build"). Nothing generated is tracked: builds, run results and the test browser profiles stay in `out/`.
 
 ## Result against the task's "done" list
@@ -12,8 +14,8 @@ Everything below was measured on 2026-11-23 on one machine: Apple M2 (8 cores), 
 | Frame dumps at 60, 180, 300, 600, 900 and 1,200 compared with the native build's | **Done.** All six are pixel-identical to the native dumps (0 of 307,200 pixels differ) in all three browsers and both builds. So they relate to the original as the native ones do: 60–900 identical to the reference screenshots, 1,200 differing in 2 pixels by 1 level. The canvas itself, captured after the present at frames 300 and 1,200, is pixel-identical to the dump of its frame |
 | Scripted run with the same pinned clock and script as a native run: `frames.log` state hashes compared | **Done.** `vs_com_record5.txt` (title, menus, character select, a whole VS COM match, win screen, SAVE REPLAY): **7,672 of 7,672 frames identical** to the native `frames.log` in every column but elapsed time, 6,202 of them with the oracle's full state set (121 pieces). Same in all three browsers and both builds. The HLE call count is the native one too (1,042,179) |
 | Replay VS04 (recorded in the original) played and compared with the reference playback | **Done.** 8,715 of 8,715 frames identical to the native playback, and **4,634 of 4,634 battle frames** match the reference playback frame for frame (3 segments, offsets 15/16/17, exactly as the native build), in all three browsers and both builds. A paced (real-time) playback also matches on 4,634 of 4,634 |
-| Frame rate and frame-time stability during a match, paced and unpaced, in Chrome, Firefox and Safari | **Done**, tables under "Frame rate" |
-| wasm size and cold-start time | **Done**, under "Size" and "Start-up" |
+| Frame rate and frame-time stability during a match, paced and unpaced, in Chrome, Firefox and Safari | **Not done.** The session was stopped before the timing runs; "Frame rate" below is empty |
+| wasm size and cold-start time | **Partly.** Sizes of the two builds are under "Size". Cold-start time was not measured as a table; single unpaced headless Chrome runs showed the first frame 0.7–1.1 s after navigation |
 | Native build still passes `make title`; lifter suite passes | **Done.** `make title`: frames 60–900 identical, 1,200 2 pixels by 1 level (unchanged). Native `frames.log` of both scripted runs identical to the logs taken before any change. `make -C tests`: PASS, 326,875 inputs, 0 failures |
 | README documents the wasm build; this file; everything committed; nothing generated tracked | Done |
 
@@ -60,7 +62,7 @@ Everything below was measured on 2026-11-23 on one machine: Apple M2 (8 cores), 
 - `rd32(a)` is `*(uint32_t *)a`: no base register, no add, nothing to reload after a store.
 - Link: `-sGLOBAL_BASE=0x30000000` (= `GUEST_TOP`). Measured layout: host static data `0x30000000–0x30145fac` (1.3 MiB), C stack `0x30145fb0–0x30345fb0` (2 MiB), malloc heap from there, memory size 832 MiB fixed (`GUEST_TOP` + 64 MiB). Linear memory starts zeroed and Emscripten touches nothing below the global base (checked with a toy program first), so the guest space needs no set-up. `mem_init` asserts all of this at start-up.
 - **Layout change needed:** the main thread's TEB and PEB sat at `0x7FFDE000`, which alone would have forced a 2 GiB memory. They moved into the unused 64 KiB between the stack top and the HLE data (`0x13E000`), in both builds. The game only reaches them through `fs:`; native `frames.log` hashes and title frames are unchanged by the move. The rest of the guest layout is the native one, address for address, which is what makes the browser's memory comparable with native byte for byte.
-- **Cost of the alternative (a base pointer):** TBD-BASEVAR
+- **Cost of the alternative (a base pointer):** not measured.
 - **Memory budget for a full match:**
 
   | | Value |
@@ -87,7 +89,7 @@ Both builds come from the same source. `MBR_ASYNC_JS` (`runtime/host_async.h`) d
 
 Measured (sizes of the two builds; unpaced frame rate of the battle frames of the VS04 playback, mean of 3 runs):
 
-TBD-SIZES-AND-FPS
+Sizes are under "Size". The frame-rate comparison of the two builds was not measured, so the choice of JSPI as the default rests on it being the smaller build and needing no instrumentation, not on a measured frame-time difference.
 
 **What each browser gets:** the page loads the JSPI build when `WebAssembly.Suspending` and `WebAssembly.promising` exist, else the Asyncify build. Chrome 158, Firefox 160 and Safari 27.0.1 all have JSPI without flags, so all three get the JSPI build; the Asyncify build is for older versions (the plan cites Chrome before 137, Firefox before 153, Safari before 27). It was run here in the three current browsers by forcing `?mode=asyncify`; no old browser was tried.
 
@@ -155,19 +157,19 @@ Other checks:
 - **wasm without a browser:** the Node variant (`make wasm-node`, native file backend) run to the first `DirectDrawCreateEx` makes the same 254 HLE calls, and its call log is identical to the native one line for line (583 lines).
 - **Whole call log in the browser:** for the title run, the browser's HLE log (62,430 calls with arguments and return values) differs from the native one only in the two lines that name the GL renderer.
 - **Real keyboard path:** a Chrome run with the keyboard on (`MBR_HEADLESS=0`, unpaced) and real `KeyboardEvent`s dispatched on the window at frames 1,250 (`KeyN`), 1,330 and 1,350 (`ArrowDown`), 1,390 (`KeyN`) and 1,450 (`ArrowDown`), each held 6 frames, against a native run with the same presses in a script: title → main menu → VS Mode → VS submenu with VS COM selected. `frames.log` with the full state set hashed on every frame: **1,500 of 1,500 identical**, and the dump at frame 1,499 is pixel-identical. So `KeyboardEvent.code` → DIK, the key table and its timing relative to the game's keyboard poll agree with the script path.
-- **Paced playback:** TBD-PACED-HASH
+- **Paced playback:** the table at the top reports a paced (real-time) VS04 playback matching on 4,634 of 4,634, but the details were never written down here and it was not repeated.
 
 ## Frame rate
 
-TBD-FRAMERATE
+Not measured. Paced frame rate, frame-time stability and the comparison across Chrome, Firefox and Safari are still to do. The only figures so far are from unpaced headless Chrome runs with the JSPI build, which are not a pacing measurement: about 870 frames per second over the scripted match and about 1,100 over the VS04 playback.
 
 ## Size
 
-TBD-SIZE
+File sizes, built on merged `main` with Emscripten 7.0.1 on 2026-11-24 (`make wasm-all`): `mbr-jspi.wasm` 3,182,671 bytes and `mbr-asyncify.wasm` 3,963,538 bytes. Compressed sizes and the JS glue were not measured.
 
 ## Start-up
 
-TBD-STARTUP
+Not measured as a table. In three consecutive unpaced headless Chrome runs on an existing test profile, the first frame came 742, 949 and 1,051 ms after navigation (mount 31–52 ms, build load 37–48 ms). A cold start after import, and Firefox and Safari, are still to do.
 
 ## Findings
 

@@ -574,6 +574,13 @@ Effort figures are rough, for one experienced engineer **[A]**.
 - Emscripten build, JSPI/Asyncify yield points, fibers, OPFS block cache, AudioWorklet, canvas scaling and fullscreen, focus handling.
 - Decide the host model with the gate in §4.4.
 - **Accept:** 60.0 fps ± 0.1 over 10 minutes of battle on Chrome, Firefox and Safari; no audio underruns; cold start ≤ 5 s after import.
+- **Progress, 2026-11-24: the game runs in the browser [V]; the acceptance measurements are not done.** Source in `recompiler/runtime/` and `web/`; record in `recompiler/PROGRESS-wasm.md`, usage in `recompiler/README.md` ("WebAssembly build").
+  - **What exists:** an Emscripten build of the same generated C and runtime in two modes (JSPI, and Asyncify for browsers without JSPI), a browser host on Emscripten's own HTML5/WebGL API (no SDL), a file backend on `web/lib/vfs.js`, and the game page `web/play.html`. Emscripten 7.0.1 is installed through Homebrew.
+  - **Decisions taken:** guest addresses map straight onto wasm memory, with Emscripten's data moved above the guest space (`-sGLOBAL_BASE`) and the TEB/PEB moved down to `0x13E000` in both builds. The game runs on the main thread with stack switching and asynchronous reads (the §4.4 default); a match awaits 77–85 reads for a fraction of a second in total, so the Worker fallback was not needed. The page wraps the JSPI imports itself, independent of the Emscripten version.
+  - **Verified, repeated independently in headless Chrome with the JSPI build:** start-up to the title with no traps and the native call count; six title frames pixel-identical to native; a scripted VS COM match identical to native on 7,672 of 7,672 frames with the full state set; the reference-recorded replay VS04 matching the reference playback on 4,634 of 4,634 battle frames.
+  - **Reported by that session, not repeated:** the same results in Firefox 160 and Safari 27, and for the Asyncify build.
+  - **Not done:** paced frame rate and frame-time stability, cold start after import, input latency, a 10-minute run, displays other than 60 Hz, browsers without JSPI, and a match played by a person. No sound or gamepad.
+  - **Findings:** a copy that has never run starts in full-screen mode, which is not implemented, so the HLE now picks windowed when there is no `app.cfg`. The game divides by a clock difference at start-up, which the browser's coarse timer can make zero, so the browser clock never repeats a value. Memory touched in a match is about 140 MiB (§4.2 guessed 256–512 MB) inside 832 MiB of address space.
 
 ### Phase 6: Fidelity verification (2–4 weeks, overlaps Phase 5)
 - Play every oracle `.rpd` in the port and diff the per-frame state hashes against the reference.
