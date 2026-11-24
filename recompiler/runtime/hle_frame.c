@@ -620,7 +620,7 @@ static void pace(int mode)
         host_breathe();
         return;
     }
-    host_frame_wait(1.0 / hle_game_rate()); /* the launcher's game speed, 60 by default */
+    host_frame_wait(); /* paced to the launcher's game speed, 60 by default */
     thr_yield();
 }
 #else

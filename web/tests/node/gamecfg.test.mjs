@@ -103,6 +103,8 @@ test('host settings: defaults, clamping, URL parameters first, ignored for unatt
   assert.equal(p.env.MBR_SOUND, '0');
   assert.equal(p.env.MBR_GAME_SPEED, '90');
   assert.equal(p.volume, 0.5);
+  assert.equal(p.fullscreen, false);
+  assert.equal(pageSettings(new URLSearchParams(''), { ...stored, screenMode: 'fullscreen' }).fullscreen, true);
   const u = pageSettings(new URLSearchParams('run=cfg.json'), stored);
   assert.deepEqual(u.env, {});
   assert.equal(u.scale, 'fit');

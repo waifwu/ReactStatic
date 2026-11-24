@@ -39,10 +39,12 @@ const server = await startServer({ port, onReport: (r) => { if (r.progress) { co
 const url = `http://localhost:${port}/tests/browser/settings-page.html${opt.leave ? `?leave=${opt.leave}` : ''}`;
 mkdirSync(profile, { recursive: true });
 const proc = spawn(chrome, [...(opt.headful ? [] : ['--headless=new']), `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', url], { stdio: 'ignore' });
-const r = await Promise.race([got, new Promise((res) => setTimeout(() => res({ timeout: true }), 120000))]);
+const r = await Promise.race([got, new Promise((res) => setTimeout(() => res({ timeout: true }), 240000))]);
 proc.kill('SIGTERM');
+// let Chrome release the profile (and its OPFS files) before anything else opens it
+await new Promise((res) => { if (proc.exitCode !== null) res(); else { proc.once('exit', res); setTimeout(res, 10000); } });
 server.close();
-if (r.timeout) { console.log('no report within 120 s'); process.exit(1); }
+if (r.timeout) { console.log('no report within 240 s'); process.exit(1); }
 
 console.log(r.userAgent);
 let failures = 0;

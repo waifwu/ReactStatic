@@ -89,6 +89,8 @@ void hle_launcher_dialog(uint32_t tmpl)
             hle_log("  launcher: opening Detailed configuration\n");
             click(1039); /* runs dialog 106 to its end; hle_launcher_dialog(106) below */
         }
+        /* FULL-SCREEN FALLBACK: delete this block when exclusive mode exists (the full-screen
+         * branch's launcher_choice() then decides; PROGRESS-settings.md, "Merge notes"). */
         if (hle_dlg_checked(1001)) {
             /* The launcher starts on "full screen" with no app.cfg (a copy that has never
              * run, which is what a fresh import is) or when app.cfg asks for it. Exclusive
@@ -97,7 +99,7 @@ void hle_launcher_dialog(uint32_t tmpl)
             hle_launcher_fullscreen_requested = 1;
             hle_dlg_set_checked(1001, 0);
             hle_dlg_set_checked(1002, 1);
-            hle_log("  launcher: full screen was selected (no app.cfg?); choosing windowed\n");
+            hle_log("  launcher: full screen was selected (first start or app.cfg); exclusive mode is not implemented, choosing windowed\n");
         }
     } else if (tmpl == 106) {
         if (rd32(ADDR_EVASION) & 1) hle_dlg_set_checked(1053, 1);

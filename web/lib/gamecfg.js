@@ -28,11 +28,12 @@
 // (FUN_004386a0) for both files and overwrites cfg.cfg at its next save: never delete
 // app.cfg to reset settings, and write a cfg.cfg along with a first app.cfg.
 
+import { decode, encode, sums, PLAIN_SIZE, FILE_SIZE, GUEST_BASE } from './cfgcfg.js'; // shared with the controls page
+
 export const APP_CFG_SIZE = 44;
-export const CFG_BODY = 0x63240;
-export const CFG_SPLIT = 0x4f50;
-export const CFG_SIZE = CFG_BODY + 20;
-export const CFG_BASE = 0x9e2fc0; // guest address of body[0]
+export const CFG_BODY = PLAIN_SIZE;
+export const CFG_SIZE = FILE_SIZE;
+export const CFG_BASE = GUEST_BASE; // guest address of body[0]
 
 export const TEX_32 = 0x20000000;
 // The six texture groups of "Detailed configuration": app.cfg offset, the value the
@@ -95,52 +96,20 @@ export function buildAppCfg(s, base = FIRST_START_APP_CFG) {
 }
 
 // ------------------------------------------------------------ cfg.cfg
-
-function xorStream(body, seed) {
-  let s = seed >>> 0;
-  for (let i = 0; i < body.length; i++) {
-    s = (Math.imul(s, 0x343fd) + 0x269ec3) >>> 0;
-    body[i] ^= (s >>> 16) & 0xff;
-  }
-}
+// The codec is lib/cfgcfg.js (written for the controls page, same algorithm); these wrappers
+// give unsigned values.
 
 /** The four checksums the game stores, over a plain body. */
-export function cfgChecksums(plain) {
-  let sum = 0, alt = 0;
-  for (let i = 0; i < plain.length; i++) {
-    sum = (sum + plain[i]) | 0;
-    alt = (i & 1 ? alt - plain[i] : alt + plain[i]) | 0;
-  }
-  return [u32(-sum), u32(sum), u32(alt), u32(alt)];
-}
+export function cfgChecksums(plain) { return sums(plain).map((v) => v >>> 0); }
 
 /** Decrypt cfg.cfg. Returns { plain (Uint8Array, 0x63240 bytes), seed, stored, ok }. */
 export function decodeCfgCfg(bytes) {
-  if (!bytes || bytes.length !== CFG_SIZE) throw new Error(`cfg.cfg must be ${CFG_SIZE} bytes (got ${bytes ? bytes.length : 0})`);
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-  const stored = Array.from({ length: 5 }, (_, i) => dv.getUint32(CFG_SPLIT + i * 4, true));
-  const plain = new Uint8Array(CFG_BODY);
-  plain.set(bytes.subarray(0, CFG_SPLIT), 0);
-  plain.set(bytes.subarray(CFG_SPLIT + 20), CFG_SPLIT);
-  const seed = stored[4];
-  xorStream(plain, seed);
-  const sums = cfgChecksums(plain);
-  return { plain, seed, stored, ok: sums.every((v, i) => v === stored[i]) };
+  const d = decode(bytes);
+  return { plain: d.plain, seed: d.seed >>> 0, stored: [...d.stored.map((v) => v >>> 0), d.seed >>> 0], ok: d.ok };
 }
 
 /** Encrypt a plain body into cfg.cfg with this seed (the game uses a 15-bit rand() value). */
-export function encodeCfgCfg(plain, seed) {
-  if (plain.length !== CFG_BODY) throw new Error('cfg.cfg body has the wrong size');
-  const sums = cfgChecksums(plain);
-  const body = plain.slice();
-  xorStream(body, seed);
-  const out = new Uint8Array(CFG_SIZE);
-  out.set(body.subarray(0, CFG_SPLIT), 0);
-  const dv = new DataView(out.buffer);
-  [...sums, seed >>> 0].forEach((v, i) => dv.setUint32(CFG_SPLIT + i * 4, v, true));
-  out.set(body.subarray(CFG_SPLIT), CFG_SPLIT + 20);
-  return out;
-}
+export function encodeCfgCfg(plain, seed) { return encode(plain, seed); }
 
 const at = (a) => a - CFG_BASE;
 

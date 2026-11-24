@@ -88,6 +88,7 @@ function readForm() {
     host: normalizeHostSettings({
       scale: $('scale').value, smooth: $('smooth').checked, sound: $('sound').checked,
       volume: Number($('volume').value) / 100, audioLatency: Number($('audioLatency').value), gameSpeed: Number($('gameSpeed').value),
+      screenMode: radio('screenMode'),
     }),
   };
 }
@@ -164,8 +165,10 @@ async function load() {
       ? 'cfg.cfg has the launcher\'s controller input switched off (the original toggles it by holding Shift as the game starts); it only matters in the original\'s launcher.'
       : '';
   }
+  // Full screen survives in the page settings: the game saves "windowed" after each start.
+  const screenMode = host.screenMode === 'fullscreen' ? 'fullscreen' : shown.screenMode;
   const state = {
-    screenMode: shown.screenMode, colorDepth: shown.colorDepth, textures: shown.textures, evasion: shown.evasion, host,
+    screenMode, colorDepth: shown.colorDepth, textures: shown.textures, evasion: shown.evasion, host: { ...host, screenMode },
   };
   loaded = { appRaw: app ? app.raw : null, appArea: r.app && r.app.area, cfgArea: r.cfg && r.cfg.area, cfgInfo, state };
   writeForm(state);
@@ -254,6 +257,11 @@ async function init() {
   const form = $('form');
   form.addEventListener('input', updateDirty);
   form.addEventListener('change', updateDirty);
+  // the browser's own validation stops the submit (game speed outside 1..1000): say why here too
+  form.addEventListener('invalid', (ev) => {
+    const label = ev.target.id === 'gameSpeed' ? 'Game speed must be a whole number from 1 to 1000' : ev.target.validationMessage;
+    setMessage(`Could not save: ${label}.`, 'error');
+  }, true);
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
     save().catch((e) => setMessage(`Could not save: ${describeStorageError(e)}`, 'error'));

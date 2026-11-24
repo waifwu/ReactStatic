@@ -328,3 +328,23 @@ Two things the module could do better for this host, found while connecting it (
 
 - `open()` numbers descriptors upwards without reuse. The game opens and closes an archive for every entry it loads, so the host keeps its own small descriptor table.
 - Listings carry no modification time (the user area tracks one internally), so `FindFirstFileA` and `GetFileTime` report 1970 for every file.
+
+## 10. Settings page
+
+`settings.html` (linked from the game page and the import page) replaces the original's launcher: its *Startup Menu* and *Detailed configuration* choices, plus this port's own settings. The inventory, decisions and checks are in [`../recompiler/PROGRESS-settings.md`](../recompiler/PROGRESS-settings.md).
+
+| Path | What |
+|---|---|
+| `settings.html`, `settings.js` | The page |
+| `lib/gamecfg.js` | `app.cfg` (read and written byte for byte as the game does), the first-start `cfg.cfg`, the in-game option fields |
+| `lib/cfgcfg.js` | The `cfg.cfg` codec (encryption and checksums), shared with the controls page |
+| `lib/settings-store.js` | Page settings in `localStorage`, what the game page takes from them, the game-running lock, the settings zip |
+| `tests/node/gamecfg.test.mjs` | Node tests (synthetic data) |
+| `tools/check-settings-files.mjs` | Checks the codec against config files your game wrote (Node) |
+| `tests/settings-page.mjs`, `tests/browser/settings-page.*` | Drives the page in headless Chrome and compares the files it writes with the original's |
+
+- **The game's own files.** The page reads `app.cfg` and `cfg.cfg` from the user area (or the imported folder) and writes `app.cfg` there; the game reads it at its next start, as the original read what its launcher saved. It never deletes `app.cfg`: a missing `app.cfg` or `cfg.cfg` makes the game reset both, progress included. Saving the first `app.cfg` also writes the `cfg.cfg` of a first start. A running game writes both files back from memory, so the page warns while a game tab runs (the game page holds the Web Lock `mbr-game-running`).
+- **Launcher options.** Video mode, colour depth, the six texture depths and "Problem evasion check" go to `app.cfg`. The game speed and the full-screen wish, which the game does not keep from one start to the next, are page settings. Controller button assignment and keys are on the controls page (`controls.html`, gamepads work); the in-game Options are shown read-only.
+- **Page settings** (`localStorage` key `mbr.settings.v1`): picture size, smoothing, sound on or off, master volume, audio latency, game speed. The game page applies them when it starts (game speed as `MBR_GAME_SPEED`, sound off as `MBR_SOUND=0`); its own URL parameters win, and unattended runs (`?run=`) ignore them.
+- **Reset to defaults** writes the first start's `app.cfg` (windowed) and the default page settings and keeps `cfg.cfg`. **Export** gives a zip with `ReACT/app.cfg`, `ReACT/cfg.cfg` and `mbr-settings.json`; **import** checks every file (sizes, the game's checksum) before writing anything.
+- Test hook: `window.mbSettings` (load, save, reset, exportZip, importZip, files, state, set).

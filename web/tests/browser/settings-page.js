@@ -57,7 +57,7 @@ function setValue(sel, v) {
   e.dispatchEvent(new Event('change', { bubbles: true }));
 }
 async function waitMessage(prefix) {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 800; i++) { // 20 s: a save mounts the whole file layer
     const m = D.getElementById('message');
     if (!m.hidden && m.textContent.startsWith(prefix)) return m.textContent;
     if (!m.hidden && m.className.includes('error') && !m.textContent.startsWith(prefix)) throw new Error(m.textContent);
@@ -67,10 +67,12 @@ async function waitMessage(prefix) {
 }
 async function saveViaButton() {
   assert(!el('#save').disabled, 'Save is disabled although something changed');
+  D.getElementById('message').hidden = true; // wait for this save's message, not the last one
   click('#save');
   return waitMessage('Saved');
 }
 async function resetViaButton() {
+  D.getElementById('message').hidden = true;
   click('#reset');
   await sleep(50);
   assert(D.getElementById('confirm').open, 'no confirmation dialog');
@@ -146,11 +148,14 @@ async function main() {
 
   await check('game speed outside 1..1000 is refused', async () => {
     setValue('#gameSpeed', 0);
+    D.getElementById('message').hidden = true;
     click('#save');
     await sleep(100);
     const m = D.getElementById('message');
     assert(!m.hidden && m.textContent.startsWith('Could not save'), `message: ${m.textContent}`);
+    assert(JSON.parse(localStorage.getItem(STORAGE_KEY)).gameSpeed === 120, 'an invalid game speed was saved');
     setValue('#gameSpeed', 120);
+    return m.textContent;
   });
 
   await check('export, clear, import gives the same files and settings', async () => {
@@ -190,6 +195,39 @@ async function main() {
       await saveViaButton();
       await grab('leave');
       return localStorage.getItem(STORAGE_KEY);
+    });
+
+    // The player's path: the game page without a run configuration applies the stored page
+    // settings. Picture size and smoothing, sound off and game speed are visible from here.
+    await check('the game page applies the stored settings', async () => {
+      el('#scale').value = '2'; el('#scale').dispatchEvent(new Event('change', { bubbles: true }));
+      click('#smooth');
+      click('#sound');
+      await saveViaButton();
+      const game = document.createElement('iframe');
+      game.style.height = '1000px';
+      game.src = '../../play.html';
+      document.body.append(game);
+      await new Promise((r) => game.addEventListener('load', r, { once: true }));
+      const G = game.contentDocument;
+      let fps = 0, frame = 0, status = '';
+      for (let i = 0; i < 400 && frame < 900; i++) {
+        await sleep(50);
+        status = G.getElementById('status').textContent;
+        const m = /frame (\d+), ([\d.]+) fps/.exec(status);
+        if (m) { frame = Number(m[1]); fps = Number(m[2]); }
+      }
+      assert(frame >= 300, `the game did not run: "${status}" ${G.getElementById('message').textContent}`);
+      assert(Math.abs(fps - 90) < 4, `game speed 90 expected, status says ${fps} fps`);
+      const c = G.getElementById('canvas');
+      assert(c.style.width === '1280px' && c.style.height === '960px', `picture size ${c.style.width} x ${c.style.height}`);
+      assert(c.style.imageRendering === 'auto', `scaling ${c.style.imageRendering}`);
+      assert(G.getElementById('sound').hidden, 'sound output was opened although sound is off');
+      const q = await navigator.locks.query();
+      assert(q.held.some((l) => l.name === 'mbr-game-running'), 'the game page holds no lock');
+      await openPage();
+      assert(!D.getElementById('running').hidden, 'the settings page does not warn about the running game');
+      return `${status}; canvas ${c.style.width} x ${c.style.height}, ${c.style.imageRendering}; settings page warns`;
     });
   }
   await report({ results, files, userAgent: navigator.userAgent });

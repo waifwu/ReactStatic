@@ -6,6 +6,7 @@
  * with JSPI or Asyncify (EM_ASYNC_JS covers both) and resume it from a browser callback.
  * Event handlers never call into wasm: they only write the key table in linear memory. */
 #include "host.h"
+#include "hle_launcher.h"
 
 #include <emscripten.h>
 #include "host_async.h"
@@ -161,7 +162,8 @@ MBR_ASYNC_JS(void, js_host_frame_wait, (double period), {
     });
 });
 
-void host_frame_wait(double period) { js_host_frame_wait(period * 1000.0); }
+/* the period follows the launcher's game speed (hle_launcher.h; 1/60 s unless changed) */
+void host_frame_wait(void) { js_host_frame_wait(1000.0 / hle_game_rate()); }
 
 /* A turn of the event loop without the 4 ms clamp of nested setTimeout(0) and without
  * requestAnimationFrame, which stops in a hidden or covered tab. */

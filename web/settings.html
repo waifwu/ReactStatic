@@ -21,7 +21,10 @@
   .grid > label { color: var(--muted); }
   .src { font-size: .9em; }
   nav.links { display: flex; gap: 16px; flex-wrap: wrap; margin: 4px 0 0; }
-  @media (max-width: 640px) { .grid { grid-template-columns: 1fr; gap: 4px; } .grid > label { margin-top: 8px; } }
+  @media (max-width: 640px) {
+    .grid { grid-template-columns: 1fr; gap: 4px; } .grid > label { margin-top: 8px; }
+    .tex th:nth-child(2), .tex td:nth-child(2) { display: table-cell !important; } /* style.css hides column 2 of tables */
+  }
 </style>
 <script type="module" src="settings.js"></script>
 </head>
@@ -50,8 +53,9 @@
     </div>
     <p class="help">Stored in <code>app.cfg</code> as the original does. The port cannot put the game itself in
     exclusive full-screen mode, so it starts the game windowed whichever is chosen (the original's first start
-    defaults to full screen) and the game then saves "windowed". Full screen in the browser is the game page's own
-    business: see <a href="./README.md">web/README.md</a> (full screen).</p>
+    defaults to full screen), and the game then saves "windowed". This page keeps the choice as well, so it stays
+    selected, and hands it to the game page for full screen in the browser: see <a href="./README.md">web/README.md</a>
+    (full screen).</p>
   </fieldset>
 
   <fieldset>
@@ -67,8 +71,8 @@
   <fieldset>
     <legend>Controllers</legend>
     <p class="help">The launcher's <em>Controller 1 config</em>, <em>Controller 2 config</em> and <em>Controller defaults</em>
-    buttons belong to the controller and key assignment work: see <a href="./README.md">web/README.md</a> (gamepads).
-    The keyboard keys of the browser port are listed on the <a href="./play.html">game page</a>.</p>
+    buttons (controller button assignment, stored in <code>cfg.cfg</code>) and keyboard keys are on the
+    <a href="./controls.html">controls page</a>.</p>
     <p class="help" id="controller-note"></p>
   </fieldset>
 </section>
@@ -86,8 +90,9 @@
   <fieldset>
     <legend>Problem evasion</legend>
     <label class="check"><input type="checkbox" id="evasion"> Problem evasion check</label>
-    <p class="help">A workaround the original offered for graphics drivers that drew some images wrongly: those images
-    are loaded and drawn as whole large textures instead of the usual way. Off by default.</p>
+    <p class="help">Changes how some images are loaded and drawn: as single large (1024 × 1024) textures instead of the
+    game's usual way. The original offered it to get around graphics-driver problems. In the port it made no visible
+    difference in the scenes checked (title, menus, character select, a match). Off by default.</p>
   </fieldset>
   <fieldset>
     <legend>Game speed</legend>

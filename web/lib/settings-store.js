@@ -1,6 +1,7 @@
 // Settings that belong to this browser port, not to the game: canvas size and smoothing,
-// sound on or off, master volume, audio latency, and the launcher's game speed (the game
-// itself does not keep that one from one start to the next; see lib/gamecfg.js). They live
+// sound on or off, master volume, audio latency, and two of the launcher's choices the game
+// does not keep from one start to the next: the game speed (reset to 60 at every start) and
+// full screen (answered with windowed, which the game then saves; see lib/gamecfg.js). They live
 // in localStorage, apart from the game's own files, and the game page applies them when it
 // starts. URL parameters of the game page win over them; unattended runs (?run=) ignore them.
 
@@ -18,6 +19,8 @@ export const HOST_DEFAULTS = Object.freeze({
   volume: 1,         // master gain 0..1, on top of the game's own BGM / effects volumes
   audioLatency: 40,  // ms the audio device plays behind the game's mix
   gameSpeed: 60,     // the launcher's "Game speed (1-1000)" (frames per second)
+  screenMode: 'windowed', // the launcher's video mode as chosen here: 'fullscreen' is kept for
+                          // the game page (pageSettings().fullscreen) because app.cfg loses it
 });
 
 const SCALES = ['fit', '1', '2', '3', '4'];
@@ -32,6 +35,7 @@ export function normalizeHostSettings(s = {}) {
     volume: clamp(Number(s.volume), 0, 1, d.volume),
     audioLatency: Math.round(clamp(Number(s.audioLatency), 10, 500, d.audioLatency)),
     gameSpeed: Math.round(clamp(Number(s.gameSpeed), 1, 1000, d.gameSpeed)),
+    screenMode: s.screenMode === 'fullscreen' ? 'fullscreen' : 'windowed',
   };
 }
 
@@ -65,6 +69,9 @@ export function pageSettings(params, stored = loadHostSettings()) {
     smooth: params.has('smooth') ? params.get('smooth') === '1' : s.smooth,
     volume: s.volume,
     audioLatency: Number(params.get('audioLatency')) || s.audioLatency,
+    // The player chose full screen in the launcher settings. The game itself runs windowed
+    // (exclusive mode is not implemented); a full-screen host feature can start from this.
+    fullscreen: s.screenMode === 'fullscreen',
     env,
   };
 }
