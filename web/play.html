@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Play</title>
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<style>
+  body.play { display: flex; flex-direction: column; min-height: 100vh; }
+  #bar { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; padding: 8px 16px; border-bottom: 1px solid var(--line); }
+  #bar h1 { font-size: 1rem; margin: 0; }
+  #bar .keys { color: var(--muted); font-size: .88em; }
+  #status { margin-left: auto; color: var(--muted); font-size: .88em; font-variant-numeric: tabular-nums; }
+  #stage { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 12px 8px; }
+  #canvas { background: #000; display: block; outline: none; }
+  #message { max-width: 70ch; }
+  #message pre { white-space: pre-wrap; }
+</style>
+<script type="module" src="play.js"></script>
+</head>
+<body class="play">
+<div id="bar">
+  <h1>MELTY BLOOD ReACT</h1>
+  <span class="keys">Player 1: arrow keys, <kbd>N</kbd> <kbd>M</kbd> <kbd>,</kbd> <kbd>.</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> (<kbd>N</kbd> confirms)</span>
+  <a href="./index.html">Import page</a>
+  <span id="status" aria-live="polite">Loading…</span>
+</div>
+<div id="stage">
+  <p id="message" class="banner" hidden></p>
+  <canvas id="canvas" width="640" height="480" tabindex="0"></canvas>
+</div>
+</body>
+</html>

@@ -6,6 +6,14 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+/* the page shows this and the test harness records it: the stop reason is the proof that
+ * a run ended where it should (and not in a trap) */
+EM_JS(void, js_host_stopped, (const char *why, int ok, double calls, double traps, int unimplemented), {
+    if (Module.mbr && Module.mbr.onStop) Module.mbr.onStop(UTF8ToString(why), !!ok, calls, traps, unimplemented);
+});
+#endif
 
 static HleConfig cfg;
 const HleConfig *hle_config(void) { return &cfg; }
@@ -55,6 +63,7 @@ void hle_config_init(void)
         logf_ = fopen(cfg.log_path, "w");
         if (!logf_) { perror(cfg.log_path); exit(1); }
     }
+    if (getenv("MBR_LOG_UNBUFFERED")) setvbuf(logf_, NULL, _IONBF, 0); /* nothing is lost when a run dies in a trap */
     hle_log("config: game_dir=%s drive_c=%s overlay=%s guest_dir=%s stop_at=%s sound=%d\n",
             cfg.game_dir, cfg.drive_c, cfg.overlay_dir, cfg.guest_dir, cfg.stop_at, cfg.sound);
 }
@@ -122,6 +131,12 @@ void hle_stop(const char *why)
     fprintf(stderr, "  call log: %s\n", cfg.log_path);
     hle_flush_log();
     int ok = strncmp(why, "reached ", 8) == 0 || strncmp(why, "exit: ", 6) == 0 || strcmp(why, "ExitProcess(0)") == 0;
+#if defined(__EMSCRIPTEN__)
+    /* with suspended stacks around, Emscripten may keep its runtime alive at exit() and
+     * skip the stdio flush: the page reads frames.log and the dumps right after this */
+    fflush(NULL);
+    js_host_stopped(why, ok, (double)n_calls, (double)rt_trap_count(), n_unimpl);
+#endif
     exit(ok ? 0 : 2);
 }
 

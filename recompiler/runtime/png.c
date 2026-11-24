@@ -1,15 +1,64 @@
 /* Minimal PNG writer and reader (8-bit RGB/RGBA, non-interlaced) on zlib, for frame
- * dumps and for comparing them with the reference screenshots (`mbr_native --imgdiff`). */
+ * dumps and for comparing them with the reference screenshots (`mbr_native --imgdiff`).
+ *
+ * -DMBR_NO_ZLIB (the wasm build): writer only, with its own CRC-32 and Adler-32 and the
+ * pixels in stored (uncompressed) deflate blocks, so the build needs no zlib port. The
+ * files are larger and decode to the same pixels. */
 #include "png.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(MBR_NO_ZLIB)
+typedef unsigned long uLong;
+typedef unsigned long uLongf;
+typedef unsigned char Bytef;
+#define Z_OK 0
+static uLong crc32(uLong crc, const Bytef *p, unsigned n)
+{
+    static uint32_t table[256];
+    if (!table[1])
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+    uint32_t c = (uint32_t)crc ^ 0xFFFFFFFFu;
+    for (unsigned i = 0; i < n; i++) c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+static uLong compressBound(uLong n) { return n + 5 * (n / 65535 + 1) + 6; }
+/* zlib stream of stored blocks: 2-byte header, blocks of up to 65535 bytes, Adler-32 */
+static int compress2(uint8_t *out, uLongf *outn, const uint8_t *in, uLong n, int level)
+{
+    (void)level;
+    size_t o = 0;
+    uint32_t a = 1, b = 0;
+    out[o++] = 0x78;
+    out[o++] = 0x01;
+    for (uLong i = 0; i < n || i == 0;) {
+        uLong len = n - i > 65535 ? 65535 : n - i;
+        out[o++] = i + len >= n;               /* BFINAL, BTYPE = 00 */
+        out[o++] = (uint8_t)len;
+        out[o++] = (uint8_t)(len >> 8);
+        out[o++] = (uint8_t)~len;
+        out[o++] = (uint8_t)(~len >> 8);
+        memcpy(out + o, in + i, len);
+        o += len;
+        for (uLong k = 0; k < len; k++) { a = (a + in[i + k]) % 65521u; b = (b + a) % 65521u; }
+        i += len;
+        if (len == 0) break;
+    }
+    out[o++] = (uint8_t)(b >> 8); out[o++] = (uint8_t)b; out[o++] = (uint8_t)(a >> 8); out[o++] = (uint8_t)a;
+    *outn = (uLongf)o;
+    return Z_OK;
+}
+#else
 #include <zlib.h>
+#endif
 
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
-static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
 static void chunk(FILE *f, const char *type, const uint8_t *data, uint32_t n)
 {
@@ -56,6 +105,9 @@ int png_write(const char *path, int w, int h, int channels, const uint8_t *px)
     free(z);
     return 0;
 }
+
+#if !defined(MBR_NO_ZLIB)
+static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
 static int paeth(int a, int b, int c)
 {
@@ -183,3 +235,4 @@ int imgdiff_main(int argc, char **argv)
     free(vis);
     return 0;
 }
+#endif

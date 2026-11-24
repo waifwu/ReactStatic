@@ -402,6 +402,16 @@ static uint32_t u_DialogBoxParamA(HleCtx *c)
     dlg_ended = 0;
     nctrls = 0;
     send(HWND_DLG, WM_INITDIALOG, DLG_CTRL_BASE + 1, param);
+    if (!dlg_ended && tmpl == 101 && ctrl(1001)->checked) {
+        /* The launcher ("Startup Menu") starts on "full screen" (radio 1001) when there is
+         * no app.cfg yet, which is the state of a copy that has never run: a fresh import
+         * in the browser. Exclusive mode is not implemented, so pick "windowed" (1002) as
+         * the Phase 0 probe did by clicking it; the OK handler only reads the two radio
+         * states. With an app.cfg that already says windowed this changes nothing. */
+        ctrl(1001)->checked = 0;
+        ctrl(1002)->checked = 1;
+        hle_log("  launcher: full screen was selected (no app.cfg?); choosing windowed\n");
+    }
     if (!dlg_ended) {
         /* no user: confirm the launcher the way the Phase 0 probe does */
         send(HWND_DLG, WM_COMMAND, 1, DLG_CTRL_BASE + 1);

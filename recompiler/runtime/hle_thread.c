@@ -6,8 +6,13 @@
  * Sleep, WaitForSingleObject/WaitForMultipleObjects, ExitThread, thread exit and the
  * frame limiter, so execution is deterministic for a given sequence of wake-ups.
  *
- * Native build: ucontext (makecontext/swapcontext). The Emscripten build will use
- * emscripten_fiber_t behind the same three calls (fiber_init/fiber_switch/start). */
+ * The switch itself has three backends behind fiber_prepare/fiber_switch (below):
+ *   native          ucontext (makecontext/swapcontext), one mmap'd host stack per fiber;
+ *   wasm, JSPI      each fiber is a call of the promising export mbr_fiber_entry, and a
+ *                   switch parks the running wasm stack in a suspending import;
+ *   wasm, Asyncify  emscripten_fiber_t (-DMBR_ASYNCIFY).
+ * The scheduler above them is the same code in all three, so the order in which fibers
+ * run is the same in all three. */
 #define _XOPEN_SOURCE 700
 #define _DARWIN_C_SOURCE
 #include "hle.h"
@@ -18,12 +23,39 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <ucontext.h>
 
 #define MAX_THREADS 16
-#define HOST_STACK (8u << 20)          /* generated code nests deeply; 8 MB, committed lazily by the OS */
 #define THREAD_EXIT_MAGIC 0x003FFFD0u  /* return address of a thread entry (never executed) */
+
+#if !defined(__EMSCRIPTEN__)
+#include <sys/mman.h>
+#include <ucontext.h>
+#define HOST_STACK (8u << 20)          /* generated code nests deeply; 8 MB, committed lazily by the OS */
+typedef struct { ucontext_t uc; void *host_stack; } Fiber;
+#elif defined(MBR_ASYNCIFY)
+#include <emscripten.h>
+#include <emscripten/fiber.h>
+/* Asyncify keeps a wasm call stack alive by unwinding it into a buffer (the "asyncify
+ * stack": saved locals of every frame) and rewinding it later; the C shadow stack is a
+ * separate region per fiber. Sizes: MBR_FIBER_ASTACK / MBR_FIBER_CSTACK at build time. */
+#ifndef MBR_FIBER_CSTACK
+#define MBR_FIBER_CSTACK (512u << 10)
+#endif
+#ifndef MBR_FIBER_ASTACK
+#define MBR_FIBER_ASTACK (1u << 20)
+#endif
+typedef struct { emscripten_fiber_t f; void *cstack, *astack; int inited; } Fiber;
+#else
+#include <emscripten.h>
+#include <emscripten/stack.h>
+#include "host_async.h"
+/* JSPI: the engine keeps each suspended wasm stack itself. Only the C shadow stack in
+ * linear memory is ours to give each fiber, and its pointer is swapped by hand. */
+#ifndef MBR_FIBER_CSTACK
+#define MBR_FIBER_CSTACK (512u << 10)
+#endif
+typedef struct { void *cstack; uintptr_t sp; int fresh; } Fiber;
+#endif
 
 enum { T_FREE, T_READY, T_SLEEP, T_WAIT, T_DONE };
 
@@ -31,8 +63,7 @@ typedef struct Thr {
     int state;
     CPU cpu;
     uint32_t last_error;
-    ucontext_t uc;
-    void *host_stack;
+    Fiber fb;
     uint32_t gstack, gstack_size, teb;
     uint32_t entry, param;
     double wake;                    /* T_SLEEP / timed T_WAIT: deadline (host seconds), <0 = none */
@@ -77,7 +108,21 @@ static double clock_peek(void)
 double hle_clock(void)
 {
     clock_init();
-    if (!clock_virtual) return host_now() - rclock0;
+    if (!clock_virtual) {
+        double t = host_now() - rclock0;
+#if defined(__EMSCRIPTEN__)
+        /* Browsers coarsen performance.now() (5 us to 1 ms steps), and the game divides by
+         * clock differences: its refresh-rate measurement at start-up (two
+         * WaitForVerticalBlank + QueryPerformanceCounter pairs, 0x40d4f0) got the same time
+         * twice and died in a divide error. So no two queries return the same time: each is
+         * at least 100 ns (one QueryPerformanceCounter tick) after the previous one, which
+         * is also about what a query costs, so a polling loop still tracks real time. */
+        static double last;
+        if (t < last + 1e-7) t = last + 1e-7;
+        last = t;
+#endif
+        return t;
+    }
     vclock += 1e-6;
     return vclock;
 }
@@ -106,10 +151,134 @@ static void clock_wait_until(double t)
     }
 }
 
-static void switch_to(int n)
+/* ------------------------------------------------------------------ fiber backends */
+static void trampoline(void);
+
+#if !defined(__EMSCRIPTEN__)
+static void fiber_prepare(int i)
+{
+    Thr *t = &thr[i];
+    if (!t->fb.host_stack) {
+        t->fb.host_stack = mmap(NULL, HOST_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (t->fb.host_stack == MAP_FAILED) hle_stop("cannot map a host stack for a guest thread");
+    }
+    if (getcontext(&t->fb.uc) != 0) hle_stop("getcontext failed");
+    t->fb.uc.uc_stack.ss_sp = t->fb.host_stack;
+    t->fb.uc.uc_stack.ss_size = HOST_STACK;
+    t->fb.uc.uc_link = NULL;
+    makecontext(&t->fb.uc, trampoline, 0);
+}
+
+static void fiber_switch(int from, int to, int final)
+{
+    (void)final;
+    if (swapcontext(&thr[from].fb.uc, &thr[to].fb.uc) != 0) {
+        perror("swapcontext");
+        exit(1);
+    }
+}
+
+#elif defined(MBR_ASYNCIFY)
+static void fiber_entry(void *arg)
+{
+    (void)arg;
+    trampoline();
+}
+
+static void fiber_prepare(int i)
+{
+    Thr *t = &thr[i];
+    if (!t->fb.cstack) {
+        t->fb.cstack = malloc(MBR_FIBER_CSTACK);
+        t->fb.astack = malloc(MBR_FIBER_ASTACK);
+        if (!t->fb.cstack || !t->fb.astack) hle_stop("cannot allocate stacks for a guest thread");
+    }
+    emscripten_fiber_init(&t->fb.f, fiber_entry, NULL, t->fb.cstack, MBR_FIBER_CSTACK, t->fb.astack, MBR_FIBER_ASTACK);
+    t->fb.inited = 1;
+}
+
+static void fiber_switch(int from, int to, int final)
+{
+    (void)final;
+    if (!thr[0].fb.inited) { /* the main thread's fiber is the stack we started on */
+        thr[0].fb.astack = malloc(MBR_FIBER_ASTACK);
+        emscripten_fiber_init_from_current_context(&thr[0].fb.f, thr[0].fb.astack, MBR_FIBER_ASTACK);
+        thr[0].fb.inited = 1;
+    }
+    emscripten_fiber_swap(&thr[from].fb.f, &thr[to].fb.f);
+}
+
+#else /* JSPI */
+/* Park the running wasm stack (fiber `from`) and continue fiber `to`: start it with a call
+ * of the promising export if it is fresh, else settle the promise it is parked on. Both
+ * happen in a microtask, after this stack has been suspended, so every fiber is entered
+ * from the event loop and never nested inside another one. A finished fiber (`final`)
+ * parks on a promise nobody holds, which lets the engine drop its stack. */
+MBR_ASYNC_JS(void, js_fiber_switch, (int from, int to, int fresh, int final, uintptr_t stack_top, uintptr_t stack_end), {
+    const F = Module.mbrFibers || (Module.mbrFibers = { resume: [], switches: 0 });
+    F.switches++;
+    const parked = new Promise((resolve) => { if (!final) F.resume[from] = resolve; });
+    queueMicrotask(() => {
+        if (fresh) {
+            try {
+                Promise.resolve(Module._mbr_fiber_entry(to, stack_top, stack_end)).catch((e) => Module.mbrFiberFailed(e));
+            } catch (e) {
+                Module.mbrFiberFailed(e);
+            }
+        } else {
+            const r = F.resume[to];
+            F.resume[to] = null;
+            r();
+        }
+    });
+    await parked;
+});
+void mbr_set_sp(void *sp); /* wasm_stack.S */
+
+static __attribute__((noinline)) void fiber_body(void) { trampoline(); }
+
+/* Entry of a fresh fiber, called from JavaScript through WebAssembly.promising. It runs on
+ * a new wasm stack but with the previous fiber's shadow stack pointer still in place, so
+ * it must not use the shadow stack itself before switching to its own (no locals whose
+ * address is taken: only the two calls). */
+EMSCRIPTEN_KEEPALIVE void mbr_fiber_entry(int i, void *stack_top, void *stack_end)
+{
+    (void)i;
+    emscripten_stack_set_limits(stack_top, stack_end);
+    mbr_set_sp(stack_top);
+    fiber_body();
+}
+
+static void fiber_prepare(int i)
+{
+    Thr *t = &thr[i];
+    if (!t->fb.cstack) {
+        t->fb.cstack = malloc(MBR_FIBER_CSTACK);
+        if (!t->fb.cstack) hle_stop("cannot allocate a C stack for a guest thread");
+    }
+    t->fb.fresh = 1;
+}
+
+static void fiber_switch(int from, int to, int final)
+{
+    Thr *a = &thr[from], *b = &thr[to];
+    int fresh = b->fb.fresh;
+    b->fb.fresh = 0;
+    uintptr_t top = ((uintptr_t)b->fb.cstack + MBR_FIBER_CSTACK) & ~(uintptr_t)15;
+    uintptr_t base = emscripten_stack_get_base(), end = emscripten_stack_get_end();
+    a->fb.sp = emscripten_stack_get_current();
+    js_fiber_switch(from, to, fresh, final, top, (uintptr_t)b->fb.cstack);
+    /* resumed: whoever ran meanwhile left its own shadow stack pointer behind */
+    emscripten_stack_set_limits((void *)base, (void *)end);
+    mbr_set_sp((void *)a->fb.sp);
+}
+#endif
+
+static void switch_to(int n, int final)
 {
     if (n == cur) return;
     Thr *a = &thr[cur], *b = &thr[n];
+    int from = cur;
     a->cpu = cpu;
     a->last_error = g_last_error;
     cur = n;
@@ -117,10 +286,7 @@ static void switch_to(int n)
     g_last_error = b->last_error;
     b->switches_in++;
     n_switches++;
-    if (swapcontext(&a->uc, &b->uc) != 0) {
-        perror("swapcontext");
-        exit(1);
-    }
+    fiber_switch(from, n, final);
 }
 
 static int runnable(int i, double now)
@@ -140,14 +306,14 @@ static int runnable(int i, double now)
 }
 
 /* Run something else if possible; returns once the current thread may continue. */
-static void schedule(void)
+static void schedule_ex(int final)
 {
     for (;;) {
         double now = clock_peek();
         for (int k = 1; k <= n_thr; k++) {
             int i = (cur + k) % n_thr;
             if (runnable(i, now)) {
-                switch_to(i);
+                switch_to(i, final);
                 return;
             }
         }
@@ -164,6 +330,8 @@ static void schedule(void)
     }
 }
 
+static void schedule(void) { schedule_ex(0); }
+
 void thr_yield(void)
 {
     if (n_thr == 1) return;
@@ -171,7 +339,7 @@ void thr_yield(void)
     for (int k = 1; k < n_thr; k++) {
         int i = (cur + k) % n_thr;
         if (runnable(i, now)) {
-            switch_to(i);
+            switch_to(i, 0);
             return;
         }
     }
@@ -194,15 +362,11 @@ int thr_create(uint32_t entry, uint32_t param, uint32_t stack_size)
     if (i == n_thr) n_thr++;
     Thr *t = &thr[i];
     if (t->state == T_DONE && t->gstack) hle_heap_free(t->gstack);
-    void *old_host = t->host_stack;
+    Fiber old_fb = t->fb;           /* host stacks are kept and reused with the slot */
     uint32_t old_gen = t->gen;
     memset(t, 0, sizeof *t);
-    t->host_stack = old_host;
+    t->fb = old_fb;
     t->gen = old_gen + 1;
-    if (!t->host_stack) {
-        t->host_stack = mmap(NULL, HOST_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (t->host_stack == MAP_FAILED) hle_stop("cannot map a host stack for a guest thread");
-    }
     t->gstack_size = stack_size ? (stack_size + 0xFFFFu) & ~0xFFFFu : 0x100000u;
     t->gstack = hle_heap_alloc(t->gstack_size, 1);
     if (!t->gstack) hle_stop("guest heap exhausted (thread stack)");
@@ -227,11 +391,7 @@ int thr_create(uint32_t entry, uint32_t param, uint32_t stack_size)
     esp -= 4; wr32(esp, param);
     esp -= 4; wr32(esp, THREAD_EXIT_MAGIC);
     t->cpu.r[R_ESP] = esp;
-    if (getcontext(&t->uc) != 0) hle_stop("getcontext failed");
-    t->uc.uc_stack.ss_sp = t->host_stack;
-    t->uc.uc_stack.ss_size = HOST_STACK;
-    t->uc.uc_link = NULL;
-    makecontext(&t->uc, trampoline, 0);
+    fiber_prepare(i);
     t->state = T_READY;
     hle_log("  thread %d created: entry %08x param %08x guest stack %08x-%08x\n", i, entry, param, t->gstack, top);
     return i;
@@ -244,7 +404,7 @@ void thr_exit(uint32_t code)
     t->exit_code = code;
     t->state = T_DONE;
     hle_log("thread %d exited with %u\n", cur, code);
-    schedule(); /* never comes back: nothing switches to a finished thread */
+    schedule_ex(1); /* never comes back: nothing switches to a finished thread */
     hle_stop("finished thread resumed");
 }
 

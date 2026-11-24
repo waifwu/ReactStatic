@@ -9,7 +9,11 @@
  * presented. Key changes take effect at the game's next keyboard poll.
  *
  * Environment (see README): MBR_OUT, MBR_INPUT, MBR_DUMP_AT, MBR_DUMP_EVERY,
- * MBR_EXIT_AT, MBR_HASH, MBR_HASH_RANGES, MBR_HASH_MASK, MBR_LOG_FRAMES. */
+ * MBR_EXIT_AT, MBR_HASH, MBR_HASH_RANGES, MBR_HASH_MASK, MBR_LOG_FRAMES.
+ *
+ * The browser build runs the same code: the page puts the script and state-set files in
+ * Emscripten's in-memory file system and collects frames.log and the dumps from it. Only
+ * the waiting differs (pace), because a browser frame ends by suspending the wasm stack. */
 #include "hle.h"
 #include "hle_gfx.h"
 #include "hle_thread.h"
@@ -41,6 +45,10 @@ static char out_dir[1024];
 static FILE *frames_log;
 static unsigned frame_no, exit_at, dump_every, log_frames = 3, logwin_a, logwin_b;
 static unsigned dump_at[256];
+#if defined(__EMSCRIPTEN__)
+static unsigned canvas_at[64];          /* MBR_CANVAS_AT: frames at which the canvas itself is captured after the present */
+static int canvas_at_n;
+#endif
 static unsigned dumpmem_at[256];        /* MBR_DUMPMEM_AT: frames at which MBR_DUMPMEM=ADDR:LEN[,ADDR:LEN] is dumped */
 static int dumpmem_at_n;
 static struct { uint32_t addr, len; } dumpmem_ranges[8];
@@ -450,6 +458,7 @@ static void load_stateset(const char *path)
     fclose(f);
 }
 
+#if !defined(__EMSCRIPTEN__) /* a browser tab cannot interrupt its own main thread: the harness times out instead */
 /* Watchdog (MBR_WATCHDOG seconds, default 20 headless / off with a window): when no
  * frame reaches the limiter for that long, report every fiber and stop. A spin-on-flag
  * or a wait nobody satisfies then ends the run with a diagnosis instead of a hang. */
@@ -466,6 +475,7 @@ static void on_alarm(int sig)
     hle_flush_log();
     _exit(4);
 }
+#endif
 
 void hle_frame_init(void)
 {
@@ -474,7 +484,7 @@ void hle_frame_init(void)
     mkdirs(out_dir);
     char p[1200];
     snprintf(p, sizeof p, "%s/frames.log", out_dir);
-    frames_log = fopen(p, "w");
+    if (!((v = getenv("MBR_FRAMES_LOG")) && *v == '0')) frames_log = fopen(p, "w"); /* 0: none (long interactive sessions) */
     if ((v = getenv("MBR_EXIT_AT"))) exit_at = (unsigned)strtoul(v, NULL, 10);
     if ((v = getenv("MBR_DUMP_EVERY"))) dump_every = (unsigned)strtoul(v, NULL, 10);
     if ((v = getenv("MBR_LOG_FRAMES"))) log_frames = (unsigned)strtoul(v, NULL, 10);
@@ -540,6 +550,13 @@ void hle_frame_init(void)
         fputc('\n', frames_log);
     }
     if ((v = getenv("MBR_INPUT")) && *v) load_script(v);
+#if defined(__EMSCRIPTEN__)
+    if ((v = getenv("MBR_CANVAS_AT"))) {
+        char buf[512];
+        snprintf(buf, sizeof buf, "%s", v);
+        for (char *t = strtok(buf, ","); t && canvas_at_n < 64; t = strtok(NULL, ",")) canvas_at[canvas_at_n++] = (unsigned)strtoul(t, NULL, 10);
+    }
+#else
     v = getenv("MBR_WATCHDOG");
     wd_secs = v ? (unsigned)strtoul(v, NULL, 10) : (getenv("MBR_HEADLESS") && atoi(getenv("MBR_HEADLESS")) ? 20u : 0u);
     if (wd_secs) {
@@ -547,6 +564,7 @@ void hle_frame_init(void)
         struct itimerval it = { { 1, 0 }, { 1, 0 } };
         setitimer(ITIMER_REAL, &it, NULL);
     }
+#endif
     hle_log("frames: out %s, exit at %u, dump every %u, %d dump frames, hash mode %d\n", out_dir, exit_at, dump_every,
             dump_at_n, hash_mode);
 }
@@ -587,6 +605,23 @@ static void finish(const char *why, int dump)
 }
 
 /* ------------------------------------------------------------------ the limiter override */
+#if defined(__EMSCRIPTEN__)
+/* Browser: the wait is one suspension of the wasm stack, ended by the display refresh that
+ * carries the next 60 Hz deadline (host_web.c). Unpaced runs do not wait, but still hand
+ * the browser a turn now and then so the tab stays alive. Other fibers get the same two
+ * chances per frame as in the native loop below (once before the wait, once after). */
+static void pace(int mode)
+{
+    const HostConfig *h = host_config();
+    if (!h) return;
+    if (!h->pace || mode == 0) {
+        host_breathe();
+        return;
+    }
+    host_frame_wait();
+    thr_yield();
+}
+#else
 static double next_deadline;
 
 static void pace(int mode)
@@ -606,6 +641,7 @@ static void pace(int mode)
         if (left > 0.002) host_sleep(left - 0.0015);
     }
 }
+#endif
 
 static void frame_limiter(void)
 {
@@ -645,9 +681,16 @@ static void frame_limiter(void)
         thr_yield();
         pace(mode);
         hle_gfx_present_backbuffer();
+#if defined(__EMSCRIPTEN__)
+        for (int i = 0; i < canvas_at_n; i++)
+            if (canvas_at[i] == frame_no) host_canvas_capture(frame_no);
+#endif
         wr32(ADDR_LAST_HRESULT, 0);
         result = 1;
     }
+#if defined(__EMSCRIPTEN__)
+    host_frame_mark(frame_no, (int)result);
+#endif
     cpu.r[R_EAX] = result;
     cpu.ret_addr = ret;
     cpu.r[R_ESP] = esp + 4;
