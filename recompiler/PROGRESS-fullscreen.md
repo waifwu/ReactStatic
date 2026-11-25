@@ -128,9 +128,10 @@ The guest's state never depends on what the host does with its window.
   - It is the toggle the original's Windows users know.
   - Natively, Enter with Alt held does not reach the game.
 - **Escape.**
-  - In Chromium the page takes Keyboard Lock on Escape while fullscreen. Escape then reaches the game, as in the original's exclusive mode, and holding it leaves fullscreen; the browser shows how.
+  - In Chromium the page takes Keyboard Lock on Escape while fullscreen. A short press then reaches the game, and holding it leaves fullscreen; the browser shows how.
+  - On the game page Escape is the Pause key (`web/lib/controls-model.js`, `PAGE_PAUSE`). The game itself reads Esc only in its main loop (`0x446206`) and quits on it at once, mid-fight included (WinMain then returns 1: `ExitProcess(1)`); in a browser tab that lost the session, and the game's own Pause key, F5, belongs to the browser.
   - With `?escape=browser`, or in Firefox and Safari, Escape leaves fullscreen at once.
-  - Natively Escape always goes to the game.
+  - Natively Escape always goes to the game, and quits it, as in the original.
 - **Keys.** Every fullscreen change releases all keys, by dispatching `blur`, which `host_web.c` already handles. Natively, focus loss clears them.
 - **Focus loss and tab switch.** The game keeps running on focus loss. It pauses while the tab is hidden, as before, because requestAnimationFrame stops. It does not quit; see Focus above.
 - **Cursor.**
@@ -226,7 +227,7 @@ Two short windowed runs took this Mac's screen for about 5 s each.
 - a held key is released on the change;
 - with the game in exclusive mode, the first key press enters fullscreen and still reaches the game;
 - the pointer hides after 2 s;
-- Escape under Keyboard Lock reaches the game and fullscreen stays;
+- Escape under Keyboard Lock reaches the game and fullscreen stays (then the game's quit key; on the game page it is now Pause);
 - when the game leaves exclusive mode, the fullscreen it caused ends.
 
 All pass with `integer=1`, with the default, and with `smooth=1`.
@@ -241,11 +242,11 @@ All pass with `integer=1`, with the default, and with `smooth=1`.
 
 **What was not automated, and what to try by hand.** A browser will not enter fullscreen without a real gesture. The Claude app's browser pane never grants it, and headless Chrome needs emulated focus, so these need a person:
 1. In Chrome, open `play.html`, click "Full screen (Alt+Enter)" or press Alt+Enter, and check the picture fills the screen at 4:3 with sharp pixels. Repeat with `?smooth=1` and `?integer=1`.
-2. In fullscreen, press Escape briefly: the game should react (its menu), and fullscreen should stay. Then hold Escape: fullscreen should end.
+2. In fullscreen, in Training Mode, press Escape briefly: the Practice Menu should open (Esc is the page's Pause key), and fullscreen should stay. Then hold Escape: fullscreen should end.
 3. In Firefox and Safari, Escape leaves fullscreen at once. Check that no key stays stuck afterwards.
 4. Switch tabs while fullscreen and come back: the game should have paused, not quit.
 5. With full screen chosen in the settings (or `app.cfg` +0 = 1), load the page and press a key: the page should go fullscreen once.
-6. Natively, run `make run` with `MBR_FULLSCREEN=1`: the window fills the screen. Alt+Enter should toggle it, and Escape should go to the game.
+6. Natively, run `make run` with `MBR_FULLSCREEN=1`: the window fills the screen. Alt+Enter should toggle it, and Escape should go to the game (and quit it).
 
 ## Corrections to the plan and notes
 

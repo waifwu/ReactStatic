@@ -12,15 +12,15 @@
 //   suspended while it is open.
 // - Test aid: a run configuration's `pads` timeline replaces the Gamepad API.
 
-import { CHANNEL, STORAGE_KEY, load, toRuntimeText } from './controls-model.js';
+import { CHANNEL, STORAGE_KEY, load, pageRuntimeText } from './controls-model.js';
 import * as cfgcfg from './cfgcfg.js';
 
 export function attachControls(host, { fs, guestDir, unattended, runCfg = {} }) {
   host.padcfgQueue = [];
   const cfgPath = `${guestDir}\\cfg.cfg`;
 
-  // configuration text for the runtime
-  const push = () => { try { host.controlsText = toRuntimeText(load()); } catch (e) { console.warn('[controls]', e); } };
+  // configuration text for the runtime; Esc pauses instead of quitting the game (PAGE_PAUSE)
+  const push = () => { try { host.controlsText = pageRuntimeText(load()); } catch (e) { console.warn('[controls]', e); } };
   if (typeof runCfg.controls === 'string') host.controlsText = runCfg.controls;
   else if (!unattended) push();
   if (!unattended) {

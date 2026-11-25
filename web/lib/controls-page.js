@@ -36,19 +36,21 @@ function saveCfg() {
 
 function bindKey(action, code) {
   const old = M.keysOf(cfg, action);
+  // Esc is not handed on: it stays on Pause (lib/controls-model.js, PAGE_PAUSE)
+  const handed = old[0] && old[0] !== M.PAGE_PAUSE ? old[0] : null;
   let swapped = null;
   for (const { action: other } of M.allActions()) {
     if (other === action) continue;
     const ks = M.keysOf(cfg, other);
     if (!ks.includes(code)) continue;
     const rest = ks.filter((k) => k !== code);
-    if (old[0] && !rest.includes(old[0])) rest.unshift(old[0]);
+    if (handed && !rest.includes(handed)) rest.unshift(handed);
     cfg.keys[other] = rest;
     swapped = other;
   }
   cfg.keys[action] = [code];
   saveCfg();
-  say(swapped ? `${action} is now ${M.keyLabel(code)}; ${swapped} took ${old[0] ? M.keyLabel(old[0]) : 'no key'}.` : `${action} is now ${M.keyLabel(code)}.`);
+  say(swapped ? `${action} is now ${M.keyLabel(code)}; ${swapped} took ${handed ? M.keyLabel(handed) : 'no key'}.` : `${action} is now ${M.keyLabel(code)}.`);
 }
 
 function keyRow(action, label) {
