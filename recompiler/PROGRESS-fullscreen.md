@@ -32,7 +32,7 @@ The guest's state never depends on what the host does with its window.
   - calls `SetDisplayMode(640, 480, depth, 0, 0)`;
   - sets `0x64a5f4 = 1` (the game's "is full screen" flag).
 - If the mode change fails, there is a fallback only for a 320×240 request: retry at 640×480 with `0x64a608` set, a doubling Blt in the limiter. The game never asks for 320×240, so this is unreachable.
-- Both modes then time two `WaitForVerticalBlank(DDWAITVB_BLOCKBEGIN)` calls with `QueryPerformanceCounter` (`0x40d4fd`, `0x40d51d`). The result `0x64a5f8` is only printed ("Monitor Frequency" in `Debug.txt`, and the launcher text). The HLE's vertical blank returns at once, as it always has, so this still reads 1000000 Hz.
+- Both modes then time two `WaitForVerticalBlank(DDWAITVB_BLOCKBEGIN)` calls with `QueryPerformanceCounter` (`0x40d4fd`, `0x40d51d`). The result `0x64a5f8` is only printed ("Monitor Frequency" in `Debug.txt`, and the launcher text). On the real-time clock (paced runs, the browser game) the HLE's vertical blank now waits for the next 1/60 s, so this reads 60 Hz natively and 46–78 Hz in a browser, whose timers wake a few ms late; on the virtual clock (unattended runs) it still returns at once and reads 1000000 Hz (PROGRESS-wasm.md, finding 3).
 
 **Surfaces.**
 - `FUN_0040e9f0(2|4)` creates the primary with:
