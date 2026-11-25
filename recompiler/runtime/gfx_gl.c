@@ -143,6 +143,7 @@ static GLuint compile(GLenum type, const char *body)
 #define MAX_TEX 8192
 static GLuint textures[MAX_TEX];
 static uint8_t tex_used[MAX_TEX];
+static int tex_w[MAX_TEX], tex_h[MAX_TEX]; /* storage size, 0 until the first upload */
 
 typedef struct { GLuint fbo, color; int w, h, fmt; } Target;
 #define MAX_RT 16
@@ -224,6 +225,7 @@ int gfx_texture_new(void)
     for (int i = 1; i < MAX_TEX; i++)
         if (!tex_used[i]) {
             tex_used[i] = 1;
+            tex_w[i] = tex_h[i] = 0;
             glGenTextures(1, &textures[i]);
             return i;
         }
@@ -235,8 +237,15 @@ void gfx_texture_upload(int t, int w, int h, const uint8_t *rgba)
 {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, textures[t]);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    if (tex_w[t] == w && tex_h[t] == h) {
+        /* same size: replace the pixels, keep the storage */
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    } else {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        tex_w[t] = w;
+        tex_h[t] = h;
+    }
     n_uploads++;
 }
 
