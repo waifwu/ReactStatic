@@ -10,10 +10,11 @@
 // (image-rendering: pixelated) or smooth, and with integer=1 only by whole multiples of the
 // device's pixels. The pointer is hidden after 2 s without movement over the stage.
 //
-// Escape: in Chromium the page asks for Keyboard Lock on Escape while fullscreen, so Escape
-// reaches the game as it does in the original's exclusive mode, and holding Escape leaves
-// fullscreen (the browser says so). Elsewhere Escape leaves fullscreen at once and the game
-// does not get it. Every change of fullscreen releases all keys, so none stays held.
+// Escape: in Chromium the page asks for Keyboard Lock on Escape while fullscreen, so a short
+// press reaches the game, where the page makes it Pause (lib/controls-model.js, PAGE_PAUSE: the
+// original quits on Esc), and holding Escape leaves fullscreen (the browser says so). Elsewhere
+// Escape leaves fullscreen at once and the game does not get it. Every change of fullscreen
+// releases all keys, so none stays held.
 //
 // URL parameters read here:
 //   integer=1            scale by whole multiples only (windowed "fit" layout and fullscreen)

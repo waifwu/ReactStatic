@@ -54,6 +54,16 @@ export const GAME_KEYS = Object.freeze({
   PAUSE: 'F5',
 });
 
+/**
+ * Esc on the game page. The game reads Esc in one place, its main loop (0x446206), and quits at
+ * once on it, mid-fight included: in a browser tab that throws the session away (the page then
+ * reports the game's ExitProcess(1)). The game's own Pause key, F5, stays with the browser. So
+ * on the game page Esc is Pause's default key, and when no action has it, it pauses whatever
+ * Pause is bound to (pageRuntimeText). The text for the native build is unchanged: natively
+ * Esc still quits, as in the original.
+ */
+export const PAGE_PAUSE = 'Escape';
+
 export function defaults() {
   return { version: 1, keys: {}, pads: { 1: { mode: 'auto' }, 2: { mode: 'auto' } }, deadzone: 0.4, stick: true, dirs: {} };
 }
@@ -75,10 +85,10 @@ export function save(c, storage = globalThis.localStorage) {
   storage.setItem(STORAGE_KEY, JSON.stringify(c));
 }
 
-/** The keys bound to an action ('P1.A', 'PAUSE'): the user's list, or the game's key. */
+/** The keys bound to an action ('P1.A', 'PAUSE'): the user's list, or the game's key (Esc for Pause, PAGE_PAUSE). */
 export function keysOf(c, action) {
   if (Object.prototype.hasOwnProperty.call(c.keys, action)) return c.keys[action];
-  if (action === 'PAUSE') return [GAME_KEYS.PAUSE];
+  if (action === 'PAUSE') return [PAGE_PAUSE];
   const [p, a] = action.split('.');
   return [GAME_KEYS[p.slice(1)][a]];
 }
@@ -121,7 +131,7 @@ export function keyLabel(code) {
   if (m) return m[1];
   const names = { ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Comma: ',', Period: '.', Slash: '/', Semicolon: ';',
     Quote: "'", BracketLeft: '[', BracketRight: ']', Backslash: '\\', Minus: '-', Equal: '=', Backquote: '`', Space: 'Space',
-    ShiftLeft: 'Left Shift', ShiftRight: 'Right Shift', ControlLeft: 'Left Ctrl', ControlRight: 'Right Ctrl', AltLeft: 'Left Alt', AltRight: 'Right Alt' };
+    ShiftLeft: 'Left Shift', ShiftRight: 'Right Shift', ControlLeft: 'Left Ctrl', ControlRight: 'Right Ctrl', AltLeft: 'Left Alt', AltRight: 'Right Alt', Escape: 'Esc' };
   if (names[code]) return names[code];
   return code.replace(/^Numpad/, 'Num ');
 }
@@ -144,4 +154,12 @@ export function toRuntimeText(c) {
   lines.push(`deadzone ${Number(c.deadzone ?? 0.4).toFixed(2)}`);
   lines.push(`stick ${c.stick === false ? 'off' : 'on'}`);
   return lines.join('\n') + '\n';
+}
+
+/** The text for the runtime on the game page: toRuntimeText, and Esc on Pause unless an action has Esc (PAGE_PAUSE). */
+export function pageRuntimeText(c) {
+  const text = toRuntimeText(c);
+  const taken = Object.values(c.keys).some((ks) => Array.isArray(ks) && ks.includes(PAGE_PAUSE));
+  if (taken) return text;
+  return `${text}key PAUSE 0x${DIK[PAGE_PAUSE].toString(16).padStart(2, '0')}   # ${PAGE_PAUSE}: pauses on the game page (the game's own Esc quits it)\n`;
 }

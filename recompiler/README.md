@@ -125,7 +125,7 @@ The game's own full-screen mode and host fullscreen. Findings, design and measur
   - A test overlay can also hold its own `app.cfg`. Never edit the game folder's.
 - **Host fullscreen.**
   - Natively the window goes to desktop fullscreen (a resize, not a display-mode change) when the game takes exclusive mode, and back when it leaves it.
-  - **Alt+Enter** toggles it at any time, and Enter with Alt held does not reach the game. Escape always goes to the game natively.
+  - **Alt+Enter** toggles it at any time, and Enter with Alt held does not reach the game. Escape always goes to the game natively, which quits on it as the original does (in the browser Esc is Pause instead: `web/lib/controls-model.js`, `PAGE_PAUSE`).
   - The cursor is hidden in fullscreen.
   - Unattended runs (`MBR_HEADLESS=1`) never go fullscreen.
   - In the browser a page may only go fullscreen during a gesture, so the page does it (`web/lib/fullscreen.js`).
