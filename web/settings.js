@@ -17,7 +17,7 @@ import { describeStorageError } from './lib/opfs.js';
 import { writeZip } from './lib/zip.js';
 import {
   TEXTURE_GROUPS, FIRST_START_APP_CFG, DIALOG_DEFAULT_TEXTURES, GAME_OPTIONS,
-  parseAppCfg, buildAppCfg, decodeCfgCfg, encodeCfgCfg, firstStartCfgBody, readCfgFields, newSeed,
+  parseAppCfg, buildAppCfg, portStartAppCfg, decodeCfgCfg, encodeCfgCfg, firstStartCfgBody, readCfgFields, newSeed,
 } from './lib/gamecfg.js';
 import {
   HOST_DEFAULTS, loadHostSettings, saveHostSettings, normalizeHostSettings, gameIsRunning,
@@ -133,9 +133,9 @@ async function load() {
     try { app = parseAppCfg(r.app.data); appNote = `app.cfg ${AREA_TEXT[r.app.area] || ''}.`; }
     catch (e) { appNote = `app.cfg is damaged (${e.message}); the game will start from its defaults.`; }
   } else {
-    appNote = 'No app.cfg yet: the game has not been started in this browser. These are the values of its first start; saving writes them.';
+    appNote = 'No app.cfg yet: the game has not been started in this browser. These are the values the game page starts it with (32-bit colour and textures); saving writes them.';
   }
-  const shown = app || parseAppCfg(buildAppCfg({}));
+  const shown = app || parseAppCfg(portStartAppCfg());
   $('src-app').textContent = appNote;
   if (app && app.screenMode === 'fullscreen') $('src-app').textContent += ' It asks for full screen.';
 
@@ -208,7 +208,7 @@ async function save() {
 }
 
 async function reset() {
-  const bytes = buildAppCfg({}); // the first start's values, windowed
+  const bytes = portStartAppCfg(); // the port's first start: 32-bit colour and textures, windowed
   await withUserFs((fs) => writeGameFiles(fs, bytes));
   saveHostSettings(HOST_DEFAULTS);
   await load();

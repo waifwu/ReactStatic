@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 
 import {
   APP_CFG_SIZE, CFG_BODY, CFG_SIZE, FIRST_START_APP_CFG, TEXTURE_GROUPS, DIALOG_DEFAULT_TEXTURES,
-  parseAppCfg, buildAppCfg, decodeCfgCfg, encodeCfgCfg, cfgChecksums, firstStartCfgBody, readCfgFields, newSeed,
+  parseAppCfg, buildAppCfg, portStartAppCfg, decodeCfgCfg, encodeCfgCfg, cfgChecksums, firstStartCfgBody, readCfgFields, newSeed,
 } from '../../lib/gamecfg.js';
 import { HOST_DEFAULTS, normalizeHostSettings, pageSettings, settingsZipFiles, parseSettingsZip } from '../../lib/settings-store.js';
 import { writeZip } from '../../lib/zip.js';
@@ -122,6 +122,16 @@ test('host settings: defaults, clamping, URL parameters first, ignored for unatt
   assert.equal(pageSettings(new URLSearchParams('smooth=1'), HOST_DEFAULTS).scaling, 'smooth');
   assert.equal(pageSettings(new URLSearchParams('smooth=0'), HOST_DEFAULTS).scaling, 'pixels');
   assert.deepEqual(pageSettings(new URLSearchParams('scaling=pixels'), HOST_DEFAULTS).env, {});
+});
+
+test('the port\'s first start: 32-bit colour and textures, otherwise the game\'s', () => {
+  const p = parseAppCfg(portStartAppCfg());
+  assert.equal(p.colorDepth, 32);
+  for (const g of TEXTURE_GROUPS) assert.equal(p.textures[g.key], 32, g.key);
+  assert.equal(p.screenMode, 'windowed');
+  assert.equal(p.evasion, false);
+  const differs = p.raw.map((v, i) => (v === FIRST_START_APP_CFG[i] ? null : i)).filter((i) => i !== null);
+  assert.deepEqual(differs, [1, 2, 6, 7, 8]); // depth, common, character, effect, effect 2 (bg1, bg2 are 32 already)
 });
 
 test('settings zip: export and import keep the files and the page settings', async () => {
