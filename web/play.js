@@ -11,7 +11,7 @@
 //   mode=jspi|asyncify   which build to load (default: jspi when the browser has it)
 //   build=NAME           load build/NAME.mjs instead (experiment builds)
 //   scale=N|fit          canvas size: N x 640x480, or as large as the window allows (default fit)
-//   scaling=sharp|pixels|smooth  how the picture is enlarged (lib/settings-store.js SCALINGS;
+//   scaling=sharp|pixels|smooth|upscale  how the picture is enlarged (lib/settings-store.js SCALINGS;
 //                        default sharp, pixels in unattended runs); smooth=1 is scaling=smooth
 //   run=URL              a run configuration (JSON) for unattended runs, see recompiler/tools/webrun.mjs
 //   sound=0|1            sound off or on (default: on when the game runs in real time, which is

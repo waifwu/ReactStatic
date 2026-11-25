@@ -138,7 +138,7 @@ The game's own full-screen mode and host fullscreen. Findings, design and measur
 | `MBR_DITHER` | `1` | `0`: no dither on 16-bit targets |
 | `MBR_HOST_FULLSCREEN` | `1` | native: `1` the window follows the game's mode; `0` only Alt+Enter; `2` start fullscreen |
 | `MBR_INTEGER_SCALE` | `0` | native: `1` scales by whole multiples only |
-| `MBR_SMOOTH` | `0` | `1` bilinear scaling instead of nearest; `2` sharp bilinear (nearest to the next whole multiple, then bilinear: even pixels at any size). In the browser `2` also means the page sizes the canvas's drawing buffer (the game page's default) |
+| `MBR_SMOOTH` | `0` | `1` bilinear scaling instead of nearest; `2` sharp bilinear (nearest to the next whole multiple, then bilinear: even pixels at any size); `3` upscale (sharpened Catmull-Rom: smooth curves, crisp edges; falls back to `2` if its shader does not compile). In the browser `2` and `3` also mean the page sizes the canvas's drawing buffer (`2` is the game page's default) |
 
 ## Opening movie
 

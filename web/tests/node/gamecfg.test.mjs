@@ -122,6 +122,8 @@ test('host settings: defaults, clamping, URL parameters first, ignored for unatt
   assert.equal(pageSettings(new URLSearchParams('smooth=1'), HOST_DEFAULTS).scaling, 'smooth');
   assert.equal(pageSettings(new URLSearchParams('smooth=0'), HOST_DEFAULTS).scaling, 'pixels');
   assert.deepEqual(pageSettings(new URLSearchParams('scaling=pixels'), HOST_DEFAULTS).env, {});
+  assert.deepEqual(pageSettings(new URLSearchParams('scaling=upscale'), HOST_DEFAULTS).env, { MBR_SMOOTH: '3' });
+  assert.equal(normalizeHostSettings({ scaling: 'upscale' }).scaling, 'upscale');
 });
 
 test('the port\'s first start: 32-bit colour and textures, otherwise the game\'s', () => {

@@ -31,8 +31,10 @@ const SCALES = ['fit', '1', '2', '3', '4'];
  * 'pixels' nearest neighbour by CSS: at a size that is not a whole multiple, some game pixels
  *          are one screen pixel wider than others (uneven 1-pixel strokes in text).
  * 'smooth' bilinear by CSS (the settings' old "smooth": true).
+ * 'upscale' sharpened Catmull-Rom by the runtime on a device-pixel buffer, as 'sharp'
+ *          (MBR_SMOOTH=3): smooth curves and diagonals, crisp edges; experimental.
  */
-export const SCALINGS = ['sharp', 'pixels', 'smooth'];
+export const SCALINGS = ['sharp', 'pixels', 'smooth', 'upscale'];
 const clamp = (v, lo, hi, def) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def);
 
 export function normalizeHostSettings(s = {}) {
@@ -79,6 +81,7 @@ export function pageSettings(params, stored = loadHostSettings()) {
     : params.has('smooth') ? (params.get('smooth') === '1' ? 'smooth' : 'pixels')
     : unattended ? 'pixels' : s.scaling;
   if (scaling === 'sharp') env.MBR_SMOOTH = '2';
+  if (scaling === 'upscale') env.MBR_SMOOTH = '3';
   return {
     scale: params.get('scale') || s.scale,
     scaling,

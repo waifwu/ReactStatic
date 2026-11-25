@@ -96,9 +96,9 @@ int host_init(int w, int h)
     a.enableExtensionsByDefault = 0;
     canvas_w = w * hc.scale;
     canvas_h = h * hc.scale;
-    /* With sharp scaling (MBR_SMOOTH=2) the page sizes the drawing buffer to the canvas's
-     * device pixels (web/lib/fullscreen.js) and gfx_present scales the frame into it. */
-    if (env_int("MBR_SMOOTH", 0) != 2) emscripten_set_canvas_element_size("#canvas", canvas_w, canvas_h);
+    /* With sharp scaling or upscale (MBR_SMOOTH=2 or 3) the page sizes the drawing buffer to
+     * the canvas's device pixels (web/lib/fullscreen.js) and gfx_present scales the frame into it. */
+    if (env_int("MBR_SMOOTH", 0) < 2) emscripten_set_canvas_element_size("#canvas", canvas_w, canvas_h);
     ctx = emscripten_webgl_create_context("#canvas", &a);
     if (ctx <= 0) {
         fprintf(stderr, "cannot create a WebGL2 context on #canvas (error %d)\n", (int)ctx);

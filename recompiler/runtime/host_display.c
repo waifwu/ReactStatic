@@ -10,15 +10,16 @@
  * and Alt+Enter toggles it at any time. In the browser a page may only go fullscreen on a user
  * gesture, so the game's setting is passed to the page (Module.mbr.onDisplayMode), and
  * web/lib/fullscreen.js does the rest. There the canvas keeps a 640x480 drawing buffer that
- * CSS scales, except with sharp scaling (MBR_SMOOTH=2), where the page sizes the buffer to
- * the canvas's device pixels and the frame is scaled here (gfx_present).
+ * CSS scales, except with sharp scaling or upscale (MBR_SMOOTH=2 or 3), where the page sizes
+ * the buffer to the canvas's device pixels and the frame is scaled here (gfx_present).
  *
  *   MBR_HOST_FULLSCREEN  native: 1 (default) follow the game's setting, 0 never on its own,
  *                        2 start fullscreen whatever the game's setting. Alt+Enter always works.
  *   MBR_INTEGER_SCALE    1: scale by whole multiples only (black borders), when the window is
  *                        at least the frame's size
  *   MBR_SMOOTH           0 (default): nearest; 1: bilinear; 2: sharp bilinear (even blocks of
- *                        pixels at any scale, only their edges mixed: gfx_present)
+ *                        pixels at any scale, only their edges mixed); 3: upscale (sharpened
+ *                        Catmull-Rom: smooth curves, crisp edges); both in gfx_present
  * Unattended runs (MBR_HEADLESS=1) never go fullscreen. */
 #include "host.h"
 
@@ -58,7 +59,7 @@ static void set_fullscreen(int on)
     SDL_GL_GetDrawableSize(w, &dw, &dh);
     host_present_rect(640, 480, dw, dh, &x, &y, &pw, &ph, &lin);
     fprintf(stderr, "host: fullscreen %s (drawable %dx%d, a 640x480 frame at %d,%d %dx%d, %s)\n", on ? "on" : "off", dw, dh,
-            x, y, pw, ph, lin == 2 ? "sharp bilinear" : lin ? "bilinear" : "nearest");
+            x, y, pw, ph, lin == 3 ? "upscale" : lin == 2 ? "sharp bilinear" : lin ? "bilinear" : "nearest");
 }
 
 void host_display_game_mode(int exclusive, int w, int h, int bpp)
@@ -118,5 +119,5 @@ void host_present_rect(int sw, int sh, int dw, int dh, int *x, int *y, int *w, i
     }
     *x = (dw - *w) / 2;
     *y = (dh - *h) / 2;
-    *linear = opt_smooth; /* 0 nearest, 1 bilinear, 2 sharp bilinear */
+    *linear = opt_smooth; /* 0 nearest, 1 bilinear, 2 sharp bilinear, 3 upscale */
 }
