@@ -78,7 +78,8 @@
 <section aria-labelledby="detail-h">
   <h2 id="detail-h">Detailed configuration</h2>
   <p class="help">Colour precision of the game's textures, by group, as in the original's <em>Detailed configuration</em>
-  dialog. 16-bit textures show visible banding; 32-bit ones need more memory, which no longer matters.</p>
+  dialog. 16-bit textures show visible banding; 32-bit ones need more memory, which no longer matters, so the browser
+  port starts with 32-bit everywhere. 16-bit is there for the original's look.</p>
   <div class="table-scroll">
   <table class="tex" id="tex">
     <thead><tr><th scope="col">Graphics</th><th scope="col" class="c">16-bit</th><th scope="col" class="c">32-bit</th></tr></thead>
@@ -152,8 +153,9 @@
     <button type="button" id="revert" class="secondary">Undo changes</button>
     <button type="button" id="reset" class="danger">Reset to defaults…</button>
   </div>
-  <p class="help">Reset puts the Startup Menu, Detailed configuration and browser settings back to what the game uses on
-  its first start. It keeps <code>cfg.cfg</code> (your in-game options, keys, unlocks and records).</p>
+  <p class="help">Reset puts the Startup Menu, Detailed configuration and browser settings back to what the browser port
+  starts with: the game's first start, but with 32-bit colour and textures. It keeps <code>cfg.cfg</code> (your in-game
+  options, keys, unlocks and records).</p>
   <h3>Export and import</h3>
   <div class="row">
     <button type="button" id="export" class="secondary">Export settings (zip)</button>

@@ -5,7 +5,7 @@
 // Query: ?leave=game leaves settings for a game run afterwards (see the runner).
 
 import { mountGameFs } from '../../lib/vfs.js';
-import { decodeCfgCfg, firstStartCfgBody, TEXTURE_GROUPS } from '../../lib/gamecfg.js';
+import { decodeCfgCfg, firstStartCfgBody, TEXTURE_GROUPS, FIRST_START_APP_CFG, parseAppCfg, buildAppCfg, portStartAppCfg } from '../../lib/gamecfg.js';
 import { STORAGE_KEY } from '../../lib/settings-store.js';
 
 const q = new URLSearchParams(location.search);
@@ -85,10 +85,18 @@ async function grab(name) {
   return f;
 }
 const texRadio = (key, depth) => `input[name="tex-${key}"][value="${depth}"]`;
+// Without app.cfg the page shows the port's first start (32-bit); the original's launcher opens
+// with the game's (16-bit colour, a 16/32 texture mix). The cases put the form there first, so
+// the same clicks are compared with the original's files.
+function originalFirstStart() {
+  const a = parseAppCfg(buildAppCfg({}, FIRST_START_APP_CFG));
+  click(`input[name="colorDepth"][value="${a.colorDepth}"]`);
+  for (const g of TEXTURE_GROUPS) click(texRadio(g.key, a.textures[g.key]));
+}
 
 // [case, starts from a clean user area?, what to do on the page]
 const CASES = [
-  ['base', true, async () => resetViaButton()],
+  ['base', true, async () => saveViaButton()], // nothing chosen in the original's launcher
   ['win32', true, async () => { click('input[name="colorDepth"][value="32"]'); return saveViaButton(); }],
   ['keep32', false, async () => 'nothing changed: the files from win32 stay'],
   ['det32', true, async () => { for (const g of TEXTURE_GROUPS) click(texRadio(g.key, 32)); return saveViaButton(); }],
@@ -103,6 +111,7 @@ async function main() {
     await check(`case ${name}`, async () => {
       if (clean) await clearUser();
       await openPage();
+      if (clean) originalFirstStart();
       const msg = await act();
       const f = await grab(name);
       assert(f['app.cfg'], 'no app.cfg written');
@@ -110,10 +119,17 @@ async function main() {
     });
   }
 
+  await check('without app.cfg the page shows the port\'s 32-bit start', async () => {
+    await clearUser();
+    await openPage();
+    const s = W.mbSettings.state;
+    assert(s.colorDepth === 32 && TEXTURE_GROUPS.every((g) => s.textures[g.key] === 32), JSON.stringify(s));
+  });
+
   await check('first save writes the first-start cfg.cfg', async () => {
     await clearUser();
     await openPage();
-    click('input[name="colorDepth"][value="32"]');
+    click('#evasion');
     await saveViaButton();
     const f = await W.mbSettings.files();
     const d = decodeCfgCfg(f['cfg.cfg']);
@@ -178,7 +194,7 @@ async function main() {
     await resetViaButton();
     const f = await W.mbSettings.files();
     assert(hex(before) === hex(f['cfg.cfg']), 'cfg.cfg changed');
-    assert(f['app.cfg'] && files.base && b64(f['app.cfg']) === files.base.app, 'app.cfg is not the first-start one');
+    assert(f['app.cfg'] && hex(f['app.cfg']) === hex(portStartAppCfg()), 'app.cfg is not the port\'s first start');
     assert(localStorage.getItem(STORAGE_KEY) && JSON.parse(localStorage.getItem(STORAGE_KEY)).gameSpeed === 60, 'page settings not reset');
   });
 

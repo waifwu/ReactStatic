@@ -40,6 +40,7 @@ import { hasJspi, installJspi } from './lib/jspi.js';
 import { createAudioOutput } from './lib/audio.js';
 import { attachControls } from './lib/controls-host.js';
 import { setupFullscreen } from './lib/fullscreen.js';
+import { portStartAppCfg, encodeCfgCfg, firstStartCfgBody, newSeed } from './lib/gamecfg.js';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
@@ -251,6 +252,13 @@ async function main() {
   }
   const exe = await fs.readAt(`${GUEST_DIR}\\mbr.exe`, 0, fs.size(`${GUEST_DIR}\\mbr.exe`));
   const unattended = !!params.get('run');
+  // A first start in this browser: 32-bit colour and textures (lib/gamecfg.js PORT_START), with
+  // the cfg.cfg of a first start, without which the game would reset app.cfg to its own 16-bit
+  // defaults. Files that exist, imported or saved, are the player's and stay as they are.
+  if (!unattended && !fs.exists(`${GUEST_DIR}\\app.cfg`) && !fs.exists(`${GUEST_DIR}\\cfg.cfg`)) {
+    fs.writeFile(`${GUEST_DIR}\\app.cfg`, portStartAppCfg());
+    fs.writeFile(`${GUEST_DIR}\\cfg.cfg`, encodeCfgCfg(firstStartCfgBody(), newSeed()));
+  }
   const env = {
     MBR_EXE: '/mbr.exe', MBR_GUEST_DIR: GUEST_DIR, MBR_OVERLAY: '/overlay',
     MBR_LOG: unattended ? '/out/hle.log' : '/dev/null', MBR_OUT: '/out/frames',

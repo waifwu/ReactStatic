@@ -54,6 +54,18 @@ export const FIRST_START_APP_CFG = Object.freeze([
 ]);
 // What "Default" in "Detailed configuration" sets (it does not touch +0x24).
 export const DIALOG_DEFAULT_TEXTURES = Object.freeze({ common: 32, bg1: 16, bg2: 32, character: 16, effect: 32, effect2: 32 });
+// The browser port's first start: the game's, with 32-bit colour and 32-bit textures in all
+// six groups. The original starts at 16 bits for the video memory of 2004; here 16-bit only
+// costs colour levels (the HLE expands every texture to RGBA8, runtime/hle_ddraw.c) and adds
+// dithering in the game's full-screen mode. The game page writes it, with a first-start
+// cfg.cfg, when neither file exists (unattended runs excepted: their frames are compared with
+// the original's first start); the settings page shows it then and Reset writes it.
+export const PORT_START = Object.freeze({
+  colorDepth: 32,
+  textures: Object.freeze({ common: 32, bg1: 32, bg2: 32, character: 32, effect: 32, effect2: 32 }),
+});
+/** app.cfg of the port's first start (PORT_START; windowed). */
+export function portStartAppCfg() { return buildAppCfg(PORT_START); }
 export const GAME_SPEED_DEFAULT = 60;
 
 const u32 = (v) => v >>> 0;
