@@ -996,7 +996,24 @@ static uint64_t now_ns(void) { return (uint64_t)(hle_clock() * 1e9); }
 static uint32_t k_GetTickCount(HleCtx *c) { (void)c; return 1000000u + (uint32_t)(now_ns() / 1000000u); }
 
 static uint32_t k_QueryPerformanceFrequency(HleCtx *c) { wr64(ARG(0), 10000000ull); return 1; }
-static uint32_t k_QueryPerformanceCounter(HleCtx *c) { wr64(ARG(0), now_ns() / 100u + 10000000ull); return 1; }
+/* 10 MHz on the guest clock, and every reading at least one tick after the previous one.
+ * The game divides the frequency by the difference of two readings (its refresh-rate
+ * measurement at start-up, 0x40d4f0), so equal readings stop it with a divide error.
+ * hle_clock's 100 ns step between queries does not prevent them on its own: the
+ * conversion truncates twice (to whole ns, then to ticks), a step of 1e-7 s can come out
+ * as 99 ns, and in a browser, whose performance.now() moves in 5-100 us steps, the first
+ * reading often sits exactly on a tick boundary, so both land in the same tick. On the
+ * virtual clock (1 us per query) readings are always 9 or more ticks apart and this never
+ * applies, so unattended runs are unchanged. */
+static uint32_t k_QueryPerformanceCounter(HleCtx *c)
+{
+    static uint64_t last;
+    uint64_t q = now_ns() / 100u + 10000000ull;
+    if (q <= last) q = last + 1;
+    last = q;
+    wr64(ARG(0), q);
+    return 1;
+}
 
 static void put_systemtime(uint32_t p, struct tm *tm, long ms)
 {

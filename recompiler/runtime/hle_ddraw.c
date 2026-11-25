@@ -16,6 +16,7 @@
 #include "gfx.h"
 #include "hle_gfx.h"
 #include "host.h"
+#include "hle_thread.h"
 
 #include "hle_dshow.h"
 
@@ -898,7 +899,8 @@ static uint32_t dd_QueryInterface(HleCtx *c)
     return E_NOINTERFACE;
 }
 
-static uint32_t dd_WaitForVerticalBlank(HleCtx *c) { (void)c; return DD_OK; }
+/* every flag waits for the next blank (the game passes DDWAITVB_BLOCKBEGIN): thr_wait_vblank */
+static uint32_t dd_WaitForVerticalBlank(HleCtx *c) { (void)c; thr_wait_vblank(); return DD_OK; }
 static uint32_t dd_Release(HleCtx *c)
 {
     uint32_t n = com_Release(c);
