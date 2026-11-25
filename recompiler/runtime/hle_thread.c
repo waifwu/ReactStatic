@@ -22,6 +22,7 @@
 #include "host.h"
 #include "layout.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,12 +119,13 @@ double hle_clock(void)
     if (!clock_virtual) {
         double t = host_now() - rclock0;
 #if defined(__EMSCRIPTEN__)
-        /* Browsers coarsen performance.now() (5 us to 1 ms steps), and the game divides by
-         * clock differences: its refresh-rate measurement at start-up (two
-         * WaitForVerticalBlank + QueryPerformanceCounter pairs, 0x40d4f0) got the same time
-         * twice and died in a divide error. So no two queries return the same time: each is
-         * at least 100 ns (one QueryPerformanceCounter tick) after the previous one, which
-         * is also about what a query costs, so a polling loop still tracks real time. */
+        /* Browsers coarsen performance.now() (5 us to 1 ms steps), so without this two
+         * queries in a row return the same time, and the game divides by time differences.
+         * Each query is at least 100 ns after the previous one, which is also about what a
+         * query costs, so a polling loop still tracks real time. This alone does not keep
+         * two QueryPerformanceCounter readings apart (the tick conversion truncates; see
+         * k_QueryPerformanceCounter, which does), and the refresh-rate measurement that
+         * used to stop on it now waits between its readings (thr_wait_vblank). */
         static double last;
         if (t < last + 1e-7) t = last + 1e-7;
         last = t;
@@ -485,6 +487,29 @@ void thr_sleep(uint32_t ms)
     t->wake = clock_peek() + ms / 1000.0;
     schedule();
     t->state = T_READY;
+}
+
+/* IDirectDraw::WaitForVerticalBlank. On the real-time clock: block until the next 1/60 s
+ * boundary of the guest clock, as on a 60 Hz display, while other threads run. The game
+ * measures the refresh rate at start-up with two of these and a QueryPerformanceCounter
+ * after each (0x40d4f0, twice per start-up, never per frame). The readings were microseconds
+ * apart and are now a wait apart: 60 Hz natively, 46-78 Hz in a browser (its timers wake a
+ * few ms late); the game only prints it ("Monitor Frequency"). On the virtual clock this
+ * still returns at once, so unattended runs keep their timeline. */
+void thr_wait_vblank(void)
+{
+    clock_init();
+    if (clock_virtual) return;
+    double t = (floor(clock_peek() * 60.0) + 1.0) / 60.0;
+    if (n_thr == 1) {
+        while (clock_peek() < t) clock_wait_until(t); /* a browser timer takes whole ms and may fire early */
+        return;
+    }
+    Thr *th = &thr[cur];
+    th->state = T_SLEEP;
+    th->wake = t;
+    schedule(); /* returns once the clock has reached the wake-up time */
+    th->state = T_READY;
 }
 
 uint32_t thr_wait_objects(int n, const uint32_t *h, int all, uint32_t timeout_ms, ThrWaitTest test)

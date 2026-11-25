@@ -14,6 +14,7 @@ typedef int (*ThrWaitTest)(uint32_t h, int consume);
 uint32_t thr_wait_objects(int n, const uint32_t *h, int all, uint32_t timeout_ms, ThrWaitTest test);
 void thr_set_priority(int target, int prio);  /* SetThreadPriority: raised threads run first at each switch */
 void thr_yield(void);                         /* let ready threads run (frame limiter, Sleep(0)) */
+void thr_wait_vblank(void);                   /* WaitForVerticalBlank: real-time clock, until the next 1/60 s */
 int thr_current(void);
 int thr_done(int target);
 uint32_t thr_gen(int target);                 /* slot generation (see Thr.gen) */
