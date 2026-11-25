@@ -188,15 +188,27 @@ static void load_image(const char *path)
 }
 
 /* ------------------------------------------------------------------ dispatch */
+/* Every call_indirect / jump_indirect looks its target up here (vtables, function pointers):
+ * a direct-mapped cache of the targets seen so far in front of the binary search. Only found
+ * targets are cached, so an unknown target still traps exactly as before. */
+#define FIND_CACHE_SLOTS 4096
+static struct { uint32_t addr; const GuestFunc *f; } find_cache[FIND_CACHE_SLOTS];
+
 static const GuestFunc *find_func(uint32_t a)
 {
+    uint32_t h = (a * 2654435761u) >> 20; /* 12 bits */
+    if (find_cache[h].f && find_cache[h].addr == a) return find_cache[h].f;
     size_t lo = 0, hi = g_guest_func_count;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
         if (g_guest_funcs[mid].addr < a) lo = mid + 1;
         else hi = mid;
     }
-    if (lo < g_guest_func_count && g_guest_funcs[lo].addr == a) return &g_guest_funcs[lo];
+    if (lo < g_guest_func_count && g_guest_funcs[lo].addr == a) {
+        find_cache[h].addr = a;
+        find_cache[h].f = &g_guest_funcs[lo];
+        return &g_guest_funcs[lo];
+    }
     return NULL;
 }
 

@@ -35,6 +35,7 @@ static void mkdirs(const char *path)
 }
 
 static FILE *logf_;
+static int log_off; /* MBR_LOG=/dev/null (the browser's game page): nothing is formatted at all */
 
 void hle_config_init(void)
 {
@@ -54,6 +55,7 @@ void hle_config_init(void)
     s = getenv("MBR_INITIAL_ESP");
     cfg.initial_esp = s ? (uint32_t)strtoul(s, NULL, 16) : 0x0012FF00u; /* matches Wine: GetVersionExA(0012fddc) */
     mkdirs(cfg.overlay_dir);
+    log_off = strcmp(cfg.log_path, "/dev/null") == 0;
     if (strcmp(cfg.log_path, "-") == 0) {
         logf_ = stderr;
     } else {
@@ -72,6 +74,7 @@ void hle_config_init(void)
 /* ------------------------------------------------------------------ logging */
 void hle_log(const char *fmt, ...)
 {
+    if (log_off) return;
     va_list ap;
     va_start(ap, fmt);
     vfprintf(logf_ ? logf_ : stderr, fmt, ap);
@@ -86,7 +89,7 @@ void hle_flush_log(void)
 static unsigned long n_calls;
 static int quiet;
 static unsigned quiet_repeat = 20;
-int hle_log_verbose(void) { return !quiet; }
+int hle_log_verbose(void) { return !quiet && !log_off; }
 void hle_set_quiet(int on)
 {
     const char *v = getenv("MBR_LOG_REPEAT");
@@ -231,7 +234,7 @@ void hle_invoke(const HleDef *d)
 {
     HleCtx c = { cpu.r[R_ESP], rd32(cpu.r[R_ESP]), d };
     n_calls++;
-    int logged = !quiet || count_call(d) <= quiet_repeat || !d->impl;
+    int logged = !log_off && (!quiet || count_call(d) <= quiet_repeat || !d->impl);
     if (logged) log_call(d, &c);
     if (cfg.stop_at[0] && strcmp(d->name, cfg.stop_at) == 0) {
         char why[200];
@@ -252,13 +255,14 @@ void hle_invoke(const HleDef *d)
     cpu.r[R_EAX] = r;
     cpu.r[R_ESP] = c.esp + 4u + (uint32_t)d->argbytes;
     cpu.ret_addr = c.ret;
-    char dllname[32];
-    snprintf(dllname, sizeof dllname, "%s", d->dll);
-    char *dot = strstr(dllname, ".DLL");
-    if (dot) *dot = 0;
-    if (logged)
+    if (logged) { /* only then: over a million calls a match, nearly all of them not logged */
+        char dllname[32];
+        snprintf(dllname, sizeof dllname, "%s", d->dll);
+        char *dot = strstr(dllname, ".DLL");
+        if (dot) *dot = 0;
         hle_log("Ret  %s%s%s() retval=%08x ret=%08x\n", strcmp(dllname, "COM") ? dllname : "COM ",
                 strcmp(dllname, "COM") ? "." : "", d->name, r, c.ret);
+    }
 }
 
 void hle_call_thunk(uint32_t addr)
