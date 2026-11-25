@@ -455,6 +455,112 @@ static int prescale_target(int w, int h)
     return 1;
 }
 
+/* Upscale (host_present_rect mode 3): one pass from the frame's texture to the screen. Each
+ * screen pixel is the Catmull-Rom interpolation of the 4 x 4 frame pixels around it, then pushed
+ * away from the middle of the local range [lo, hi] (each nearby pixel's 3 x 3 minimum and maximum,
+ * interpolated bilinearly, so the result is continuous) by a gain that grows with the range: up
+ * to 1 + 0.5 (scale - 1) across a strong edge, so an edge that crossed one frame pixel crosses in
+ * about two screen pixels and curves stay smooth, and 1 across a gradient, where the value is only
+ * kept within the range (no ringing). The game's anti-aliased text keeps its stroke widths and
+ * loses its staircase. Adapted from UPSCALE_FS of the author's Fate/EXTRA reconstruction
+ * (web/src/ies/gpu/webgl.mjs), there per texture with alpha at whole scales, here on the finished
+ * frame at any scale; that project tried xBR level 2 first, which notched anti-aliased glyphs.
+ * Compiled on first use: if it fails, the frame is presented with sharp bilinear (mode 2). */
+static const char *UP_VS =
+    "void main() {\n"
+    "  vec2 p = vec2(float((gl_VertexID & 1) << 2), float((gl_VertexID & 2) << 1)) - 1.0;\n"
+    "  gl_Position = vec4(p, 0.0, 1.0);\n"
+    "}\n";
+static const char *UP_FS =
+    "precision highp float; precision highp int;\n"
+    "uniform highp sampler2D u_src;\n" /* the frame, row 0 at the top */
+    "uniform vec2 u_scale;\n"          /* screen pixels per frame pixel */
+    "uniform vec4 u_rect;\n"           /* x, y, w, h of the frame on the screen (GL, y up) */
+    "uniform float u_gain;\n"
+    "out vec4 o_color;\n"
+    "ivec2 n;\n"
+    "vec3 px(ivec2 p) { return texelFetch(u_src, clamp(p, ivec2(0), n - 1), 0).rgb; }\n"
+    "vec4 cr(float t) {\n" /* Catmull-Rom weights of pixels -1, 0, 1, 2 at t in [0, 1) */
+    "  float t2 = t * t, t3 = t2 * t;\n"
+    "  return vec4(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);\n"
+    "}\n"
+    "void main() {\n"
+    "  n = textureSize(u_src, 0);\n"
+    "  vec2 d = gl_FragCoord.xy - u_rect.xy;\n"
+    "  vec2 q = vec2(d.x, u_rect.w - d.y) / u_scale - 0.5;\n" /* frame pixels, centres at whole numbers */
+    "  ivec2 b = ivec2(floor(q));\n"
+    "  vec2 t = q - vec2(b);\n"
+    "  vec3 c[16];\n"
+    "  for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) c[j * 4 + i] = px(b + ivec2(i - 1, j - 1));\n"
+    "  vec4 wx = cr(t.x), wy = cr(t.y);\n"
+    "  vec3 v = vec3(0.0);\n"
+    "  for (int j = 0; j < 4; j++) {\n"
+    "    vec3 row = vec3(0.0);\n"
+    "    for (int i = 0; i < 4; i++) row += wx[i] * c[j * 4 + i];\n"
+    "    v += wy[j] * row;\n"
+    "  }\n"
+    "  vec3 mn[4], mx[4];\n" /* 3 x 3 minimum and maximum around the four nearest pixels */
+    "  for (int m = 0; m < 4; m++) {\n"
+    "    int cx = 1 + (m & 1), cy = 1 + (m >> 1);\n"
+    "    vec3 a = c[cy * 4 + cx], z = a;\n"
+    "    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec3 e = c[(cy + j) * 4 + cx + i]; a = min(a, e); z = max(z, e); }\n"
+    "    mn[m] = a; mx[m] = z;\n"
+    "  }\n"
+    "  vec3 lo = mix(mix(mn[0], mn[1], t.x), mix(mn[2], mn[3], t.x), t.y);\n"
+    "  vec3 hi = mix(mix(mx[0], mx[1], t.x), mix(mx[2], mx[3], t.x), t.y), r = hi - lo;\n"
+    "  float s = 0.5 * (u_scale.x + u_scale.y);\n"
+    "  vec3 g = mix(vec3(1.0), vec3(1.0 + u_gain * (s - 1.0)), smoothstep(0.08, 0.35, r));\n"
+    "  vec3 x = clamp((v - lo) / max(r, vec3(1e-5)), 0.0, 1.0);\n"
+    "  o_color = vec4(lo + clamp((x - 0.5) * g + 0.5, 0.0, 1.0) * r, 1.0);\n"
+    "}\n";
+static GLuint up_prog, up_vao;
+static GLint up_u_scale, up_u_rect, up_u_gain;
+static int up_state; /* 0 not tried, 1 ready, -1 failed */
+
+static GLuint try_compile(GLenum type, const char *body)
+{
+    const char *src[2] = { GLSL_VERSION, body };
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 2, src, NULL);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (ok) return s;
+    char log[4096];
+    glGetShaderInfoLog(s, sizeof log, NULL, log);
+    fprintf(stderr, "gfx: upscale shader did not compile; sharp bilinear instead:\n%s\n", log);
+    glDeleteShader(s);
+    return 0;
+}
+
+static int upscale_ready(void)
+{
+    if (up_state) return up_state > 0;
+    up_state = -1;
+    GLuint vs = try_compile(GL_VERTEX_SHADER, UP_VS), fs = vs ? try_compile(GL_FRAGMENT_SHADER, UP_FS) : 0;
+    if (!fs) return 0;
+    up_prog = glCreateProgram();
+    glAttachShader(up_prog, vs);
+    glAttachShader(up_prog, fs);
+    glLinkProgram(up_prog);
+    GLint ok = 0;
+    glGetProgramiv(up_prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[4096];
+        glGetProgramInfoLog(up_prog, sizeof log, NULL, log);
+        fprintf(stderr, "gfx: upscale program did not link; sharp bilinear instead:\n%s\n", log);
+        return 0;
+    }
+    glUseProgram(up_prog);
+    glUniform1i(glGetUniformLocation(up_prog, "u_src"), 0);
+    up_u_scale = glGetUniformLocation(up_prog, "u_scale");
+    up_u_rect = glGetUniformLocation(up_prog, "u_rect");
+    up_u_gain = glGetUniformLocation(up_prog, "u_gain");
+    glGenVertexArrays(1, &up_vao); /* no arrays: the vertices come from gl_VertexID */
+    up_state = 1;
+    return 1;
+}
+
 void gfx_present(int rt)
 {
     Target *t = &rts[rt];
@@ -466,9 +572,30 @@ void gfx_present(int rt)
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     /* where the frame goes (aspect-fit, or integer multiples; host_display.c), flipped
-     * vertically (targets are stored top row first); mode 0 nearest, 1 bilinear, 2 sharp */
+     * vertically (targets are stored top row first); mode 0 nearest, 1 bilinear, 2 sharp
+     * bilinear, 3 upscale */
     int x, y, w, h, mode;
     host_present_rect(t->w, t->h, dw, dh, &x, &y, &w, &h, &mode);
+    if (mode == 3) {
+        if (w <= t->w || h <= t->h) mode = w == t->w && h == t->h ? 0 : 1; /* not larger than the frame */
+        else if (upscale_ready()) {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(x, y, w, h);
+            glDisable(GL_BLEND);
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glUseProgram(up_prog);
+            glBindVertexArray(up_vao);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, t->color);
+            glBindSampler(0, 0);
+            glUniform2f(up_u_scale, (float)w / (float)t->w, (float)h / (float)t->h);
+            glUniform4f(up_u_rect, (float)x, (float)y, (float)w, (float)h);
+            glUniform1f(up_u_gain, 0.5f);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            return;
+        } else mode = 2;
+    }
     if (mode == 2) {
         int k = (w + t->w - 1) / t->w, ky = (h + t->h - 1) / t->h;
         if (ky > k) k = ky;

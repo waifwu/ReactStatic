@@ -11,6 +11,7 @@
 //   'sharp'  the drawing buffer gets the canvas's size in device pixels (ResizeObserver's
 //            device-pixel-content-box where the browser has it, else CSS size x devicePixelRatio)
 //            and the runtime scales the frame into it (MBR_SMOOTH=2, gfx_present);
+//   'upscale' the same buffer, scaled by the runtime's sharpened Catmull-Rom (MBR_SMOOTH=3);
 //   'pixels' a 640x480 drawing buffer that CSS scales with image-rendering: pixelated;
 //   'smooth' the same, scaled bilinear.
 // The pointer is hidden after 2 s without movement over the stage.
@@ -49,7 +50,7 @@ export function fitSize(availW, availH, { integer = false, dpr = window.devicePi
 export function setupFullscreen({ stage, canvas, button, relayout, params = new URLSearchParams(location.search), auto = true, scaling }) {
   const integer = params.get('integer') === '1';
   const mode = scaling || (params.get('smooth') === '1' ? 'smooth' : 'pixels');
-  const sharp = mode === 'sharp';
+  const sharp = mode === 'sharp' || mode === 'upscale'; // the runtime scales into a device-pixel buffer
   const follow = auto && params.get('fullscreen') !== 'off';
   const lockEscape = params.get('escape') !== 'browser';
   const state = { game: null, autoTried: false, autoEntered: false, locked: false };

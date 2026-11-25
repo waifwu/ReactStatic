@@ -11,7 +11,7 @@
 //   mode=jspi|asyncify   which build to load (default: jspi when the browser has it)
 //   build=NAME           load build/NAME.mjs instead (experiment builds)
 //   scale=N|fit          canvas size: N x 640x480, or as large as the window allows (default fit)
-//   scaling=sharp|pixels|smooth  how the picture is enlarged (lib/settings-store.js SCALINGS;
+//   scaling=sharp|pixels|smooth|upscale  how the picture is enlarged (lib/settings-store.js SCALINGS;
 //                        default sharp, pixels in unattended runs); smooth=1 is scaling=smooth
 //   run=URL              a run configuration (JSON) for unattended runs, see recompiler/tools/webrun.mjs
 //   sound=0|1            sound off or on (default: on when the game runs in real time, which is
@@ -67,7 +67,9 @@ function layoutCanvas() {
   const scale = prefs.scale;
   let w;
   if (scale === 'fit') {
-    const availW = window.innerWidth - 16, availH = window.innerHeight - $('bar').offsetHeight - 24;
+    // the window less the bar, the stage's padding (12 + 12) and a message shown above the canvas
+    const msg = $('message'), msgH = msg.hidden ? 0 : msg.offsetHeight + 12;
+    const availW = window.innerWidth - 16, availH = window.innerHeight - $('bar').offsetHeight - 24 - msgH;
     w = Math.max(320, Math.min(availW, Math.floor(availH * 4 / 3)));
   } else {
     w = 640 * Math.max(1, Number(scale) || 1);
@@ -197,6 +199,20 @@ async function main() {
   window.addEventListener('resize', layoutCanvas);
   const fullscreen = setupFullscreen({ stage: $('stage'), canvas: $('canvas'), button: $('fullscreen'), relayout: layoutCanvas, params, auto: !params.get('run'), scaling: prefs.scaling });
   window.mbrFullscreen = fullscreen;
+  // The bar grows after this first layout (the full-screen, sound and Controls buttons, the
+  // status), and a message can appear above the canvas: fit again whenever either changes size,
+  // or the body (at least the window's height) does, which also catches a resize seen mid-way.
+  // The new layout waits for the next frame: changing sizes inside the observer's callback can
+  // make the browser report a "ResizeObserver loop".
+  if (typeof ResizeObserver === 'function') {
+    let pending = 0;
+    const refit = new ResizeObserver(() => {
+      if (!pending) pending = requestAnimationFrame(() => { pending = 0; fullscreen.layout(); });
+    });
+    refit.observe($('bar'));
+    refit.observe($('message'));
+    refit.observe(document.body);
+  }
   const t0 = performance.now();
   const timing = {};
 
@@ -313,7 +329,12 @@ async function main() {
   // suspended and does not call onExit, so that report is what ends the run there.
   const recordStop = host.onStop;
   host.onStop = (why, ok, ...rest) => { recordStop(why, ok, ...rest); setTimeout(() => finishRun(ok ? 0 : 2), 0); };
-  window.addEventListener('error', (e) => thrown(e.error || e.message));
+  window.addEventListener('error', (e) => {
+    // The browser reports a ResizeObserver whose callback changed sizes as an error event with
+    // no error object: it is the page's layout, not the game, and must not end the run.
+    if (!e.error && /ResizeObserver loop/.test(e.message || '')) return;
+    thrown(e.error || e.message);
+  });
   window.addEventListener('unhandledrejection', (e) => thrown(e.reason));
 
   status('Starting…');
