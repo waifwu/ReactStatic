@@ -424,6 +424,37 @@ void gfx_draw(int rt, const GfxState *s, int prim, const GfxVertex *v, int nv, c
     if (prim == GFX_TRIANGLES) n_tris += (unsigned long)(idx ? ni : nv) / 3;
 }
 
+/* Sharp bilinear (host_present_rect mode 2). The frame is first enlarged k times with nearest
+ * into an RGBA8 renderbuffer, k = the scale rounded up, then shrunk to its final size with
+ * bilinear. Every source pixel becomes an even block, and only the screen pixels where two
+ * blocks meet mix them: nearest at a non-integer scale gives some pixels one screen pixel
+ * more than their neighbours (uneven strokes in text), plain bilinear blurs everything. */
+static GLuint pre_fbo, pre_rb;
+static int pre_w, pre_h, pre_failed;
+
+static int prescale_target(int w, int h)
+{
+    if (pre_failed) return 0;
+    if (pre_fbo && pre_w == w && pre_h == h) return 1;
+    if (!pre_fbo) {
+        glGenFramebuffers(1, &pre_fbo);
+        glGenRenderbuffers(1, &pre_rb);
+    }
+    glBindRenderbuffer(GL_RENDERBUFFER, pre_rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, pre_fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, pre_rb);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "gfx: no %dx%d buffer for sharp scaling; bilinear from here on\n", w, h);
+        pre_failed = 1;
+        return 0;
+    }
+    pre_w = w;
+    pre_h = h;
+    return 1;
+}
+
 void gfx_present(int rt)
 {
     Target *t = &rts[rt];
@@ -435,10 +466,31 @@ void gfx_present(int rt)
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     /* where the frame goes (aspect-fit, or integer multiples; host_display.c), flipped
-     * vertically (targets are stored top row first) */
-    int x, y, w, h, linear;
-    host_present_rect(t->w, t->h, dw, dh, &x, &y, &w, &h, &linear);
-    glBlitFramebuffer(0, 0, t->w, t->h, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT, linear ? GL_LINEAR : GL_NEAREST);
+     * vertically (targets are stored top row first); mode 0 nearest, 1 bilinear, 2 sharp */
+    int x, y, w, h, mode;
+    host_present_rect(t->w, t->h, dw, dh, &x, &y, &w, &h, &mode);
+    if (mode == 2) {
+        int k = (w + t->w - 1) / t->w, ky = (h + t->h - 1) / t->h;
+        if (ky > k) k = ky;
+        static GLint max_rb;
+        if (!max_rb) glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_rb);
+        while (k > 1 && (t->w * k > max_rb || t->h * k > max_rb)) k--;
+        if (w == t->w * k && h == t->h * k) mode = 0; /* a whole multiple: nearest is exact */
+        else if (k <= 1) mode = 1;                    /* not larger than the frame */
+        else if (prescale_target(t->w * k, t->h * k)) {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, pre_fbo);
+            glBlitFramebuffer(0, 0, t->w, t->h, 0, 0, pre_w, pre_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, pre_fbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            glBlitFramebuffer(0, 0, pre_w, pre_h, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            return;
+        } else mode = 1;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    }
+    glBlitFramebuffer(0, 0, t->w, t->h, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT, mode ? GL_LINEAR : GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 

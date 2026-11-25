@@ -11,7 +11,8 @@
 //   mode=jspi|asyncify   which build to load (default: jspi when the browser has it)
 //   build=NAME           load build/NAME.mjs instead (experiment builds)
 //   scale=N|fit          canvas size: N x 640x480, or as large as the window allows (default fit)
-//   smooth=1             bilinear scaling instead of sharp pixels
+//   scaling=sharp|pixels|smooth  how the picture is enlarged (lib/settings-store.js SCALINGS;
+//                        default sharp, pixels in unattended runs); smooth=1 is scaling=smooth
 //   run=URL              a run configuration (JSON) for unattended runs, see recompiler/tools/webrun.mjs
 //   sound=0|1            sound off or on (default: on when the game runs in real time, which is
 //                        always the case here except in unattended runs; MBR_SOUND)
@@ -72,7 +73,7 @@ function layoutCanvas() {
   }
   canvas.style.width = `${w}px`;
   canvas.style.height = `${Math.round(w * 3 / 4)}px`;
-  canvas.style.imageRendering = prefs.smooth ? 'auto' : 'pixelated';
+  canvas.style.imageRendering = prefs.scaling === 'smooth' ? 'auto' : 'pixelated';
 }
 
 // ------------------------------------------------------------ host object for the runtime
@@ -193,7 +194,7 @@ function readTree(FS, dir, out = []) {
 async function main() {
   layoutCanvas();
   window.addEventListener('resize', layoutCanvas);
-  const fullscreen = setupFullscreen({ stage: $('stage'), canvas: $('canvas'), button: $('fullscreen'), relayout: layoutCanvas, params, auto: !params.get('run') });
+  const fullscreen = setupFullscreen({ stage: $('stage'), canvas: $('canvas'), button: $('fullscreen'), relayout: layoutCanvas, params, auto: !params.get('run'), scaling: prefs.scaling });
   window.mbrFullscreen = fullscreen;
   const t0 = performance.now();
   const timing = {};

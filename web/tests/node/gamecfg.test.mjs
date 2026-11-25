@@ -96,10 +96,15 @@ test('host settings: defaults, clamping, URL parameters first, ignored for unatt
   assert.equal(n.gameSpeed, 1000);
   assert.equal(n.audioLatency, 10);
   assert.equal(n.sound, true);
-  const stored = { ...HOST_DEFAULTS, scale: '2', smooth: true, sound: false, volume: 0.5, gameSpeed: 90 };
+  assert.equal(normalizeHostSettings({ smooth: true }).scaling, 'smooth'); // settings saved before `scaling`
+  assert.equal(normalizeHostSettings({ smooth: false }).scaling, 'sharp');
+  assert.equal(normalizeHostSettings({ scaling: 'pixels', smooth: true }).scaling, 'pixels');
+  assert.equal(normalizeHostSettings({ scaling: 'blurry' }).scaling, 'sharp');
+  const stored = { ...HOST_DEFAULTS, scale: '2', scaling: 'smooth', sound: false, volume: 0.5, gameSpeed: 90 };
   const p = pageSettings(new URLSearchParams('scale=3'), stored);
   assert.equal(p.scale, '3');
-  assert.equal(p.smooth, true);
+  assert.equal(p.scaling, 'smooth');
+  assert.equal(p.env.MBR_SMOOTH, undefined);
   assert.equal(p.env.MBR_SOUND, '0');
   assert.equal(p.env.MBR_GAME_SPEED, '90');
   assert.equal(p.volume, 0.5);
@@ -107,10 +112,16 @@ test('host settings: defaults, clamping, URL parameters first, ignored for unatt
   assert.equal(pageSettings(new URLSearchParams(''), { ...stored, screenMode: 'fullscreen' }).fullscreen, true);
   const u = pageSettings(new URLSearchParams('run=cfg.json'), stored);
   assert.deepEqual(u.env, {});
+  assert.equal(u.scaling, 'pixels'); // unattended: a 640x480 buffer, captures as before
+  assert.equal(pageSettings(new URLSearchParams('run=cfg.json&scaling=sharp'), stored).env.MBR_SMOOTH, '2');
   assert.equal(u.scale, 'fit');
   assert.equal(u.volume, 1);
   const d = pageSettings(new URLSearchParams(''), HOST_DEFAULTS);
-  assert.deepEqual(d.env, {});
+  assert.equal(d.scaling, 'sharp');
+  assert.deepEqual(d.env, { MBR_SMOOTH: '2' }); // sharp bilinear by the runtime (gfx_present)
+  assert.equal(pageSettings(new URLSearchParams('smooth=1'), HOST_DEFAULTS).scaling, 'smooth');
+  assert.equal(pageSettings(new URLSearchParams('smooth=0'), HOST_DEFAULTS).scaling, 'pixels');
+  assert.deepEqual(pageSettings(new URLSearchParams('scaling=pixels'), HOST_DEFAULTS).env, {});
 });
 
 test('settings zip: export and import keep the files and the page settings', async () => {

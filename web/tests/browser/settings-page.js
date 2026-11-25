@@ -133,14 +133,14 @@ async function main() {
   await check('page settings: stored apart from the game files', async () => {
     await openPage();
     el('#scale').value = '2'; el('#scale').dispatchEvent(new Event('change', { bubbles: true }));
-    click('#smooth');
+    el('#scaling').value = 'smooth'; el('#scaling').dispatchEvent(new Event('change', { bubbles: true }));
     setValue('#volume', 50);
     setValue('#gameSpeed', 120);
     click('#sound');
     const app0 = (await W.mbSettings.files())['app.cfg'];
     await saveViaButton();
     const s = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    assert(s.scale === '2' && s.smooth === true && s.volume === 0.5 && s.gameSpeed === 120 && s.sound === false, JSON.stringify(s));
+    assert(s.scale === '2' && s.scaling === 'smooth' && s.volume === 0.5 && s.gameSpeed === 120 && s.sound === false, JSON.stringify(s));
     const app1 = (await W.mbSettings.files())['app.cfg'];
     assert(hex(app0) === hex(app1), 'app.cfg changed by page settings');
     return JSON.stringify(s);
@@ -201,7 +201,7 @@ async function main() {
     // settings. Picture size and smoothing, sound off and game speed are visible from here.
     await check('the game page applies the stored settings', async () => {
       el('#scale').value = '2'; el('#scale').dispatchEvent(new Event('change', { bubbles: true }));
-      click('#smooth');
+      el('#scaling').value = 'smooth'; el('#scaling').dispatchEvent(new Event('change', { bubbles: true }));
       click('#sound');
       click('input[name="screenMode"][value="fullscreen"]');
       await saveViaButton();

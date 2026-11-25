@@ -1,4 +1,4 @@
-// Settings that belong to this browser port, not to the game: canvas size and smoothing,
+// Settings that belong to this browser port, not to the game: canvas size and scaling,
 // sound on or off, master volume, audio latency, the launcher's game speed, which the game
 // does not keep from one start to the next (reset to 60 at every start), and a copy of the
 // launcher's full-screen choice (app.cfg holds it too; see lib/gamecfg.js). They live
@@ -14,7 +14,7 @@ export const GAME_LOCK = 'mbr-game-running';
 
 export const HOST_DEFAULTS = Object.freeze({
   scale: 'fit',      // 'fit' or '1'..'4' (x 640x480)
-  smooth: false,     // bilinear instead of sharp pixels
+  scaling: 'sharp',  // SCALINGS: how the 640x480 picture is enlarged
   sound: true,       // MBR_SOUND
   volume: 1,         // master gain 0..1, on top of the game's own BGM / effects volumes
   audioLatency: 40,  // ms the audio device plays behind the game's mix
@@ -24,13 +24,22 @@ export const HOST_DEFAULTS = Object.freeze({
 });
 
 const SCALES = ['fit', '1', '2', '3', '4'];
+/**
+ * 'sharp'  sharp bilinear: every game pixel an even block, only block edges mixed. The canvas
+ *          then has a drawing buffer in device pixels and the runtime scales into it
+ *          (MBR_SMOOTH=2, runtime/gfx_gl.c gfx_present; lib/fullscreen.js sizes the buffer).
+ * 'pixels' nearest neighbour by CSS: at a size that is not a whole multiple, some game pixels
+ *          are one screen pixel wider than others (uneven 1-pixel strokes in text).
+ * 'smooth' bilinear by CSS (the settings' old "smooth": true).
+ */
+export const SCALINGS = ['sharp', 'pixels', 'smooth'];
 const clamp = (v, lo, hi, def) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def);
 
 export function normalizeHostSettings(s = {}) {
   const d = HOST_DEFAULTS;
   return {
     scale: SCALES.includes(String(s.scale)) ? String(s.scale) : d.scale,
-    smooth: typeof s.smooth === 'boolean' ? s.smooth : d.smooth,
+    scaling: SCALINGS.includes(s.scaling) ? s.scaling : s.smooth === true ? 'smooth' : d.scaling,
     sound: typeof s.sound === 'boolean' ? s.sound : d.sound,
     volume: clamp(Number(s.volume), 0, 1, d.volume),
     audioLatency: Math.round(clamp(Number(s.audioLatency), 10, 500, d.audioLatency)),
@@ -56,7 +65,9 @@ export function saveHostSettings(s, storage = globalThis.localStorage) {
 
 /**
  * What the game page uses: stored settings, with its own URL parameters first.
- * env holds the MBR_* variables the settings add (none at their defaults).
+ * env holds the MBR_* variables the settings add (MBR_SMOOTH=2 for the default scaling).
+ * Unattended runs keep sharp pixels on a 640x480 buffer unless the URL asks otherwise: their
+ * canvas captures are compared with native frames.
  */
 export function pageSettings(params, stored = loadHostSettings()) {
   const unattended = !!params.get('run'); // unattended runs: exactly as before the settings page
@@ -64,9 +75,13 @@ export function pageSettings(params, stored = loadHostSettings()) {
   const env = {};
   if (!unattended && !params.get('sound') && !s.sound) env.MBR_SOUND = '0';
   if (!unattended && s.gameSpeed !== HOST_DEFAULTS.gameSpeed) env.MBR_GAME_SPEED = String(s.gameSpeed);
+  const scaling = SCALINGS.includes(params.get('scaling')) ? params.get('scaling')
+    : params.has('smooth') ? (params.get('smooth') === '1' ? 'smooth' : 'pixels')
+    : unattended ? 'pixels' : s.scaling;
+  if (scaling === 'sharp') env.MBR_SMOOTH = '2';
   return {
     scale: params.get('scale') || s.scale,
-    smooth: params.has('smooth') ? params.get('smooth') === '1' : s.smooth,
+    scaling,
     volume: s.volume,
     audioLatency: Number(params.get('audioLatency')) || s.audioLatency,
     // The player chose full screen in the launcher settings. The game runs its own full-screen

@@ -52,7 +52,7 @@ void host_audio_close(void);
  * The game's own full-screen setting (DirectDraw exclusive mode) only changes what the guest
  * sees; the host is told, and natively follows it with a desktop-fullscreen window. */
 void host_display_game_mode(int exclusive, int w, int h, int bpp);
-void host_present_rect(int src_w, int src_h, int dst_w, int dst_h, int *x, int *y, int *w, int *h, int *linear);
+void host_present_rect(int src_w, int src_h, int dst_w, int dst_h, int *x, int *y, int *w, int *h, int *linear); /* linear: 0 nearest, 1 bilinear, 2 sharp bilinear */
 #if !defined(__EMSCRIPTEN__)
 int host_display_event(const void *sdl_event, uint8_t *keys); /* 1: the event was the host's (Alt+Enter) */
 void *host_sdl_window(void);

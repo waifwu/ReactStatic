@@ -6,9 +6,14 @@
 // first click or key press after the game takes DirectDraw exclusive mode. The game never
 // learns whether the page is fullscreen: its state does not depend on it.
 //
-// The canvas keeps its 640x480 drawing buffer; CSS scales it, aspect-correct, sharp
-// (image-rendering: pixelated) or smooth, and with integer=1 only by whole multiples of the
-// device's pixels. The pointer is hidden after 2 s without movement over the stage.
+// CSS gives the canvas its size, aspect-correct, and with integer=1 only whole multiples of
+// the device's pixels. How the picture is enlarged to it (`scaling`, lib/settings-store.js):
+//   'sharp'  the drawing buffer gets the canvas's size in device pixels (ResizeObserver's
+//            device-pixel-content-box where the browser has it, else CSS size x devicePixelRatio)
+//            and the runtime scales the frame into it (MBR_SMOOTH=2, gfx_present);
+//   'pixels' a 640x480 drawing buffer that CSS scales with image-rendering: pixelated;
+//   'smooth' the same, scaled bilinear.
+// The pointer is hidden after 2 s without movement over the stage.
 //
 // Escape: in Chromium the page asks for Keyboard Lock on Escape while fullscreen, so a short
 // press reaches the game, where the page makes it Pause (lib/controls-model.js, PAGE_PAUSE: the
@@ -18,7 +23,7 @@
 //
 // URL parameters read here:
 //   integer=1            scale by whole multiples only (windowed "fit" layout and fullscreen)
-//   smooth=1             bilinear scaling (also read by play.js)
+//   smooth=1             bilinear scaling, when the caller passes no `scaling` (test pages)
 //   fullscreen=off       never enter fullscreen by itself when the game is set to full screen
 //   escape=browser       no Keyboard Lock: Escape leaves fullscreen at once
 
@@ -41,9 +46,10 @@ export function fitSize(availW, availH, { integer = false, dpr = window.devicePi
   return { w, h: w * H / W, k: 0 };
 }
 
-export function setupFullscreen({ stage, canvas, button, relayout, params = new URLSearchParams(location.search), auto = true }) {
+export function setupFullscreen({ stage, canvas, button, relayout, params = new URLSearchParams(location.search), auto = true, scaling }) {
   const integer = params.get('integer') === '1';
-  const smooth = params.get('smooth') === '1';
+  const mode = scaling || (params.get('smooth') === '1' ? 'smooth' : 'pixels');
+  const sharp = mode === 'sharp';
   const follow = auto && params.get('fullscreen') !== 'off';
   const lockEscape = params.get('escape') !== 'browser';
   const state = { game: null, autoTried: false, autoEntered: false, locked: false };
@@ -62,6 +68,30 @@ export function setupFullscreen({ stage, canvas, button, relayout, params = new 
 
   const releaseKeys = () => window.dispatchEvent(new Event('blur')); // host_web.c clears its key table on blur
 
+  // sharp: the drawing buffer follows the canvas's device pixels exactly, so the browser shows
+  // it 1:1 (a buffer one pixel off would be resampled, and uneven columns would come back)
+  let exactSize = false;
+  const sizeBuffer = (w, h) => {
+    w = Math.max(1, Math.round(w));
+    h = Math.max(1, Math.round(h));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  };
+  if (sharp && typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver((entries) => {
+      for (const e of entries) {
+        const d = e.devicePixelContentBoxSize && e.devicePixelContentBoxSize[0];
+        if (d) { exactSize = true; sizeBuffer(d.inlineSize, d.blockSize); }
+      }
+    });
+    try { ro.observe(canvas, { box: 'device-pixel-content-box' }); } catch { ro.disconnect(); } // Safari: no such box
+  }
+  // a new devicePixelRatio without a resize (the window moved to another display)
+  const watchRatio = () => {
+    if (!sharp || !window.matchMedia) return;
+    const mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    if (mq.addEventListener) mq.addEventListener('change', () => { layout(); watchRatio(); }, { once: true });
+  };
+
   function layout() {
     if (fsElement() === stage) {
       const { w, h } = fitSize(stage.clientWidth || window.innerWidth, stage.clientHeight || window.innerHeight, { integer });
@@ -75,7 +105,17 @@ export function setupFullscreen({ stage, canvas, button, relayout, params = new 
         if (k) { canvas.style.width = `${w}px`; canvas.style.height = `${h}px`; }
       }
     }
-    canvas.style.imageRendering = smooth ? 'auto' : 'pixelated';
+    canvas.style.imageRendering = mode === 'smooth' ? 'auto' : 'pixelated';
+    if (sharp) {
+      // whole device pixels for the CSS size, and the buffer to match until the observer
+      // reports the exact size
+      const dpr = window.devicePixelRatio || 1;
+      const bw = Math.max(1, Math.round(parseFloat(canvas.style.width) * dpr));
+      const bh = Math.max(1, Math.round(parseFloat(canvas.style.height) * dpr));
+      canvas.style.width = `${bw / dpr}px`;
+      canvas.style.height = `${bh / dpr}px`;
+      if (!exactSize) sizeBuffer(bw, bh);
+    }
   }
 
   async function enter() {
@@ -160,6 +200,7 @@ export function setupFullscreen({ stage, canvas, button, relayout, params = new 
   document.addEventListener('webkitfullscreenchange', onChange);
   window.addEventListener('resize', layout);
   layout();
+  watchRatio();
   updateButton();
 
   return {
@@ -169,7 +210,7 @@ export function setupFullscreen({ stage, canvas, button, relayout, params = new 
       if (!exclusive && state.autoEntered) exit();
       updateButton();
     },
-    enter, exit, toggle, layout,
+    enter, exit, toggle, layout, scaling: mode,
     get active() { return fsElement() === stage; },
     get gameState() { return state.game; },
   };
