@@ -183,38 +183,67 @@ static uint8_t expand6(uint32_t v) { return (uint8_t)((v * 255 + 31) / 63); }
 
 static uint32_t palette_rgba[256]; /* last palette set on any surface (8-bit paths are not expected) */
 
-/* CPU copy -> RGBA8 */
+/* CPU copy -> RGBA8. The format is chosen once per row, not per pixel, and the 5- and 6-bit
+ * channel expansions come from tables made with expand5/expand6: the bytes are the same, and
+ * the pixel loops are simple enough to run fast (a match converts about 110 million pixels,
+ * nearly all of them in the frames that load a scene). */
 static void surf_to_rgba(const Surf *s, uint8_t *out)
 {
+    static uint8_t lut5[32], lut6[64];
+    static int luts;
+    if (!luts) {
+        for (uint32_t i = 0; i < 32; i++) lut5[i] = expand5(i);
+        for (uint32_t i = 0; i < 64; i++) lut6[i] = expand6(i);
+        luts = 1;
+    }
+    const int w = s->w;
     for (int y = 0; y < s->h; y++) {
         const uint8_t *row = (const uint8_t *)G2H(s->mem + s->pitch * (uint32_t)y);
-        uint8_t *o = out + (size_t)y * (size_t)s->w * 4;
-        for (int x = 0; x < s->w; x++, o += 4) {
-            uint32_t p;
-            switch (s->pf) {
-            case PF_XRGB8888: o[0] = row[4 * x + 2]; o[1] = row[4 * x + 1]; o[2] = row[4 * x]; o[3] = 255; break;
-            case PF_ARGB8888: o[0] = row[4 * x + 2]; o[1] = row[4 * x + 1]; o[2] = row[4 * x]; o[3] = row[4 * x + 3]; break;
-            case PF_ARGB4444:
-                p = (uint32_t)(row[2 * x] | row[2 * x + 1] << 8);
+        uint8_t *o = out + (size_t)y * (size_t)w * 4;
+        switch (s->pf) {
+        case PF_XRGB8888:
+        case PF_ARGB8888: { /* B,G,R,A -> R,G,B,A; X8R8G8B8 gets alpha 255 */
+            const uint32_t a = s->pf == PF_XRGB8888 ? 0xFF000000u : 0;
+            for (int x = 0; x < w; x++) {
+                uint32_t v;
+                memcpy(&v, row + 4 * x, 4);
+                v = (v & 0xFF00FF00u) | ((v >> 16) & 0xFFu) | ((v & 0xFFu) << 16) | a;
+                memcpy(o + 4 * x, &v, 4);
+            }
+            break;
+        }
+        case PF_ARGB4444:
+            for (int x = 0; x < w; x++, o += 4) {
+                uint32_t p = (uint32_t)(row[2 * x] | row[2 * x + 1] << 8);
                 o[0] = (uint8_t)(((p >> 8) & 15) * 17); o[1] = (uint8_t)(((p >> 4) & 15) * 17);
                 o[2] = (uint8_t)((p & 15) * 17); o[3] = (uint8_t)((p >> 12) * 17);
-                break;
-            case PF_ARGB1555:
-            case PF_XRGB1555:
-                p = (uint32_t)(row[2 * x] | row[2 * x + 1] << 8);
-                o[0] = expand5((p >> 10) & 31); o[1] = expand5((p >> 5) & 31); o[2] = expand5(p & 31);
-                o[3] = s->pf == PF_ARGB1555 ? ((p & 0x8000) ? 255 : 0) : 255;
-                break;
-            case PF_RGB565:
-                p = (uint32_t)(row[2 * x] | row[2 * x + 1] << 8);
-                o[0] = expand5((p >> 11) & 31); o[1] = expand6((p >> 5) & 63); o[2] = expand5(p & 31); o[3] = 255;
-                break;
-            case PF_PAL8:
-                p = palette_rgba[row[x]];
-                o[0] = (uint8_t)p; o[1] = (uint8_t)(p >> 8); o[2] = (uint8_t)(p >> 16); o[3] = 255;
-                break;
-            default: o[0] = o[1] = o[2] = 0; o[3] = 255; break;
             }
+            break;
+        case PF_ARGB1555:
+        case PF_XRGB1555: {
+            const int keyed = s->pf == PF_ARGB1555;
+            for (int x = 0; x < w; x++, o += 4) {
+                uint32_t p = (uint32_t)(row[2 * x] | row[2 * x + 1] << 8);
+                o[0] = lut5[(p >> 10) & 31]; o[1] = lut5[(p >> 5) & 31]; o[2] = lut5[p & 31];
+                o[3] = keyed ? ((p & 0x8000) ? 255 : 0) : 255;
+            }
+            break;
+        }
+        case PF_RGB565:
+            for (int x = 0; x < w; x++, o += 4) {
+                uint32_t p = (uint32_t)(row[2 * x] | row[2 * x + 1] << 8);
+                o[0] = lut5[(p >> 11) & 31]; o[1] = lut6[(p >> 5) & 63]; o[2] = lut5[p & 31]; o[3] = 255;
+            }
+            break;
+        case PF_PAL8:
+            for (int x = 0; x < w; x++) {
+                uint32_t v = (palette_rgba[row[x]] & 0x00FFFFFFu) | 0xFF000000u;
+                memcpy(o + 4 * x, &v, 4);
+            }
+            break;
+        default:
+            for (int x = 0; x < w; x++, o += 4) { o[0] = o[1] = o[2] = 0; o[3] = 255; }
+            break;
         }
     }
 }
