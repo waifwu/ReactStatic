@@ -69,6 +69,11 @@ const USER_LIMIT_WARN = 64 << 20;
  *   mounts, cwd                     (lib/paths.js DEFAULT_MOUNTS / DEFAULT_CWD)
  *   blockSize, cacheBytes           (default 1 MiB / 64 MiB in async mode, no cache in sync mode;
  *                                    cacheBytes 0 disables the cache)
+ *   readAhead                       (bytes, default 0: off; async mode with a cache only) when a
+ *                                    read follows on from the last one of the same file and misses
+ *                                    up to its end, the same fetch also takes up to this many
+ *                                    bytes after it (blocks not cached yet), so a game that reads an
+ *                                    archive piece by piece pays one round trip instead of several
  *   manifest                        (entries that must be present; default the real manifest)
  *   requireComplete                 (default true: throw if a manifest file is not imported)
  *   autoFlushMs                     (default 250; write-behind delay for the user area, null = manual)
@@ -81,7 +86,7 @@ export async function mountGameFs(options = {}) {
 
 export class GameFs {
   constructor({ mode = 'async', mounts = DEFAULT_MOUNTS, cwd = DEFAULT_CWD, blockSize = DEFAULT_BLOCK_SIZE,
-    cacheBytes, autoFlushMs = 250 } = {}) {
+    cacheBytes, readAhead = 0, autoFlushMs = 250 } = {}) {
     if (mode !== 'async' && mode !== 'sync') throw new TypeError(`mode must be 'async' or 'sync'`);
     // Measured (PROGRESS.md): a sync access handle read costs 1.5-13 us, about
     // the same as a cache hit, so sync mode defaults to no cache. In async mode
@@ -92,6 +97,10 @@ export class GameFs {
     this.cwd = cwd;
     this.cache = cacheBytes > 0 ? new BlockCache({ blockSize, maxBytes: cacheBytes }) : null;
     this.blockSize = blockSize;
+    // at most a quarter of the cache, so a read's own blocks (at most half, shouldBypass) and its
+    // read-ahead always fit together
+    this.readAheadBlocks = this.cache && mode === 'async'
+      ? Math.max(0, Math.min(Math.floor(readAhead / blockSize), Math.floor(this.cache.maxBlocks / 4))) : 0;
     this.autoFlushMs = autoFlushMs;
     this.game = new Map(); // folded key -> { id, key, name, size, file?, ah? }
     this.gameDirs = new Map(); // folded dir key -> Map(foldedName -> { name, isDir })
@@ -459,26 +468,53 @@ export class GameFs {
       return b.length;
     }
     const missing = this.cache.missing(g.id, span);
-    if (missing.length) await this._fillAsync(g, missing);
+    if (missing.length) await this._fillAsync(g, missing, this._readAhead(g, span, missing));
     else this.cache.stats.hits++;
+    g.nextBlock = span.last + 1;
     return this.cache.copyOut(g.id, span, dst);
   }
 
-  async _fillAsync(g, missing) {
+  /**
+   * Blocks to fetch after a missed read (readAhead): only when the read follows on from the last
+   * read of this file (it starts in the block where that one ended, or the next) and its misses
+   * reach its last block; then the uncached blocks after it, up to readAheadBlocks, stopping at
+   * the first cached one, so they join the read's last fetch.
+   */
+  _readAhead(g, span, missing) {
+    const n = this.readAheadBlocks;
+    if (!n || g.nextBlock === undefined || span.first < g.nextBlock - 1 || span.first > g.nextBlock) return [];
+    if (missing[missing.length - 1] !== span.last) return [];
+    const lastBlock = Math.floor((g.size - 1) / this.blockSize);
+    const extra = [];
+    for (let i = span.last + 1; i <= lastBlock && extra.length < n; i++) {
+      if (this.cache.map.has(this.cache._key(g.id, i))) break;
+      extra.push(i);
+    }
+    return extra;
+  }
+
+  async _fillAsync(g, missing, extra = []) {
     if (!missing.length) return;
     this.cache.stats.misses += missing.length;
-    // Fetch runs of adjacent missing blocks with one slice each.
+    if (extra.length) this.cache.stats.readAhead = (this.cache.stats.readAhead || 0) + extra.length;
+    // Fetch runs of adjacent blocks with one slice each (the read-ahead blocks follow the last
+    // missing block, so they join its run).
+    const all = extra.length ? missing.concat(extra) : missing;
     let i = 0;
-    while (i < missing.length) {
+    while (i < all.length) {
       let j = i;
-      while (j + 1 < missing.length && missing[j + 1] === missing[j] + 1) j++;
-      const start = blockBounds(missing[i], g.size, this.blockSize).start;
-      const end = blockBounds(missing[j], g.size, this.blockSize).end;
+      while (j + 1 < all.length && all[j + 1] === all[j] + 1) j++;
+      const start = blockBounds(all[i], g.size, this.blockSize).start;
+      const end = blockBounds(all[j], g.size, this.blockSize).end;
       const buf = await readVirtualAsync(g, start, end);
-      for (let k = i; k <= j; k++) {
-        const b = blockBounds(missing[k], g.size, this.blockSize);
-        this.cache.put(g.id, missing[k], buf.slice(b.start - start, b.end - start));
-      }
+      const put = (k) => {
+        const b = blockBounds(all[k], g.size, this.blockSize);
+        this.cache.put(g.id, all[k], buf.slice(b.start - start, b.end - start));
+      };
+      // read-ahead blocks first: the least recently used, so the read's own blocks are never
+      // the ones evicted before it copies them out
+      for (let k = i; k <= j; k++) if (k >= missing.length) put(k);
+      for (let k = i; k <= j; k++) if (k < missing.length) put(k);
       i = j + 1;
     }
   }

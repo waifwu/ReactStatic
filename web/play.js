@@ -231,7 +231,10 @@ async function main() {
   status('Opening the imported game files…');
   let fs;
   try {
-    fs = await mountGameFs({ mode: 'async', mounts: MOUNTS, cwd: GUEST_DIR, ...(cfg.vfs || {}) });
+    // A 256 MiB block cache keeps what a match loaded for the next load of the same characters
+    // and stage (64 MiB was evicted 65 times in one VS COM match), and 4 MiB of read-ahead turns
+    // the game's piece-by-piece archive reads into fewer fetches (lib/vfs.js readAhead).
+    fs = await mountGameFs({ mode: 'async', mounts: MOUNTS, cwd: GUEST_DIR, cacheBytes: 256 << 20, readAhead: 4 << 20, ...(cfg.vfs || {}) });
   } catch (e) {
     if (e && e.code === 'ENOENT') {
       await fail(`The game files have not been imported into this browser yet, or the import is incomplete.<br><small>${esc(e.message)}</small><br>Open the <a href="./index.html">import page</a>, import your files, then come back.`);

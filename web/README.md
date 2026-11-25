@@ -188,6 +188,7 @@ const fs = await mountGameFs({
   cwd: 'C:\\ReACT',
   blockSize: 1 << 20,       // cache block size (power of two)
   cacheBytes: 64 << 20,     // default 64 MiB in async mode, 0 (no cache) in sync mode
+  readAhead: 0,             // bytes fetched after a read that follows on from the last one (async mode)
   requireComplete: true,    // throw ENOENT listing missing files if the import is incomplete
   autoFlushMs: 250,         // write-behind delay for the user area; null = only on flush()
 });
@@ -252,6 +253,7 @@ Measured in Chrome 157 and Firefox 160 (tables in `PROGRESS.md`):
   - large blocks make a cold random 4 KiB read slow (4 MiB blocks: about 1.7–2.3 ms).
 
   1 MiB gives 760–1,400 MiB/s sequential with about 0.5–0.8 ms per cold random read. A hot 4 KiB read costs 1–5 µs against 75–210 µs uncached. Large reads fetch runs of adjacent missing blocks with one slice, so a whole archive entry costs one round trip whatever the block size.
+- **The game page: 256 MiB and 4 MiB of read-ahead** (`play.js`; a run configuration's `vfs` overrides both). In one VS COM match the game read 82 MB, and 64 MiB was evicted 65 times, so loading the same characters and stage again fetched it all again. The game also reads an archive piece by piece, 1 MiB at a time, around the load before a fight; a read that follows on from the last one of the same file and misses up to its end also takes the next uncached blocks (at most a quarter of the cache) in the same fetch, inserted before the read's own blocks so they are evicted first. Measured on the web bundle over HTTP (built-in browser, sound on): 132 → 113 block misses in the first match, no evictions, and a second load of the same Training Mode fight 449 → 308 ms (worst frame 116 → 94 ms). The first load's time varied too much between runs in a hidden pane to measure read-ahead's share; the original game itself spends about 250 ms there natively.
 - **Sync mode: no cache by default.** A sync-access-handle read of 4 KiB takes about 1.5 µs (Chrome) to 10 µs (Firefox) even cold, and 64 KiB reads run at 4–12 GiB/s. A cache adds nothing but copying. Pass `cacheBytes` to turn it on anyway.
 
 ## 6. Browser differences
