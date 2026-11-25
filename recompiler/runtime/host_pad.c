@@ -30,18 +30,25 @@ EM_JS(int, js_pads_read, (HostPad *p, int max, int size), {
         HEAP32[i32 + 2] = nb;
         HEAP32[i32 + 3] = na;
         HEAP32[i32 + 4] = -1;
-        let h = (g.index | 0) * 31;
+        // the id's hash and bytes, worked out once per pad and id rather than every frame
         const id = String(g.id || "");
-        for (let k = 0; k < id.length; k++) h = (Math.imul(h, 33) + id.charCodeAt(k)) | 0;
-        HEAP32[i32 + 5] = h;
+        const ids = Module.mbrPadIds || (Module.mbrPadIds = new Map());
+        const key = (g.index | 0) + ":" + id;
+        let e = ids.get(key);
+        if (!e) {
+            let h = (g.index | 0) * 31;
+            for (let k = 0; k < id.length; k++) h = (Math.imul(h, 33) + id.charCodeAt(k)) | 0;
+            e = { h, bytes: new TextEncoder().encode(id.slice(0, 90)) };
+            ids.set(key, e);
+        }
+        HEAP32[i32 + 5] = e.h;
         for (let b = 0; b < 32; b++) {
             const v = b < nb ? g.buttons[b] : null;
             HEAPF32[i32 + 6 + b] = !v ? 0 : typeof v === 'number' ? v : (v.pressed && !(v.value > 0) ? 1 : +v.value || 0);
         }
         for (let a = 0; a < 16; a++) HEAPF32[i32 + 38 + a] = a < na ? (+g.axes[a] || 0) : 0;
-        const bytes = new TextEncoder().encode(id.slice(0, 90));
         HEAPU8.fill(0, base + 216, base + 312);
-        HEAPU8.set(bytes.subarray(0, 95), base + 216);
+        HEAPU8.set(e.bytes.subarray(0, 95), base + 216);
     }
     return max;
 });
