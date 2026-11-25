@@ -96,7 +96,9 @@ int host_init(int w, int h)
     a.enableExtensionsByDefault = 0;
     canvas_w = w * hc.scale;
     canvas_h = h * hc.scale;
-    emscripten_set_canvas_element_size("#canvas", canvas_w, canvas_h);
+    /* With sharp scaling (MBR_SMOOTH=2) the page sizes the drawing buffer to the canvas's
+     * device pixels (web/lib/fullscreen.js) and gfx_present scales the frame into it. */
+    if (env_int("MBR_SMOOTH", 0) != 2) emscripten_set_canvas_element_size("#canvas", canvas_w, canvas_h);
     ctx = emscripten_webgl_create_context("#canvas", &a);
     if (ctx <= 0) {
         fprintf(stderr, "cannot create a WebGL2 context on #canvas (error %d)\n", (int)ctx);
@@ -112,7 +114,14 @@ void host_swap(void) {}             /* the browser shows the canvas when the was
 void host_poll(void) {}             /* DOM events arrive while suspended and write `keys` directly */
 int host_quit_requested(void) { return quit_req; }
 const uint8_t *host_keys(void) { return keys; }
-void host_drawable_size(int *w, int *h) { *w = canvas_w; *h = canvas_h; }
+void host_drawable_size(int *w, int *h)
+{
+    /* the drawing buffer as it is now: the page may resize it at any time (sharp scaling) */
+    if (emscripten_get_canvas_element_size("#canvas", w, h) != EMSCRIPTEN_RESULT_SUCCESS || *w <= 0 || *h <= 0) {
+        *w = canvas_w;
+        *h = canvas_h;
+    }
+}
 double host_now(void) { return emscripten_get_now() * 1e-3; }
 void host_shutdown(void) {}
 

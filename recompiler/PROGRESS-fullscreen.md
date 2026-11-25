@@ -120,8 +120,9 @@ The guest's state never depends on what the host does with its window.
 
 **Host (`host_display.c`, `web/lib/fullscreen.js`).**
 - **Scaling.**
-  - Natively, `gfx_present` takes its rectangle from `host_present_rect`: aspect-fit by default, `MBR_INTEGER_SCALE=1` for whole multiples, `MBR_SMOOTH=1` for bilinear.
-  - In the browser the canvas keeps its 640×480 drawing buffer and CSS scales it: `image-rendering: pixelated`, or `?smooth=1`. `?integer=1` gives whole multiples of device pixels, in the windowed fit layout and in fullscreen.
+  - Natively, `gfx_present` takes its rectangle from `host_present_rect`: aspect-fit by default, `MBR_INTEGER_SCALE=1` for whole multiples, `MBR_SMOOTH=1` for bilinear, `MBR_SMOOTH=2` for sharp bilinear.
+  - In the browser the default is sharp bilinear (`?scaling=sharp`, `MBR_SMOOTH=2`): the page gives the canvas a drawing buffer of its device-pixel size and `gfx_present` scales into it (nearest to the next whole multiple into a renderbuffer, then bilinear). With `?scaling=pixels` or `?smooth=1` the canvas keeps a 640×480 buffer that CSS scales (`image-rendering: pixelated`, or bilinear). `?integer=1` gives whole multiples of device pixels, in the windowed fit layout and in fullscreen.
+  - Sharp bilinear was checked in the built-in browser (Chrome 156, Apple M2, devicePixelRatio 2): at a 981×736 canvas (×3.07) the five captures of a seeded run (title, menus, a VS COM match) match a nearest ×4 then bilinear model of the 640×480 frames within 1 level per channel, and so do the Asyncify build's at 1100×826 (×1.72: a ×2 prescale shrunk); the buffer followed a resize to 1420×1066 exactly; `integer=1` gave a 1280×960 buffer (the plain nearest path). Unattended captures with the default (`pixels`) were byte-identical to the build before, in both builds. Frame rate was the same in both modes in every paired load (the hidden pane caps it at 30 fps, and sometimes throttles both to ~3). Not tried: fullscreen, Firefox, Safari (no `device-pixel-content-box`: the CSS-size fallback), and `MBR_SMOOTH=2` natively.
 - **The key is Alt+Enter** (Option+Enter on a Mac keyboard).
   - Browsers reserve F11. Esc leaves fullscreen.
   - Alt combinations already never reach the game's key table in the page.
@@ -241,7 +242,7 @@ All pass with `integer=1`, with the default, and with `smooth=1`.
 - `menu_explore.txt` (2,850 frames: menus, replay browser, character select) runs in 16- and 32-bit full-screen mode with `frames.log` identical to windowed.
 
 **What was not automated, and what to try by hand.** A browser will not enter fullscreen without a real gesture. The Claude app's browser pane never grants it, and headless Chrome needs emulated focus, so these need a person:
-1. In Chrome, open `play.html`, click "Full screen (Alt+Enter)" or press Alt+Enter, and check the picture fills the screen at 4:3 with sharp pixels. Repeat with `?smooth=1` and `?integer=1`.
+1. In Chrome, open `play.html`, click "Full screen (Alt+Enter)" or press Alt+Enter, and check the picture fills the screen at 4:3 with even, crisp pixels (sharp bilinear). Repeat with `?scaling=pixels`, `?smooth=1` and `?integer=1`.
 2. In fullscreen, in Training Mode, press Escape briefly: the Practice Menu should open (Esc is the page's Pause key), and fullscreen should stay. Then hold Escape: fullscreen should end.
 3. In Firefox and Safari, Escape leaves fullscreen at once. Check that no key stays stuck afterwards.
 4. Switch tabs while fullscreen and come back: the game should have paused, not quit.

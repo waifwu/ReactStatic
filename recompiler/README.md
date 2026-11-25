@@ -138,7 +138,7 @@ The game's own full-screen mode and host fullscreen. Findings, design and measur
 | `MBR_DITHER` | `1` | `0`: no dither on 16-bit targets |
 | `MBR_HOST_FULLSCREEN` | `1` | native: `1` the window follows the game's mode; `0` only Alt+Enter; `2` start fullscreen |
 | `MBR_INTEGER_SCALE` | `0` | native: `1` scales by whole multiples only |
-| `MBR_SMOOTH` | `0` | native: `1` bilinear scaling instead of nearest |
+| `MBR_SMOOTH` | `0` | `1` bilinear scaling instead of nearest; `2` sharp bilinear (nearest to the next whole multiple, then bilinear: even pixels at any size). In the browser `2` also means the page sizes the canvas's drawing buffer (the game page's default) |
 
 ## Opening movie
 
@@ -185,7 +185,7 @@ node ../web/tools/serve.mjs
 It serves `web/` at `http://localhost:8642/` and maps `/build/` to `recompiler/out/web/`. Import your files once on the import page (`/`, see [`../web/README.md`](../web/README.md)), then open `http://localhost:8642/play.html`.
 
 - The page loads the JSPI build when the browser has JSPI and the Asyncify build otherwise (`?mode=jspi|asyncify` forces one). It says so plainly when the files have not been imported or the build is missing.
-- Keys are the game's defaults by physical key position: Player 1 arrows and `N M , . J K L` (`N` confirms). The canvas is 640x480, scaled to the window with sharp pixels (`?scale=2` for a fixed size, `?smooth=1` for bilinear).
+- Keys are the game's defaults by physical key position: Player 1 arrows and `N M , . J K L` (`N` confirms). The picture is 640x480, scaled to the window with sharp bilinear: the canvas has a buffer in device pixels and the runtime scales into it (`?scale=2` for a fixed size, `?scaling=pixels` for a 640x480 canvas with nearest CSS scaling, `?smooth=1` for bilinear).
 - Files the game writes (`cfg.cfg`, `app.cfg`, `_Path.dat`, `Debug.txt`, replays) go to the import module's user area (`mbr/user/ReACT/` in OPFS). The imported files are never modified.
 - **Sound** plays once you click or press a key in the page (browsers start audio only after a gesture); until then a button in the bar says so. The game runs meanwhile; nothing it does depends on when audio starts. `?sound=0` turns sound off, `?mute=1` mutes it while the output still runs, `?audioLatency=MS` sets how far the audio plays behind the game (default 40). It goes from the game's mixer on the main thread to an AudioWorklet by message, so no cross-origin isolation is needed. Controllers and remapping: see [Controllers](#controllers).
 - OPFS belongs to the origin, port included: import and play on the same host and port.

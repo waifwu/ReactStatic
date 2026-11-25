@@ -86,7 +86,7 @@ function readForm() {
     textures,
     evasion: $('evasion').checked,
     host: normalizeHostSettings({
-      scale: $('scale').value, smooth: $('smooth').checked, sound: $('sound').checked,
+      scale: $('scale').value, scaling: $('scaling').value, sound: $('sound').checked,
       volume: Number($('volume').value) / 100, audioLatency: Number($('audioLatency').value), gameSpeed: Number($('gameSpeed').value),
       screenMode: radio('screenMode'),
     }),
@@ -101,7 +101,7 @@ function writeForm(s) {
   if (s.host) {
     const h = { ...readForm().host, ...s.host };
     $('scale').value = h.scale;
-    $('smooth').checked = h.smooth;
+    $('scaling').value = h.scaling;
     $('sound').checked = h.sound;
     $('volume').value = String(Math.round(h.volume * 100));
     $('volume-out').textContent = `${Math.round(h.volume * 100)} %`;

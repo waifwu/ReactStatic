@@ -110,7 +110,7 @@
 <section aria-labelledby="host-h">
   <h2 id="host-h">This browser</h2>
   <p class="help">Settings of the browser port that the original had no equivalent for. They are kept in this browser,
-  apart from the game's files. The game page's URL parameters (<code>?scale=</code>, <code>?smooth=</code>,
+  apart from the game's files. The game page's URL parameters (<code>?scale=</code>, <code>?scaling=</code>, <code>?smooth=</code>,
   <code>?sound=</code>, <code>?audioLatency=</code>) still override them.</p>
   <div class="grid">
     <label for="scale">Picture size</label>
@@ -121,8 +121,12 @@
       <option value="3">1920 × 1440</option>
       <option value="4">2560 × 1920</option>
     </select>
-    <label for="smooth">Scaling</label>
-    <span><label class="check"><input type="checkbox" id="smooth"> Smooth (bilinear) instead of sharp pixels</label></span>
+    <label for="scaling">Scaling</label>
+    <select id="scaling">
+      <option value="sharp">Sharp bilinear: even, crisp pixels at any size</option>
+      <option value="pixels">Sharp pixels (nearest neighbour; uneven unless the size is a whole multiple)</option>
+      <option value="smooth">Smooth (bilinear)</option>
+    </select>
     <label for="sound">Sound</label>
     <span><label class="check"><input type="checkbox" id="sound"> Sound on</label></span>
     <label for="volume">Volume</label>
