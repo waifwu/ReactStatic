@@ -147,6 +147,43 @@ for (const mode of ['async', 'sync']) {
   });
 }
 
+test('read-ahead: sequential reads take the next blocks in the same fetch; random reads do not; contents unchanged', async () => {
+  const { root, set } = await makeRoot();
+  const p01 = bytesOf(set, '01.p');
+  const run = async (readAhead, offsets, size) => {
+    const fs = await mountGameFs({ rootHandle: root, mode: 'async', manifest: set.manifest, blockSize: 256, cacheBytes: 4096, readAhead, autoFlushMs: null });
+    let slices = 0;
+    for (const g of fs.game.values()) { const f = g.file; const s0 = f.slice.bind(f); f.slice = (...a) => { slices++; return s0(...a); }; }
+    for (const o of offsets) assert.deepEqual(await fs.readAt('01.p', o, size), p01.subarray(o, o + size));
+    const stats = { ...fs.cache.stats, slices };
+    await fs.unmount();
+    return stats;
+  };
+  const seq = Array.from({ length: 40 }, (_, i) => i * 100); // 0..3900 in 100-byte steps: 16 blocks of 256
+  const off = await run(0, seq, 100), on = await run(1024, seq, 100);
+  assert.ok(on.readAhead > 0, 'no read-ahead on sequential reads');
+  assert.ok(on.slices < off.slices, `read-ahead did not save fetches (${on.slices} vs ${off.slices})`);
+  const random = [3000, 200, 2600, 900, 3500, 50];
+  const r = await run(1024, random, 100);
+  assert.equal(r.readAhead || 0, 0, 'read-ahead on reads that do not follow on');
+});
+
+test('read-ahead never evicts the blocks a read is copying out (tiny cache)', async () => {
+  const { root, set } = await makeRoot();
+  const p01 = bytesOf(set, '01.p');
+  // 4 blocks of 256: a read of up to 2 blocks is cached (shouldBypass above 2), read-ahead capped at 1
+  const fs = await mountGameFs({ rootHandle: root, mode: 'async', manifest: set.manifest, blockSize: 256, cacheBytes: 1024, readAhead: 4096, autoFlushMs: null });
+  assert.equal(fs.readAheadBlocks, 1);
+  let pos = 10;
+  for (let i = 0; i < 60 && pos < p01.length; i++) {
+    const n = 100 + ((i * 137) % 400); // 100..499 bytes: one or two blocks
+    assert.deepEqual(await fs.readAt('01.p', pos, n), p01.subarray(pos, pos + n));
+    pos += n;
+  }
+  assert.ok(fs.cache.stats.readAhead > 0);
+  await fs.unmount();
+});
+
 test('a file without a completion record is invisible; requireComplete reports it', async () => {
   const { root, set } = await makeRoot({ partial: ['02.p'] });
   await assert.rejects(mountGameFs({ rootHandle: root, manifest: set.manifest }), (e) => e instanceof VfsError && /ReACT\/02\.p/.test(e.message));

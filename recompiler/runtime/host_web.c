@@ -125,8 +125,26 @@ void host_drawable_size(int *w, int *h)
 double host_now(void) { return emscripten_get_now() * 1e-3; }
 void host_shutdown(void) {}
 
+/* A real-time wait while every fiber waits (hle_thread.c clock_wait_until: a guest Sleep or
+ * timed wait; with sound on, in pieces of at most 4 ms that keep the mix fed). setTimeout is
+ * held to at least 4 ms once timers nest five deep (HTML), which a run of short waits always
+ * reaches, and it truncates its delay to whole milliseconds. Measured in Story Mode's scene
+ * loads: 11-12 waits of under 1 ms each took 23-28 ms in all instead of about 10, a lost frame
+ * per load. A wait under 4 ms therefore takes turns of the event loop through a MessageChannel
+ * (not clamped; input, sound and rendering still run between turns) until its time is up. */
 MBR_ASYNC_JS(void, js_host_sleep, (double ms), {
-    await new Promise((resolve) => setTimeout(resolve, ms));
+    if (ms >= 4) {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        return;
+    }
+    const end = performance.now() + ms;
+    const ch = Module.mbrYieldChannel || (Module.mbrYieldChannel = new MessageChannel());
+    do {
+        await new Promise((resolve) => {
+            ch.port1.onmessage = () => resolve();
+            ch.port2.postMessage(0);
+        });
+    } while (performance.now() < end);
 });
 
 void host_sleep(double s)
