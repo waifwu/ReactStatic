@@ -154,6 +154,8 @@ typedef struct { int mag, min, u, v; GLuint s; } Sampler;
 static Sampler samplers[64];
 static int n_samplers;
 
+static void blt_init(void);
+
 int gfx_init(void)
 {
     snprintf(renderer_name, sizeof renderer_name, "%s / %s", (const char *)glGetString(GL_RENDERER),
@@ -213,6 +215,7 @@ int gfx_init(void)
     glDisable(GL_CULL_FACE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    blt_init();
     GLenum err = glGetError();
     if (err) fprintf(stderr, "gfx_init: GL error %04x\n", err);
     return err ? -1 : 0;
@@ -629,6 +632,72 @@ void gfx_present(int rt)
     glBlitFramebuffer(0, 0, t->w, t->h, x, y + h, x + w, y, GL_COLOR_BUFFER_BIT, mode ? GL_LINEAR : GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
+
+/* ------------------------------------------------------------------ keyed copies */
+/* A DirectDraw Blt from a surface held on the CPU into a render target, done on the GPU
+ * (hle_ddraw.c, blt_on_gpu). The source comes as an RGBA8 texture whose alpha says which
+ * texels to copy (255) and which the colour key skips (0). The copy goes texel for texel
+ * (texelFetch at the destination pixel plus an offset: no filtering, no blending), and the
+ * copied pixels get alpha 1, like everything else in an X8R8G8B8 target. It replaces reading
+ * the whole target back, copying on the CPU and uploading it again. */
+static const char *BLT_FS =
+    "precision highp float; precision highp int;\n"
+    "uniform highp sampler2D u_src;\n"
+    "uniform ivec2 u_off;\n" /* source texel = destination pixel + u_off (both rows top-down) */
+    "out vec4 o_color;\n"
+    "void main() {\n"
+    "  vec4 c = texelFetch(u_src, ivec2(gl_FragCoord.xy) + u_off, 0);\n"
+    "  if (c.a < 0.5) discard;\n"
+    "  o_color = vec4(c.rgb, 1.0);\n"
+    "}\n";
+static GLuint blt_prog, blt_vao;
+static GLint blt_u_off;
+static unsigned long n_blts;
+
+/* Made at start-up (gfx_init), not at the first copy. */
+static void blt_init(void)
+{
+    GLuint vs = compile(GL_VERTEX_SHADER, UP_VS), fs = compile(GL_FRAGMENT_SHADER, BLT_FS);
+    blt_prog = glCreateProgram();
+    glAttachShader(blt_prog, vs);
+    glAttachShader(blt_prog, fs);
+    glLinkProgram(blt_prog);
+    GLint ok = 0;
+    glGetProgramiv(blt_prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[4096];
+        glGetProgramInfoLog(blt_prog, sizeof log, NULL, log);
+        fprintf(stderr, "copy program link failed:\n%s\n", log);
+        exit(1);
+    }
+    glUseProgram(blt_prog);
+    glUniform1i(glGetUniformLocation(blt_prog, "u_src"), 0);
+    blt_u_off = glGetUniformLocation(blt_prog, "u_off");
+    glGenVertexArrays(1, &blt_vao); /* no arrays: the vertices come from gl_VertexID */
+}
+
+void gfx_target_blit_keyed(int rt, int tex, int sx, int sy, int dx, int dy, int w, int h)
+{
+    Target *t = &rts[rt];
+    if (!blt_prog) blt_init();
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glViewport(0, 0, t->w, t->h);
+    glUseProgram(blt_prog);
+    glBindVertexArray(blt_vao);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, textures[tex]);
+    glBindSampler(0, 0);
+    glUniform2i(blt_u_off, sx - dx, sy - dy);
+    glDisable(GL_BLEND);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(dx, dy, w, h); /* rows are stored top-down, so D3D y == GL row */
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_SCISSOR_TEST);
+    n_blts++;
+}
+
+unsigned long gfx_blit_count(void) { return n_blts; }
 
 void gfx_stats(unsigned long *d, unsigned long *tr, unsigned long *u)
 {

@@ -57,5 +57,9 @@ void gfx_target_clear(int rt, int x0, int y0, int x1, int y1, uint32_t argb);
 void gfx_target_read(int rt, uint8_t *rgba);          /* w*h*4, top row first */
 void gfx_target_write(int rt, const uint8_t *rgba);
 void gfx_draw(int rt, const GfxState *s, int prim, const GfxVertex *v, int nv, const uint16_t *idx, int ni);
+/* Copy w x h texels of an RGBA8 texture (top row first) from (sx, sy) to (dx, dy) of a render
+ * target, skipping texels whose alpha is 0; copied pixels get alpha 1 (a colour-keyed Blt). */
+void gfx_target_blit_keyed(int rt, int tex, int sx, int sy, int dx, int dy, int w, int h);
+unsigned long gfx_blit_count(void);
 void gfx_present(int rt);           /* scale the target into the host window; the host swaps */
 void gfx_stats(unsigned long *draws, unsigned long *tris, unsigned long *uploads);

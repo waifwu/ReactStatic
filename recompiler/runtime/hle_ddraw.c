@@ -127,6 +127,11 @@ typedef struct Surf {
     uint32_t back_obj;            /* its interface; the chain's own reference */
     int front;                    /* flip chain: the front buffer (back buffer only) */
     int disp_fmt;                 /* in the display's format (primary, back buffer, no DDSD_PIXELFORMAT) */
+    uint32_t ver;                 /* changes whenever the CPU copy may have changed */
+    int blt_tex;                  /* the CPU copy as a keyed copy source (blt_on_gpu), or 0 */
+    uint32_t blt_ver;             /* ... made from this version of the CPU copy */
+    int blt_keyed;                /* ... with this colour key (or none) */
+    uint32_t blt_lo, blt_hi;
 } Surf;
 #define MAX_SURF 8192
 static Surf surfs[MAX_SURF];
@@ -156,6 +161,7 @@ static void surf_alloc_mem(Surf *s)
     if (s->disp_fmt && n < (uint32_t)s->w * 4u * (uint32_t)s->h) n = (uint32_t)s->w * 4u * (uint32_t)s->h;
     s->mem = hle_heap_alloc(n, 1);
     if (!s->mem) hle_stop("guest heap exhausted (surface memory)");
+    s->ver++;
 }
 
 static void surf_free(int i)
@@ -173,6 +179,7 @@ static void surf_free(int i)
     }
     if (s->mem) hle_heap_free(s->mem);
     if (s->tex) gfx_texture_free(s->tex);
+    if (s->blt_tex) gfx_texture_free(s->blt_tex);
     /* render targets are few and kept (the gfx layer does not recycle them) */
     s->live = 0;
     n_surf_freed++;
@@ -289,6 +296,7 @@ static void surf_sync_cpu(Surf *s)
         gfx_target_read(s->rt, px);
         surf_from_rgba(s, px);
         s->gpu_dirty = 0;
+        s->ver++;
     }
 }
 
@@ -312,7 +320,7 @@ static void surf_make_target(Surf *s)
     if (s->rt) return;
     /* a 16-bit surface (the back buffer of a 16-bit display mode) renders at 16-bit precision */
     s->rt = gfx_target_new_fmt(s->w, s->h, s->pf == PF_RGB565 ? GFX_FMT_RGB565 : s->pf == PF_XRGB1555 ? GFX_FMT_RGB555 : GFX_FMT_RGBA8);
-    if (s->mem) s->cpu_dirty = 1; /* carry over whatever the CPU copy holds */
+    if (s->mem) { s->cpu_dirty = 1; s->ver++; } /* carry over whatever the CPU copy holds */
     surf_sync_gpu(s);
 }
 
@@ -431,6 +439,7 @@ static uint32_t dds_Unlock(HleCtx *c)
     if (!s->locks) return DDERR_NOTLOCKED;
     s->locks--;
     s->cpu_dirty = 1; /* conservatively: DDLOCK_READONLY is not tracked per lock */
+    s->ver++;
     return DD_OK;
 }
 
@@ -543,6 +552,59 @@ static void read_rect(uint32_t r, Surf *s, int *x0, int *y0, int *x1, int *y1)
     if (*y1 > s->h) *y1 = s->h;
 }
 
+/* A same-size copy from an X8R8G8B8 surface held on the CPU into an X8R8G8B8 render target, done
+ * on the GPU. Story Mode copies its text layer onto the back buffer this way every frame; the
+ * CPU path below would read the whole target back (which waits for the GPU), copy it, convert
+ * it and upload it again: 85% of an unpaced Story run's main-thread time in the browser. The
+ * source goes up as a texture whose alpha marks the pixels the colour key skips, tested on the
+ * raw values exactly as the CPU loop tests them, and is made again only when the surface's
+ * content (ver) or its key changes. Stretched copies, other formats, 16-bit targets and render
+ * targets as sources stay on the CPU path. MBR_BLT_CPU=1 sends every copy there. */
+static unsigned long n_gpu_blts;
+
+static int blt_on_gpu(int si, int di, uint32_t srect, uint32_t drect, uint32_t flags)
+{
+    static int cpu_only = -1;
+    if (cpu_only < 0) {
+        const char *v = getenv("MBR_BLT_CPU");
+        cpu_only = v && *v == '1';
+    }
+    Surf *s = &surfs[si], *d = &surfs[di];
+    if (cpu_only || si == di || !d->rt || s->rt || s->pf != PF_XRGB8888 || d->pf != PF_XRGB8888) return 0;
+    int x0, y0, x1, y1, sx0, sy0, sx1, sy1;
+    read_rect(drect, d, &x0, &y0, &x1, &y1);
+    read_rect(srect, s, &sx0, &sy0, &sx1, &sy1);
+    int w = x1 - x0, h = y1 - y0;
+    if (w <= 0 || h <= 0 || sx1 - sx0 != w || sy1 - sy0 != h) return 0;
+    int key = (flags & 0x8000) && s->has_ck; /* DDBLT_KEYSRC */
+    surf_alloc_mem(s);
+    if (!s->blt_tex || s->blt_ver != s->ver || s->blt_keyed != key || (key && (s->blt_lo != s->ck_lo || s->blt_hi != s->ck_hi))) {
+        uint8_t *px = scratch((size_t)s->w * (size_t)s->h * 4);
+        for (int y = 0; y < s->h; y++) {
+            const uint8_t *row = (const uint8_t *)G2H(s->mem + s->pitch * (uint32_t)y);
+            uint8_t *o = px + (size_t)y * (size_t)s->w * 4;
+            for (int x = 0; x < s->w; x++) {
+                uint32_t v;
+                memcpy(&v, row + 4 * x, 4);
+                uint32_t a = key && v >= s->ck_lo && v <= s->ck_hi ? 0 : 0xFF000000u;
+                uint32_t rgba = (v & 0x0000FF00u) | ((v >> 16) & 0xFFu) | ((v & 0xFFu) << 16) | a;
+                memcpy(o + 4 * x, &rgba, 4);
+            }
+        }
+        if (!s->blt_tex) s->blt_tex = gfx_texture_new();
+        gfx_texture_upload(s->blt_tex, s->w, s->h, px);
+        s->blt_ver = s->ver;
+        s->blt_keyed = key;
+        s->blt_lo = s->ck_lo;
+        s->blt_hi = s->ck_hi;
+    }
+    if (d->cpu_dirty) surf_sync_gpu(d);
+    gfx_target_blit_keyed(d->rt, s->blt_tex, sx0, sy0, x0, y0, w, h);
+    d->gpu_dirty = 1;
+    n_gpu_blts++;
+    return 1;
+}
+
 static uint32_t dds_Blt(HleCtx *c)
 {
     int di = surf_of(ARG(0)), si = surf_of(ARG(2));
@@ -561,6 +623,7 @@ static uint32_t dds_Blt(HleCtx *c)
             surf_alloc_mem(d);
             cpu_fill(d, x0, y0, x1, y1, raw);
             d->cpu_dirty = 1;
+            d->ver++;
         }
         return DD_OK;
     }
@@ -570,6 +633,7 @@ static uint32_t dds_Blt(HleCtx *c)
         hle_stop(why);
     }
     if (d->primary) return present_surface(si);
+    if (blt_on_gpu(si, di, srect, drect, flags)) return DD_OK;
     /* surface-to-surface copy on the CPU: nearest-neighbour stretch, same format, optional source key */
     Surf *s = &surfs[si];
     surf_sync_cpu(s);
@@ -592,6 +656,7 @@ static uint32_t dds_Blt(HleCtx *c)
             if (bpp == 4) wr32(da, v); else if (bpp == 2) wr16(da, v); else wr8(da, v);
         }
     d->cpu_dirty = 1;
+    d->ver++;
     return DD_OK;
 }
 
@@ -608,6 +673,8 @@ static uint32_t dds_Flip(HleCtx *c)
     Surf t = *f;
     f->mem = b->mem; f->rt = b->rt; f->tex = b->tex; f->cpu_dirty = b->cpu_dirty; f->gpu_dirty = b->gpu_dirty;
     b->mem = t.mem; b->rt = t.rt; b->tex = t.tex; b->cpu_dirty = t.cpu_dirty; b->gpu_dirty = t.gpu_dirty;
+    f->ver++; /* the memory changed hands: neither keyed copy source still matches */
+    b->ver++;
     return present_surface(fi);
 }
 
@@ -1348,7 +1415,7 @@ static void build_state(GfxState *g)
         int si = dev.tex[s];
         if (si && surfs[si].live) {
             Surf *ts = &surfs[si];
-            if (!ts->tex && !ts->rt) ts->cpu_dirty = 1;
+            if (!ts->tex && !ts->rt) { ts->cpu_dirty = 1; ts->ver++; }
             surf_sync_gpu(ts);
             st->tex = ts->tex;
         }
@@ -1516,8 +1583,8 @@ void hle_gfx_stats(char *out, size_t n)
     gfx_stats(&d, &t, &u);
     int live = 0;
     for (int i = 1; i < MAX_SURF; i++) live += surfs[i].live;
-    snprintf(out, n, "surfaces created %lu, freed %lu, live %d; locks %lu; draws %lu (%lu triangles); texture uploads %lu",
-             n_surf_created, n_surf_freed, live, n_locks, d, t, u);
+    snprintf(out, n, "surfaces created %lu, freed %lu, live %d; locks %lu; draws %lu (%lu triangles); texture uploads %lu; "
+             "keyed copies on the GPU %lu", n_surf_created, n_surf_freed, live, n_locks, d, t, u, n_gpu_blts);
 }
 
 /* ------------------------------------------------------------------ exports */
