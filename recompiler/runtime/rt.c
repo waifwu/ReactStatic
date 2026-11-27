@@ -408,7 +408,6 @@ static double round_rc(double v, int rc)
     }
 }
 
-float fround_f32(double v) { return (float)v; }
 double fround_int(double v) { return round_rc(v, (cpu.fcw >> 10) & 3); }
 
 uint32_t fist16(double v, int trunc_)

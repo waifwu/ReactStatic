@@ -58,6 +58,7 @@ typedef struct Buf {
     int last_stale;
     uint64_t stale_bytes, stale_passes, plays, unlocks;
     double min_margin;          /* seconds between a refill and the cursor reaching it (streaming) */
+    int hold, held, held_loop;  /* snd_hold_buffer: Play waits for the next write (held: Play was called) */
 } Buf;
 
 static Buf bufs[MAX_BUF];
@@ -502,7 +503,7 @@ static uint32_t dsb_GetStatus(HleCtx *c)
 {
     Buf *b = buf_of(ARG(0));
     snd_advance();
-    uint32_t st = b->playing ? (1u | (b->looping ? 4u : 0u)) : 0u;
+    uint32_t st = b->playing ? (1u | (b->looping ? 4u : 0u)) : b->held ? (1u | (b->held_loop ? 4u : 0u)) : 0u;
     if (ARG(1)) wr32(ARG(1), st);
     return DS_OK;
 }
@@ -537,6 +538,8 @@ static void mark_written(Buf *b, uint32_t p, uint32_t n)
         if (b->min_margin < 0 || m < b->min_margin) b->min_margin = m;
     }
 }
+
+static void buf_play(Buf *b, int loop);
 
 static FILE *stream_dump; /* MBR_SOUND_STREAM_DUMP: raw bytes of every streaming-buffer Unlock, in order (debugging) */
 
@@ -573,25 +576,54 @@ static uint32_t dsb_Unlock(HleCtx *c)
         SLOG("%u %lld refill %ld %08x %u+%u cursor %u\n", hle_frame_number(), (long long)mix_pos, (long)(b - bufs), b->where,
              ARG(1) ? ARG(1) - b->mem : 0, ARG(2) + ARG(4), (uint32_t)(b->pos >> 32) * b->align);
     }
+    if (b->hold) { /* the write a held Play was waiting for */
+        b->hold = 0;
+        if (b->held) { b->held = 0; buf_play(b, b->held_loop); }
+    }
     return DS_OK;
 }
 
-static uint32_t dsb_Play(HleCtx *c)
+static void buf_play(Buf *b, int loop)
 {
-    Buf *b = buf_of(ARG(0));
-    uint32_t flags = ARG(3);
     snd_advance();
     if (!b->playing) {
         b->plays++;
         n_play++;
         SLOG("%u %lld play %ld %08x pos %u loop %u vol %d\n", hle_frame_number(), (long long)mix_pos, (long)(b - bufs),
-             b->where, (uint32_t)(b->pos >> 32) * b->align, flags & 1, b->vol);
+             b->where, (uint32_t)(b->pos >> 32) * b->align, loop, b->vol);
     }
     b->playing = 1;
-    b->looping = (flags & DSBPLAY_LOOPING) != 0;
+    b->looping = loop;
     SPEC_DIRTY();
     if (b->fresh) b->cur_block = 0xFFFFFFFFu;
+}
+
+static uint32_t dsb_Play(HleCtx *c)
+{
+    Buf *b = buf_of(ARG(0));
+    int loop = (ARG(3) & DSBPLAY_LOOPING) != 0;
+    if (b->hold && !b->playing) { /* its first data is on the way (hle_fast.c): start with it */
+        b->held = 1;
+        b->held_loop = loop;
+        return DS_OK;
+    }
+    buf_play(b, loop);
     return DS_OK;
+}
+
+/* A streaming buffer whose first data another thread is about to write: a Play before that
+ * write takes effect with the write (dsb_Unlock), so the track starts at its first sample
+ * instead of playing the empty buffer meanwhile. To the game the buffer is playing from
+ * the call on (GetStatus). Returns 0 if obj is not such a buffer. */
+int snd_hold_buffer(uint32_t obj)
+{
+    for (int i = 0; i < nbufs; i++)
+        if (bufs[i].used && bufs[i].obj == obj && !bufs[i].primary && !bufs[i].playing) {
+            bufs[i].hold = 1;
+            bufs[i].held = 0;
+            return 1;
+        }
+    return 0;
 }
 
 static uint32_t dsb_SetCurrentPosition(HleCtx *c)
@@ -639,6 +671,8 @@ static uint32_t dsb_Stop(HleCtx *c)
              (uint32_t)(b->pos >> 32) * b->align);
     }
     b->playing = 0;
+    b->hold = b->held = 0;
+    hle_fast_buffer_stopped(b->obj);
     SPEC_DIRTY();
     fire_stop(b); /* as Wine: every Stop signals the DSBPN_OFFSETSTOP events */
     return DS_OK;

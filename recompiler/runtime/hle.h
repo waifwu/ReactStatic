@@ -74,6 +74,11 @@ uint32_t hle_alloc(uint32_t size);            /* zeroed, 16-aligned, HLE data re
 uint32_t hle_heap_alloc(uint32_t size, int zero); /* guest heap (same allocator as HeapAlloc), 8-aligned */
 void hle_heap_free(uint32_t p);
 void hle_heap_report(FILE *f);
+void hle_views_frame(void);          /* file views that fill in the background (hle_kernel32.c) */
+void hle_views_report(FILE *f);
+int hle_fast(uint32_t addr);          /* hand-written twins of hot guest routines (hle_fast.c) */
+void hle_fast_report(FILE *f);
+int hle_fast_abandon(uint32_t entry, uint32_t param); /* a joined thread that may end where it sleeps */
 uint32_t hle_strdup(const char *s);
 const char *gstr(uint32_t a);                 /* host view of a guest C string ("" for NULL) */
 void gput_str(uint32_t dst, const char *s, uint32_t max); /* copy with truncation, NUL-terminated */

@@ -4,7 +4,9 @@
  * as well as its own guest stack, CPU state (registers, x87), TEB (fs:[0] SEH chain)
  * and last-error value. Exactly one fiber runs at a time; switches happen only at
  * Sleep, WaitForSingleObject/WaitForMultipleObjects, ExitThread, thread exit and the
- * frame limiter, so execution is deterministic for a given sequence of wake-ups.
+ * frame limiter, so execution is deterministic for a given sequence of wake-ups. In
+ * real-time runs a background thread is also given back to the main thread when its time
+ * slice is up ("time slices" below); unattended runs on the virtual clock are not.
  *
  * The switch itself has three backends behind fiber_prepare/fiber_switch (below):
  *   native          ucontext (makecontext/swapcontext), one mmap'd host stack per fiber;
@@ -82,6 +84,7 @@ typedef struct Thr {
 } Thr;
 
 static Thr thr[MAX_THREADS] = { [0] = { .state = T_READY } }; /* fiber 0 is the main thread */
+static int hurried; /* thr_hurry (defined with the time slices) */
 static int n_thr = 1, cur;          /* thread 0 is the main thread */
 static unsigned long n_switches;
 
@@ -302,6 +305,71 @@ static void fiber_switch(int from, int to, int final)
 }
 #endif
 
+/* ------------------------------------------------------------------ time slices
+ * The game loads a battle in a thread of its own (0x414cf0: archives read and unpacked,
+ * a few hundred surfaces created and filled) while the main thread animates the loading
+ * screen. On Windows the two run at the same time. As fibers that only switch where the
+ * loader itself sleeps, each of the loader's steps ran in one piece inside one frame of the
+ * main thread: frames of 25-130 ms, a loading screen that stood still, and in the browser
+ * every download the loader waited for stopped the picture as well.
+ *
+ * So in real-time runs a background thread of normal priority runs in slices. The frame
+ * limiter hands over with the time the frame has left (thr_yield_until), and at the end of
+ * a system call after that time (hle_invoke -> thr_preempt_point; the clock is read every
+ * 8th call) the thread hands back to the main thread, if that can run. To the game this is
+ * a preemption between two of the loader's system calls, which Windows does all the time;
+ * the main thread still runs whole frames between its own yields, and nothing in the HLE
+ * keeps state from one call of the loader's to the next that a frame could disturb (a
+ * locked surface is the loader's own memory until it is drawn). Threads of raised priority
+ * (the sound streams) are short and never cut.
+ *
+ * Not on the virtual clock: unattended runs keep their exact timeline (the loader makes
+ * the same progress per frame as before) and so stay comparable with the reference.
+ * MBR_THREAD_SLICE=0 turns the slices off. MBR_THREAD_SLICE_CALLS=N is for tests: on either
+ * clock, hand back after every N system calls instead of by time, which exercises every
+ * interleaving the slices can produce, repeatably. MBR_THREAD_GAPS=1 measures the longest
+ * stretch a background thread ran between two system calls (the least a slice can be). */
+#define SLICE_DEFAULT 0.004         /* a hand-over that names no time (Sleep, a wait) */
+int thr_preempt_armed;
+static int slice_mode = -1;         /* 0 off, 1 by time (real clock), 2 by calls (MBR_THREAD_SLICE_CALLS) */
+static double slice_end;            /* host time at which the running background thread hands back */
+static double slice_next = -1;      /* thr_yield_until's time for the next hand-over; < 0: none given */
+static unsigned slice_calls, slice_calls_left, slice_tick;
+static unsigned long n_preempt;
+static int gaps_on;
+static double gap_last, gap_max;
+static uint32_t gap_fn;
+
+static void slice_init(void)
+{
+    if (slice_mode >= 0) return;
+    clock_init();
+    const char *s = getenv("MBR_THREAD_SLICE"), *n = getenv("MBR_THREAD_SLICE_CALLS"), *g = getenv("MBR_THREAD_GAPS");
+    slice_calls = n ? (unsigned)atoi(n) : 0;
+    gaps_on = g && atoi(g);
+    if (s && !atoi(s)) slice_mode = 0;
+    else if (slice_calls) slice_mode = 2;
+    else slice_mode = !clock_virtual;
+}
+
+int thr_slicing(void)
+{
+    slice_init();
+    return slice_mode == 1;
+}
+
+int thr_slices_on(void)
+{
+    slice_init();
+    return slice_mode > 0;
+}
+
+int thr_in_background(void)
+{
+    slice_init();
+    return slice_mode == 1 && cur != 0;
+}
+
 static void switch_to(int n, int final)
 {
     if (n == cur) return;
@@ -314,6 +382,14 @@ static void switch_to(int n, int final)
     g_last_error = b->last_error;
     b->switches_in++;
     n_switches++;
+    slice_init();
+    if (from == 0) { /* the main thread hands over: a new slice */
+        slice_end = slice_next >= 0 ? slice_next : slice_mode == 1 ? host_now() + SLICE_DEFAULT : 0;
+        slice_next = -1;
+        slice_calls_left = slice_calls;
+    }
+    thr_preempt_armed = n != 0 && (slice_mode > 0 || gaps_on);
+    gap_last = 0;
     fiber_switch(from, n, final);
 }
 
@@ -413,6 +489,64 @@ void thr_yield(void)
     if (i >= 0) switch_to(i, 0);
 }
 
+void thr_yield_until(double host_time)
+{
+    if (n_thr == 1) return;
+    slice_next = host_time;
+    thr_yield();
+    slice_next = -1;
+}
+
+void thr_yield_raised(void)
+{
+    if (n_thr == 1) return;
+    snd_advance();
+    double now = clock_peek();
+    for (int k = 1; k < n_thr; k++) {
+        int i = (cur + k) % n_thr;
+        if (thr[i].prio > 0 && runnable(i, now)) { switch_to(i, 0); return; }
+    }
+}
+
+/* The end of a system call made by a background thread (see "time slices"). */
+void thr_preempt_point(void)
+{
+    if (cur == 0) return;
+    if (gaps_on) {
+        double now = host_now();
+        if (gap_last > 0 && now - gap_last > gap_max) { gap_max = now - gap_last; gap_fn = cpu.cur_fn; }
+        gap_last = now;
+    }
+    if (thr[cur].prio > 0) return;
+    if (slice_mode == 2) {
+        if (slice_calls_left > 1) { slice_calls_left--; return; }
+        slice_calls_left = slice_calls;
+    } else if (slice_mode == 1) {
+        if (++slice_tick & 7) return;
+        if (host_now() < slice_end) return;
+    } else {
+        return;
+    }
+    if (!runnable(0, clock_peek())) return; /* the main thread sleeps or waits for this one: go on */
+    n_preempt++;
+    switch_to(0, 0);
+    gap_last = 0;
+}
+
+/* The same question inside one long system call (a large read, hle_file_web.c), where the
+ * clock is read every time. */
+void thr_hurry(int thread) { hurried = thread; }
+
+void thr_slice_check(void)
+{
+    if (cur == 0 || slice_mode != 1 || (thr[cur].prio > 0 && cur != hurried)) return; /* hurried: 0 = none (never the main thread) */
+    if (host_now() < slice_end) return;
+    if (!runnable(0, clock_peek())) return;
+    n_preempt++;
+    switch_to(0, 0);
+    gap_last = 0;
+}
+
 static void trampoline(void)
 {
     Thr *t = &thr[cur];
@@ -476,7 +610,27 @@ void thr_exit(uint32_t code)
     hle_stop("finished thread resumed");
 }
 
-void thr_sleep(uint32_t ms)
+/* The main thread is waiting, without a time limit, for the running thread to end. The game
+ * does that to its music stream whenever the music changes (0x41b3c0, at the start of every
+ * battle load among others), and the stream only looks at its stop event between refills. A
+ * refill decodes 64 MP3 frames with a Sleep(4) after each, so about one time in three the
+ * stream is in the middle of one, and the main thread, the picture with it, stood still for
+ * the sleeps that were left: up to a quarter of a second, 130 ms in the benchmark match.
+ * Those sleeps are the stream being polite to a main thread that is, just then, waiting for
+ * nothing else. So in real-time runs a joined thread's sleeps do not wait (JOIN_SLEEPS of
+ * them at most per join, in case a thread polls for something only time brings). */
+#define JOIN_SLEEPS 256
+static int join_sleeps;
+static unsigned long n_abandoned;
+
+static int joined_by_main(void)
+{
+    /* in the MBR_THREAD_SLICE_CALLS test as well, so that unattended checks cover it */
+    return cur != 0 && slice_mode > 0 && thr[0].state == T_WAIT && thr[0].wait_thr == cur && thr[0].wake < 0;
+}
+
+/* a wait of the runtime's own (for a download, hle_file_web.c): time has to pass, so never skipped */
+void thr_pause(uint32_t ms)
 {
     if (n_thr == 1) {
         clock_wait_until(clock_peek() + ms / 1000.0);
@@ -487,6 +641,20 @@ void thr_sleep(uint32_t ms)
     t->wake = clock_peek() + ms / 1000.0;
     schedule();
     t->state = T_READY;
+}
+
+void thr_sleep(uint32_t ms)
+{
+    if (ms && cur != 0 && cur == hurried) {
+        thr_slice_check();
+        return;
+    }
+    if (n_thr > 1 && ms && joined_by_main() && join_sleeps < JOIN_SLEEPS) {
+        join_sleeps++;
+        thr_yield(); /* any other thread that is ready */
+        return;
+    }
+    thr_pause(ms);
 }
 
 /* IDirectDraw::WaitForVerticalBlank. On the real-time clock: block until the next 1/60 s
@@ -546,6 +714,21 @@ uint32_t thr_wait(int target, uint32_t timeout_ms)
     if (thr[target].state == T_DONE || thr[target].state == T_FREE) return 0;
     if (timeout_ms == 0) return 0x102;
     Thr *t = &thr[cur];
+    if (cur == 0) join_sleeps = 0;
+    /* A thread whose remaining work nobody needs once it is joined (hle_fast.c: the music
+     * stream in the middle of a refill, when the game stops the music) ends here instead:
+     * it is parked in a Sleep or at the end of a time slice, between two MP3 frames, and is
+     * simply never resumed. Its slot, stacks and guest stack are reused as after any exit. */
+    if (cur == 0 && slice_mode > 0 && timeout_ms == 0xFFFFFFFFu &&
+        (thr[target].state == T_SLEEP || thr[target].state == T_READY) &&
+        hle_fast_abandon(thr[target].entry, thr[target].param)) {
+        thr[target].exit_code = 0x63;
+        thr[target].state = T_DONE;
+        if (hurried == target) hurried = 0;
+        n_abandoned++;
+        hle_log("thread %d abandoned in its sleep: the main thread waits for it to end\n", target);
+        return 0;
+    }
     t->state = T_WAIT;
     t->wait_thr = target;
     t->wake = timeout_ms == 0xFFFFFFFFu ? -1 : clock_peek() + timeout_ms / 1000.0;
@@ -589,7 +772,11 @@ void thr_report(FILE *f)
 {
     if (n_thr == 1) return;
     thr_dump_states(f);
-    fprintf(f, "  guest threads: %d created, %lu switches\n", n_thr - 1, n_switches);
+    fprintf(f, "  guest threads: %d created, %lu switches", n_thr - 1, n_switches);
+    if (slice_mode > 0) fprintf(f, ", %lu at the end of a time slice (%s)", n_preempt, slice_mode == 1 ? "by time" : "by calls");
+    if (n_abandoned) fprintf(f, ", %lu joined threads ended in their sleep", n_abandoned);
+    fprintf(f, "\n");
+    if (gaps_on) fprintf(f, "    longest stretch of a background thread between system calls: %.1f ms (in %08x)\n", gap_max * 1e3, gap_fn);
     static const char *st[] = { "free", "ready", "sleeping", "waiting", "finished", "waiting for objects" };
     for (int i = 1; i < n_thr; i++)
         fprintf(f, "    thread %d entry %08x: %s, ran %lu times\n", i, thr[i].entry, st[thr[i].state], thr[i].switches_in);

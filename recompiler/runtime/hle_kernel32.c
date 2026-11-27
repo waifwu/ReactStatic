@@ -7,6 +7,7 @@
 #include "hle_gfx.h"
 #include "hle_file.h"
 #include "hle_sound.h"
+#include "host.h"
 #include "layout.h"
 
 #include <ctype.h>
@@ -367,6 +368,112 @@ static uint32_t k_CreateFileMappingA(HleCtx *c)
     return h;
 }
 
+/* Views that fill behind the game. The streamer maps a whole track at once (up to 4.9 MB,
+ * the battle music of the base game) when the music starts, on the main thread, and then
+ * reads it front to back at the pace of the music. In the browser the copy had to arrive
+ * first: with the data coming from a server the picture stood still for it, two seconds at
+ * 40 Mbit/s as every battle began. So in real-time runs only the head of a large view is
+ * read before MapViewOfFile returns, and the rest arrives in the background, in file order.
+ *
+ * The game must never read a byte that is not there yet. An MP3 stream is at most 320 kbit/s
+ * (40,000 bytes a second) and the streamer decodes at most VIEW_AHEAD seconds beyond what
+ * has played (both halves of its buffer, 3.34 s, when a track starts or loops; a looping
+ * track starts again at the front). A view starts at the 64 KiB boundary before its track
+ * (VIEW_LEAD). So `view_need` bytes are what the game can have touched t seconds after
+ * mapping. Every frame checks that the fill is past that line, and waits for it if not
+ * (hle_views_frame): then the picture stands still as it used to, and the sound is right
+ * either way. (The 65 tracks of 10.p and data00.p are 96 or 128 kbit/s throughout, with no
+ * tag and at most 542 bytes that are not a frame, so the game stays far behind the line.)
+ *
+ * MBR_VIEW_LATE=1 tests that line on any build and clock: a view is read whole, and its
+ * tail is then hidden (zeroed) and given back only as the line moves, the latest a fill may
+ * ever be. A sound capture that equals the one without it shows that the game reads nothing
+ * beyond the line. */
+#define VIEW_HEAD (256u << 10)      /* read before MapViewOfFile returns */
+#define VIEW_MIN (512u << 10)       /* smaller views are read whole, as before */
+#define VIEW_RATE 40000.0           /* bytes a second */
+#define VIEW_AHEAD 4.4              /* seconds: 3.34 s of buffer and a second to spare */
+#define VIEW_LEAD 65536.0           /* bytes of the view before its track; VIEW_LEAD + VIEW_RATE * VIEW_AHEAD <= VIEW_HEAD */
+#define MAX_VIEWS 8
+static struct {
+    uint32_t mem, size, have, off;  /* have: bytes of the view that are in place; off: its place in the file */
+    int fd, ticket;                 /* the fill (browser); ticket 0: the MBR_VIEW_LATE test */
+    uint8_t *late;                  /* MBR_VIEW_LATE: the whole view, to give back from */
+    double t0;
+} views[MAX_VIEWS];
+static int views_n, view_late = -1, view_check = -1;
+static unsigned long view_frames;
+static unsigned long views_filled, views_waited, views_checked, views_wrong;
+
+/* MBR_VIEW_CHECK=1: when a fill has ended, read the view's range once more in one piece and
+ * compare (the fill's descriptor is still open) */
+static void view_verify(int i)
+{
+    if (view_check < 0) { const char *v = getenv("MBR_VIEW_CHECK"); view_check = v && atoi(v); }
+    if (!view_check) return;
+    uint64_t pos;
+    uint32_t tmp = hle_arena_alloc(views[i].size), got = 0;
+    if (hf_seek(views[i].fd, views[i].off, 0, &pos) == 0) got = hf_read(views[i].fd, tmp, views[i].size);
+    int same = got == views[i].size && memcmp(G2H(tmp), G2H(views[i].mem), views[i].size) == 0;
+    hle_arena_free(tmp);
+    views_checked++;
+    if (!same) views_wrong++;
+    fprintf(stderr, "view check: %u bytes at file offset %08x: %s\n", views[i].size, views[i].off, same ? "equal to the file" : "DIFFERENT");
+}
+
+static double view_now(void) { return hle_clock_is_virtual() ? (double)view_frames / 60.0 : host_now(); }
+
+static uint32_t view_need(int i, double now)
+{
+    double need = VIEW_LEAD + VIEW_RATE * (VIEW_AHEAD + (now - views[i].t0));
+    return need >= (double)views[i].size ? views[i].size : (uint32_t)need;
+}
+
+static void view_drop(int i)
+{
+    if (views[i].ticket) { hf_fill_end(views[i].ticket); hf_close(views[i].fd); }
+    free(views[i].late);
+    views[i] = views[--views_n];
+}
+
+/* once a frame (the frame limiter): keep every filling view ahead of the game */
+void hle_views_frame(void)
+{
+    view_frames++;
+    double now = view_now();
+    for (int i = views_n - 1; i >= 0; i--) {
+        uint32_t need = view_need(i, now);
+        if (views[i].late) { /* the test: exactly as late as allowed */
+            if (need > views[i].have) {
+                memcpy(G2H(views[i].mem + views[i].have), views[i].late + views[i].have, need - views[i].have);
+                views[i].have = need;
+            }
+            if (views[i].have == views[i].size) view_drop(i);
+            continue;
+        }
+        int done = 0;
+        uint32_t tail = hf_fill_got(views[i].ticket, &done);
+        if (!done && VIEW_HEAD + tail < need) {
+            views_waited++;
+            hf_fill_wait(views[i].ticket, need - VIEW_HEAD);
+            tail = hf_fill_got(views[i].ticket, &done);
+        }
+        views[i].have = VIEW_HEAD + tail;
+        if (done) {
+            if (views[i].have != views[i].size)
+                hle_log("  view at %08x: only %u of %u bytes arrived\n", views[i].mem, views[i].have, views[i].size);
+            view_verify(i);
+            view_drop(i);
+        }
+    }
+}
+
+void hle_views_report(FILE *f)
+{
+    if (views_filled) fprintf(f, "  file views filled in the background: %lu, waited for %lu times\n", views_filled, views_waited);
+    if (views_checked) fprintf(f, "    checked against the file: %lu, different: %lu\n", views_checked, views_wrong);
+}
+
 static uint32_t k_MapViewOfFile(HleCtx *c)
 {
     Handle *p = handle_get(ARG(0));
@@ -387,16 +494,52 @@ static uint32_t k_MapViewOfFile(HleCtx *c)
     }
     uint32_t mem = hle_arena_alloc(size);
     uint32_t got = 0;
-    if (hf_seek(fd, off, 0, &pos) == 0) got = hf_read(fd, mem, size);
+    if (view_late < 0) { const char *v = getenv("MBR_VIEW_LATE"); view_late = v && atoi(v); }
+    int behind = size >= VIEW_MIN && views_n < MAX_VIEWS && !view_late && thr_slicing();
+    if (hf_seek(fd, off, 0, &pos) == 0) {
+        if (behind) {
+            got = hf_read_only(fd, mem, VIEW_HEAD);
+            int ticket = got == VIEW_HEAD ? hf_fill_begin(fd, mem + VIEW_HEAD, size - VIEW_HEAD) : 0;
+            if (ticket) {
+                views[views_n].mem = mem; views[views_n].size = size; views[views_n].have = VIEW_HEAD;
+                views[views_n].off = off;
+                views[views_n].fd = fd; views[views_n].ticket = ticket; views[views_n].late = NULL;
+                views[views_n].t0 = view_now();
+                views_n++;
+                views_filled++;
+                hle_log("  view of %s: offset %08x, %u bytes at %08x (%u read, the rest in the background)\n", p->gpath, off, size,
+                        mem, got);
+                FTRACE("view\t%s\t%u\t%u\n", p->gpath, off, size);
+                return mem; /* the descriptor stays open until the fill ends (view_drop) */
+            }
+            if (got == VIEW_HEAD) got += hf_read(fd, mem + VIEW_HEAD, size - VIEW_HEAD); /* no fills here: the rest at once */
+        } else {
+            got = hf_read_only(fd, mem, size);
+        }
+    }
     hf_close(fd);
     hle_log("  view of %s: offset %08x, %u bytes at %08x (%u read)\n", p->gpath, off, size, mem, got);
     FTRACE("view\t%s\t%u\t%u\n", p->gpath, off, got);
     if (got != size) { hle_arena_free(mem); SETERR(30); return 0; }
+    if (view_late && size >= VIEW_MIN && views_n < MAX_VIEWS) {
+        uint8_t *copy = malloc(size);
+        if (copy) {
+            memcpy(copy, G2H(mem), size);
+            memset(G2H(mem + VIEW_HEAD), 0, size - VIEW_HEAD);
+            views[views_n].mem = mem; views[views_n].size = size; views[views_n].have = VIEW_HEAD;
+            views[views_n].fd = -1; views[views_n].ticket = 0; views[views_n].late = copy;
+            views[views_n].t0 = view_now();
+            views_n++;
+            views_filled++;
+        }
+    }
     return mem;
 }
 
 static uint32_t k_UnmapViewOfFile(HleCtx *c)
 {
+    for (int i = 0; i < views_n; i++)
+        if (views[i].mem == ARG(0)) { view_drop(i); break; }
     hle_arena_free(ARG(0));
     return 1;
 }
@@ -853,6 +996,12 @@ void hle_event_set(uint32_t h)
 {
     Handle *p = handle_get(h);
     if (p && p->kind == H_EVENT) p->signaled = 1;
+}
+
+void hle_event_reset(uint32_t h)
+{
+    Handle *p = handle_get(h);
+    if (p && p->kind == H_EVENT) p->signaled = 0;
 }
 
 /* signalled state of a waitable handle; with `consume` a satisfied wait also resets an
