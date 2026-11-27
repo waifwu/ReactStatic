@@ -607,12 +607,101 @@ static void dump_target(void)
     free(rgb);
 }
 
+/* ------------------------------------------------------------------ MBR_PROFILE=A-B (native)
+ * Where a long frame's time goes: while the frame number is in A..B a second host thread
+ * signals the main thread 10,000 times a second, the handler notes the program counter it
+ * interrupted, and the stop summary lists the host functions seen most (f_ADDRESS is the
+ * guest function at that address). The time is the function's own, not its callees'. */
+#if !defined(__EMSCRIPTEN__)
+#define _DARWIN_C_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+#define PROF_MAX 200000
+static uintptr_t prof_pc[PROF_MAX];
+static volatile unsigned long prof_n;
+static unsigned prof_a, prof_b;
+static volatile int prof_run;
+static pthread_t prof_main;
+
+static void prof_signal(int sig, siginfo_t *si, void *uc_)
+{
+    (void)sig; (void)si;
+    ucontext_t *uc = uc_;
+    uintptr_t pc = 0;
+#if defined(__aarch64__) && defined(__APPLE__)
+    pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+#elif defined(__x86_64__) && defined(__APPLE__)
+    pc = (uintptr_t)uc->uc_mcontext->__ss.__rip;
+#endif
+    if (prof_n < PROF_MAX) prof_pc[prof_n++] = pc;
+}
+
+static void *prof_thread(void *arg)
+{
+    (void)arg;
+    while (prof_run) {
+        usleep(100);
+        if (frame_no >= prof_a && frame_no <= prof_b) pthread_kill(prof_main, SIGUSR2);
+    }
+    return NULL;
+}
+
+static void prof_start(void)
+{
+    const char *v = getenv("MBR_PROFILE");
+    if (!v || sscanf(v, "%u-%u", &prof_a, &prof_b) != 2) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = prof_signal;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGUSR2, &sa, NULL);
+    prof_main = pthread_self();
+    pthread_t t;
+    prof_run = 1;
+    pthread_create(&t, NULL, prof_thread, NULL);
+}
+
+static void prof_report(FILE *f)
+{
+    if (!prof_run) return;
+    prof_run = 0;
+    static struct { const char *name; unsigned long n; } fn[2048];
+    int nf = 0;
+    for (unsigned long i = 0; i < prof_n; i++) {
+        Dl_info di;
+        const char *name = dladdr((void *)prof_pc[i], &di) && di.dli_sname ? di.dli_sname : "?";
+        int k;
+        for (k = 0; k < nf && fn[k].name != name && strcmp(fn[k].name, name); k++) {}
+        if (k == nf) { if (nf == 2048) continue; fn[nf].name = name; fn[nf].n = 0; nf++; }
+        fn[k].n++;
+    }
+    fprintf(f, "  profile of frames %u-%u: %lu samples\n", prof_a, prof_b, (unsigned long)prof_n);
+    for (int r = 0; r < 28; r++) {
+        int best = -1;
+        for (int k = 0; k < nf; k++)
+            if (fn[k].n && (best < 0 || fn[k].n > fn[best].n)) best = k;
+        if (best < 0) break;
+        fprintf(f, "    %-28s %6lu  %5.1f %%\n", fn[best].name, fn[best].n, 100.0 * (double)fn[best].n / (double)prof_n);
+        fn[best].n = 0;
+    }
+}
+#else
+static void prof_start(void) {}
+static void prof_report(FILE *f) { (void)f; }
+#endif
+
 void hle_frame_report(FILE *f)
 {
+    prof_report(f);
     char s[300];
     hle_gfx_stats(s, sizeof s);
     fprintf(f, "  frames: %u; %s\n", frame_no, s);
     hle_heap_report(f);
+    hle_views_report(f);
+    hle_fast_report(f);
     thr_report(f);
     hle_dshow_report(f);
 }
@@ -627,11 +716,35 @@ static void finish(const char *why, int dump)
 }
 
 /* ------------------------------------------------------------------ the limiter override */
+/* Background threads in real-time runs get the time the frame has left (hle_thread.c "time
+ * slices"): frame_yield() hands over until SLICE_MARGIN before the next 60 Hz deadline, or
+ * before the one after it when less than SLICE_MIN would be left (a slow frame: the loading
+ * screen then runs at half rate rather than the loader starving). Elsewhere it is the plain
+ * yield it always was. */
+#define SLICE_MIN 0.004
 #if defined(__EMSCRIPTEN__)
+#define SLICE_MARGIN 0.002
+static double frame_woke; /* host time at which the last frame wait ended: a display refresh */
+
+static void frame_yield(int mode)
+{
+    const HostConfig *h = host_config();
+    if (!thr_slicing() || !h || !h->pace || mode == 0) {
+        thr_yield();
+        return;
+    }
+    const double period = 1.0 / hle_game_rate(), now = host_now();
+    double end = (frame_woke > 0 && now - frame_woke < 0.25 ? frame_woke : now) + period - SLICE_MARGIN;
+    while (end < now + SLICE_MIN) end += period;
+    thr_yield_until(end);
+}
+
 /* Browser: the wait is one suspension of the wasm stack, ended by the display refresh that
  * carries the next 60 Hz deadline (host_web.c). Unpaced runs do not wait, but still hand
  * the browser a turn now and then so the tab stays alive. Other fibers get the same two
- * chances per frame as in the native loop below (once before the wait, once after). */
+ * chances per frame as in the native loop below (once before the wait, once after); with
+ * time slices the second one is only as long as a thread needs to see that what it waited
+ * for has arrived (a download, hle_file_web.c), since the frame is due. */
 static void pace(int mode)
 {
     const HostConfig *h = host_config();
@@ -641,10 +754,27 @@ static void pace(int mode)
         return;
     }
     host_frame_wait(); /* paced to the launcher's game speed, 60 by default */
-    thr_yield();
+    frame_woke = host_now();
+    if (thr_slicing()) thr_yield_until(0);
+    else thr_yield();
 }
 #else
+#define SLICE_MARGIN 0.0015
 static double next_deadline;
+
+static void frame_yield(int mode)
+{
+    const HostConfig *h = host_config();
+    if (!thr_slicing() || !h || !h->pace || mode == 0) {
+        thr_yield();
+        return;
+    }
+    const double period = 1.0 / hle_game_rate(), now = host_now();
+    /* the deadline pace() is about to set */
+    double end = (next_deadline == 0 || now - next_deadline > 0.25 ? now : next_deadline) + period - SLICE_MARGIN;
+    while (end < now + SLICE_MIN) end += period;
+    thr_yield_until(end);
+}
 
 static void pace(int mode)
 {
@@ -658,9 +788,11 @@ static void pace(int mode)
         now = host_now();
         double left = next_deadline - now;
         if (left <= 0) break;
-        thr_yield();
+        if (thr_slicing()) thr_yield_raised(); /* the others had their slice in frame_yield() */
+        else thr_yield();
         host_poll();
         snd_pump();
+        left = next_deadline - host_now(); /* a thread may have run meanwhile */
         if (left > 0.002) host_sleep(left - 0.0015);
     }
 }
@@ -674,7 +806,7 @@ static void frame_limiter(void)
     uint32_t result = 0;
     wr32(ADDR_FRAME_COUNTER, rd32(ADDR_FRAME_COUNTER) + 1);
     frame_no++;
-    if (frame_no == 1) t_start = host_now();
+    if (frame_no == 1) { t_start = host_now(); prof_start(); }
     log_frame(mode);
     int dump = dump_every && frame_no % dump_every == 0;
     for (int i = 0; i < dump_at_n && !dump; i++) dump = dump_at[i] == frame_no;
@@ -701,7 +833,8 @@ static void frame_limiter(void)
         }
         if (!hle_user32_pump()) finish("WM_QUIT", 0);
         if (mode) hle_clock_frame();
-        thr_yield();
+        hle_views_frame();
+        frame_yield(mode);
         pace(mode);
         hle_gfx_present_backbuffer();
         snd_frame(frame_no);
@@ -721,11 +854,11 @@ static void frame_limiter(void)
     cpu.r[R_ESP] = esp + 4;
 }
 
-void rt_override(uint32_t a)
+int rt_override(uint32_t a)
 {
     if (a == ADDR_LIMITER) {
         frame_limiter();
-        return;
+        return 1;
     }
-    hle_stop("override table names a function without an implementation");
+    return hle_fast(a);
 }

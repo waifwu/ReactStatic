@@ -253,3 +253,10 @@ int hf_find(const char *gp, HfEnt **ents)
     }
     return count;
 }
+
+/* reads from the host's disk do not wait: no background fills (hle_file.h) */
+int hf_fill_begin(int fd, uint32_t buf, uint32_t n) { (void)fd; (void)buf; (void)n; return 0; }
+uint32_t hf_fill_got(int ticket, int *done) { (void)ticket; *done = 1; return 0; }
+void hf_fill_wait(int ticket, uint32_t bytes) { (void)ticket; (void)bytes; }
+void hf_fill_end(int ticket) { (void)ticket; }
+uint32_t hf_read_only(int fd, uint32_t buf, uint32_t n) { return hf_read(fd, buf, n); }

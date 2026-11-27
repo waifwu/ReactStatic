@@ -13,10 +13,16 @@
  * guest thread is resumed, so to the game the read simply blocked, as on Windows, and the
  * order of execution is the same as in the native build.
  *
+ * Except for a background thread in a real-time run (hle_thread.h thr_in_background: the
+ * battle loader). Its miss starts the read and then sleeps the thread until the data is
+ * there, so the main thread goes on drawing the loading screen while a download is under
+ * way, as it does on Windows while the loader waits for the disk.
+ *
  * Everything but reads of imported files is synchronous in vfs.js (the user area lives in
  * memory and is written behind to OPFS), and the file pointer is kept here. */
 #include "hle.h"
 #include "hle_file.h"
+#include "hle_thread.h"
 
 #include <emscripten.h>
 #include "host_async.h"
@@ -53,11 +59,12 @@ EM_JS(double, js_fs_read_sync, (int fd, uint32_t ptr, uint32_t n, double pos), {
     }
 });
 
-MBR_ASYNC_JS(double, js_fs_read_async, (int fd, uint32_t ptr, uint32_t n, double pos), {
+/* only: nothing but these bytes is fetched (vfs.js read's { readAhead: false }) */
+MBR_ASYNC_JS(double, js_fs_read_async, (int fd, uint32_t ptr, uint32_t n, double pos, int only), {
     const host = Module.mbr;
     const t0 = performance.now();
     try {
-        const r = await host.fs.read(fd, HEAPU8.subarray(ptr, ptr + n), pos);
+        const r = await host.fs.read(fd, HEAPU8.subarray(ptr, ptr + n), pos, only ? { readAhead: false } : undefined);
         host.stats.readsAsync++;
         host.stats.bytesRead += r;
         host.stats.readWaitMs += performance.now() - t0;
@@ -67,6 +74,35 @@ MBR_ASYNC_JS(double, js_fs_read_async, (int fd, uint32_t ptr, uint32_t n, double
         console.error('vfs read failed', e);
         return -1;
     }
+});
+
+/* The same read without waiting for it: returns a ticket for js_fs_read_poll. */
+EM_JS(int, js_fs_read_begin, (int fd, uint32_t ptr, uint32_t n, double pos, int only), {
+    const host = Module.mbr;
+    const io = host.io || (host.io = { next: 1, done: new Map() });
+    const id = io.next++;
+    const t0 = performance.now();
+    host.fs.read(fd, HEAPU8.subarray(ptr, ptr + n), pos, only ? { readAhead: false } : undefined).then((r) => {
+        host.stats.readsAsync++;
+        host.stats.readsBackground = (host.stats.readsBackground || 0) + 1;
+        host.stats.bytesRead += r;
+        host.stats.readWaitMs += performance.now() - t0;
+        io.done.set(id, r);
+    }, (e) => {
+        host.stats.readErrors++;
+        console.error('vfs read failed', e);
+        io.done.set(id, -1);
+    });
+    return id;
+});
+
+/* bytes read, -1 on an error, or -3 while the read is still under way */
+EM_JS(double, js_fs_read_poll, (int id), {
+    const io = Module.mbr.io;
+    if (!io.done.has(id)) return -3;
+    const r = io.done.get(id);
+    io.done.delete(id);
+    return r;
 });
 
 EM_JS(int, js_fs_write, (int fd, uint32_t ptr, uint32_t n, double pos), {
@@ -141,14 +177,52 @@ int hf_open(const char *gp, uint32_t access, uint32_t disp, uint32_t *err, char 
     return fd;
 }
 
+/* one read at the descriptor's position; a miss waits as the comment at the top says */
+static double read_at(int fd, uint32_t buf, uint32_t n, int only)
+{
+    double r = js_fs_read_sync(fds[fd].vfd, buf, n, fds[fd].pos);
+    if (r == -2) {
+        if (thr_in_background()) {
+            int id = js_fs_read_begin(fds[fd].vfd, buf, n, fds[fd].pos, only);
+            while ((r = js_fs_read_poll(id)) == -3) thr_pause(1); /* the other threads run meanwhile */
+        } else {
+            r = js_fs_read_async(fds[fd].vfd, buf, n, fds[fd].pos, only);
+        }
+    }
+    if (r > 0) fds[fd].pos += r;
+    return r;
+}
+
+/* A background thread's large read goes in pieces with the end of its time slice looked at
+ * between them: the battle loader reads a character's voices in one call of up to 27 MB,
+ * and copying that out of the cache in one go (or taking it from the network in one
+ * response) held a frame for 30 ms. */
+#define BG_READ_PIECE (8u << 20)
+
 uint32_t hf_read(int fd, uint32_t buf, uint32_t n)
 {
     if (fd < 0 || fd >= MAX_FD || !fds[fd].used || !n) return 0;
-    double r = js_fs_read_sync(fds[fd].vfd, buf, n, fds[fd].pos);
-    if (r == -2) r = js_fs_read_async(fds[fd].vfd, buf, n, fds[fd].pos);
-    if (r < 0) return 0;
-    fds[fd].pos += r;
-    return (uint32_t)r;
+    if (n <= BG_READ_PIECE || !thr_in_background()) {
+        double r = read_at(fd, buf, n, 0);
+        return r < 0 ? 0 : (uint32_t)r;
+    }
+    uint32_t done = 0;
+    while (done < n) {
+        uint32_t k = n - done < BG_READ_PIECE ? n - done : BG_READ_PIECE;
+        double r = read_at(fd, buf + done, k, 0);
+        if (r <= 0) break;
+        done += (uint32_t)r;
+        if ((uint32_t)r < k) break;
+        thr_slice_check();
+    }
+    return done;
+}
+
+uint32_t hf_read_only(int fd, uint32_t buf, uint32_t n)
+{
+    if (fd < 0 || fd >= MAX_FD || !fds[fd].used || !n) return 0;
+    double r = read_at(fd, buf, n, 1);
+    return r < 0 ? 0 : (uint32_t)r;
 }
 
 int hf_write(int fd, uint32_t buf, uint32_t n, uint32_t *written)
@@ -226,3 +300,67 @@ int hf_find(const char *pattern, HfEnt **ents)
     }
     return n;
 }
+
+/* ------------------------------------------------------------------ background fills (hle_file.h)
+ * In pieces of 1 MiB, in file order, each through a buffer of its own so that a fill that
+ * was ended writes nothing more into guest memory. */
+EM_JS(int, js_fs_fill_begin, (int fd, uint32_t ptr, uint32_t n, double pos), {
+    const host = Module.mbr;
+    const fills = host.fills || (host.fills = { next: 1, map: new Map() });
+    const id = fills.next++;
+    const st = { got: 0, n, done: false, ended: false, waiters: [] };
+    fills.map.set(id, st);
+    const wake = () => { const w = st.waiters; st.waiters = []; for (const f of w) f(); };
+    (async () => {
+        try {
+            while (st.got < n && !st.ended) {
+                const k = Math.min(1 << 20, n - st.got);
+                const piece = new Uint8Array(k);
+                const r = await host.fs.read(fd, piece, pos + st.got);
+                if (st.ended) break;
+                HEAPU8.set(r === k ? piece : piece.subarray(0, r), ptr + st.got);
+                st.got += r;
+                host.stats.bytesRead += r;
+                host.stats.bytesFilled = (host.stats.bytesFilled || 0) + r;
+                wake();
+                if (r < k) break;
+            }
+        } catch (e) {
+            if (!st.ended) { host.stats.readErrors++; console.error('vfs background read failed', e); }
+        }
+        st.done = true;
+        wake();
+    })();
+    return id;
+});
+
+EM_JS(double, js_fs_fill_got, (int id, int *done), {
+    const st = Module.mbr.fills.map.get(id);
+    HEAP32[done >> 2] = !st || st.done ? 1 : 0;
+    return st ? st.got : 0;
+});
+
+MBR_ASYNC_JS(void, js_fs_fill_wait, (int id, double bytes), {
+    const st = Module.mbr.fills.map.get(id);
+    while (st && !st.done && st.got < bytes) await new Promise((resolve) => st.waiters.push(resolve));
+});
+
+EM_JS(void, js_fs_fill_end, (int id), {
+    const fills = Module.mbr.fills;
+    const st = fills.map.get(id);
+    if (!st) return;
+    st.ended = true;
+    fills.map.delete(id);
+});
+
+int hf_fill_begin(int fd, uint32_t buf, uint32_t n)
+{
+    if (fd < 0 || fd >= MAX_FD || !fds[fd].used || !n) return 0;
+    int id = js_fs_fill_begin(fds[fd].vfd, buf, n, fds[fd].pos);
+    fds[fd].pos += n;
+    return id;
+}
+
+uint32_t hf_fill_got(int ticket, int *done) { return (uint32_t)js_fs_fill_got(ticket, done); }
+void hf_fill_wait(int ticket, uint32_t bytes) { js_fs_fill_wait(ticket, bytes); }
+void hf_fill_end(int ticket) { js_fs_fill_end(ticket); }

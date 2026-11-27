@@ -30,6 +30,9 @@ void snd_set_extra_source(SndExtraSource fn);
 
 /* KERNEL32 side (hle_kernel32.c) */
 void hle_event_set(uint32_t handle);           /* signal an event (DirectSound notifications) */
+void hle_event_reset(uint32_t handle);
+int snd_hold_buffer(uint32_t obj);             /* a Play before the buffer's next write starts with that write */
+void hle_fast_buffer_stopped(uint32_t obj);    /* hle_fast.c: Stop on a sound buffer */
 uint32_t hle_arena_alloc(uint32_t bytes);      /* zeroed guest memory for sound buffers and file views */
 void hle_arena_free(uint32_t p);
 void hle_arena_report(FILE *f);

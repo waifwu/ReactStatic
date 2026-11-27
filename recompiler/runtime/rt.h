@@ -84,22 +84,24 @@ void guest_memset(uint32_t dst, uint32_t v, uint32_t n);
  * step 5). Every generated function starts with ENTER_FN(<its constant address>), so
  * RT_IS_OVERRIDE folds to 0 in all other functions and costs nothing there. The
  * override runs with the guest stack as the caller left it ([esp] = return address)
- * and must pop the return address into cpu.ret_addr itself, like a guest `ret`. */
-#define RT_IS_OVERRIDE(a) ((a) == 0x40f8a0u)
-void rt_override(uint32_t a);
+ * and must pop the return address into cpu.ret_addr itself, like a guest `ret`.
+ * 0x40f8a0 is the frame limiter (hle_frame.c); the others are hot loops with a
+ * hand-written twin that leaves exactly what the lifted code leaves (hle_fast.c). */
+#define RT_IS_OVERRIDE(a) ((a) == 0x40f8a0u || (a) == 0x468810u || (a) == 0x467540u || (a) == 0x42d5f0u || (a) == 0x41ada0u)
+int rt_override(uint32_t a); /* 0: not taken over this time, the lifted code runs (hle_fast.c) */
 
 #if defined(RT_WATCH)
 /* debug builds: -DRT_WATCH=0xADDR reports every guest function entry at which the dword
  * at ADDR has changed since the previous entry (make build EXTRA_CFLAGS=-DRT_WATCH=0x...) */
 void rt_watch_check(uint32_t a);
 #define ENTER_FN(a) do { rt_watch_check(a); cpu.cur_fn = (a); \
-    if (RT_IS_OVERRIDE(a)) { rt_override(a); return; } } while (0)
+    if (RT_IS_OVERRIDE(a) && rt_override(a)) return; } while (0)
 #elif defined(RT_TRACE) || defined(RT_COVERAGE)
 void rt_trace_fn(uint32_t a);
 #define ENTER_FN(a) do { cpu.cur_fn = (a); rt_trace_fn(a); \
-    if (RT_IS_OVERRIDE(a)) { rt_override(a); return; } } while (0)
+    if (RT_IS_OVERRIDE(a) && rt_override(a)) return; } while (0)
 #else
-#define ENTER_FN(a) do { cpu.cur_fn = (a); if (RT_IS_OVERRIDE(a)) { rt_override(a); return; } } while (0)
+#define ENTER_FN(a) do { cpu.cur_fn = (a); if (RT_IS_OVERRIDE(a) && rt_override(a)) return; } while (0)
 #endif
 
 /* After every call: the callee's `ret` must have popped the address the caller pushed. */
@@ -157,7 +159,7 @@ static inline void fcom_set(double a, double b)
     cpu.fsw = (uint16_t)((cpu.fsw & ~0x4700u) | c);
 }
 void fldcw_set(uint16_t v);
-float fround_f32(double v);
+static inline float fround_f32(double v) { return (float)v; } /* a store to a 32-bit float */
 double fround_int(double v);
 uint32_t fist16(double v, int trunc);
 uint32_t fist32(double v, int trunc);

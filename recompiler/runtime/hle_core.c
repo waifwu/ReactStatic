@@ -1,5 +1,7 @@
 /* HLE core: configuration, thunks, import binding, call log, callbacks, COM objects. */
 #include "hle.h"
+#include "hle_thread.h"
+#include "host.h"
 #include "layout.h"
 #include "hle_sound.h"
 
@@ -75,6 +77,9 @@ void hle_config_init(void)
 void hle_log(const char *fmt, ...)
 {
     if (log_off) return;
+    static int times = -1; /* MBR_LOG_TIMES=1: every entry starts with the host time in ms */
+    if (times < 0) { const char *v = getenv("MBR_LOG_TIMES"); times = v && atoi(v); }
+    if (times) fprintf(logf_ ? logf_ : stderr, "%10.2f ", host_now() * 1e3);
     va_list ap;
     va_start(ap, fmt);
     vfprintf(logf_ ? logf_ : stderr, fmt, ap);
@@ -263,6 +268,7 @@ void hle_invoke(const HleDef *d)
         hle_log("Ret  %s%s%s() retval=%08x ret=%08x\n", strcmp(dllname, "COM") ? dllname : "COM ",
                 strcmp(dllname, "COM") ? "." : "", d->name, r, c.ret);
     }
+    if (thr_preempt_armed) thr_preempt_point(); /* a background thread's time slice (hle_thread.c) */
 }
 
 void hle_call_thunk(uint32_t addr)
