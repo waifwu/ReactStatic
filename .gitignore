@@ -3,6 +3,7 @@
 # screenshots must never be committed (BROWSER_PORT_PLAN.md §9).
 /*
 !/.gitignore
+!/README.md
 !/BROWSER_PORT_PLAN.md
 !/port-work/
 /port-work/*
