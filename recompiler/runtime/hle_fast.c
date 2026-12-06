@@ -13,6 +13,8 @@
  * is meant bit for bit, for everything the lifted code leaves behind: results, registers, the
  * FPU, and the guest stack below the caller, dead values included, so a run with them cannot
  * be told from a run without them (frame dumps, memory hashes and sound captures stay equal).
+ * One thing here is meant to be heard, and is the exception to that: the music's frames that
+ * decode to nothing ("frames the decoder leaves out" below).
  *
  * The unpacker also remembers what it unpacked ("unpacked entries, remembered" below).
  *
@@ -38,7 +40,8 @@
 void f_468810(void); /* _ftol */
 void f_467540(void); /* synthesis window: 32 samples, 16-bit, every other slot (stereo) */
 void f_42d5f0(void); /* byte-pair unpacker */
-/* 0x41ada0, the music stream's refill, is not rewritten: two of its calls are put off (below) */
+/* 0x41ada0, the music stream's refill, is not rewritten: two of its calls are put off, and the
+ * buffer it decodes into is cleared first (below) */
 
 static int fast_on = -1, check_on, in_lifted;
 static size_t memo_cap = (size_t)64 << 20; /* MBR_UNPACK_CACHE_MB */
@@ -653,14 +656,44 @@ static void checked(int which, uint32_t addr, void (*fast)(void), void (*lifted)
  * keep the game's own order of events. */
 #define STREAM_BUFFER 0x696090u /* the game's pointer to the stream's IDirectSoundBuffer8 */
 void f_41ada0(void);
-static unsigned long n_deferred;
+static unsigned long n_deferred, n_cleared;
 static uint32_t pend_stream, pend_obj; /* the stream whose start was put off, and its buffer */
 static int pend_first;                 /* its first half is still to be decoded */
 static int in_refill;
 
-static int music_refill(void)
+/* ---- frames the decoder leaves out
+ * The refill decodes 64 MP3 frames into a buffer of its own, one 4,608-byte slot a frame, and
+ * then copies all 64 slots into the stream's half. It does not ask how much a frame decoded
+ * to. 23 of the 65 tracks begin with a frame that only carries the encoder's tag (LAME), with
+ * 416 bytes behind it that are no frame: 22 of the base game's 30 (data00.p: 01-07, 09,
+ * 11-15, 81-88, 96) and 15.MP3 of 10.p. The decoder gives silence for the tag and
+ * nothing for the next two calls (three in 03.MP3), so slots 1 and 2 keep what the buffer
+ * held before, and that is played: 52 ms, 26 ms after the track starts, and again each time
+ * the track starts over. The buffer is two blocks of GlobalAlloc(GMEM_FIXED) per track, not
+ * zeroed, and here the blocks the track before has just freed. So such a track began with
+ * 52 ms of what its block last held, at full volume: peaks of 2,900 to 13,400 after a change
+ * of track in the Story run that found this, and 18,425 (full scale at the music's volume) in
+ * the first track of a run, followed by the second of silence the Story tracks open with. At
+ * its loop it repeated 52 ms of the refill before, 1.67 s earlier (88.MP3). The game's own code on x86 in a new
+ * process (tests/audio/mp3_oracle.c) has silence there, its blocks being new; what Windows
+ * hands a second track was not measured.
+ *
+ * So the buffer is cleared before every refill: a slot the decoder leaves out is silence.
+ * Nothing else changes, every decoded slot being written over what was there (the same run
+ * with and without: frames.log and sound.log equal, the capture different in those slots only). */
+static void music_clear(uint32_t stream)
 {
-    if (in_refill || !thr_slices_on()) return 0;
+    const uint32_t which = rd8(stream + 0x18), frames = rd32(stream + 0x1c), slot = rd32(stream + 0x14c);
+    const uint32_t half = rd32(stream + 0x34) >> 1; /* what the refill then locks in the stream's buffer */
+    if (which > 1 || !half || half > (1u << 20) || (uint64_t)frames * slot != half) return;
+    const uint32_t buf = rd32(stream + 0x190 + 4 * which);
+    if (buf < GUEST_HEAP_LO || buf > GUEST_HEAP_HI - half) return;
+    memset(G2H(buf), 0, half);
+    n_cleared++;
+}
+
+static int music_put_off(void)
+{
     const uint32_t esp = cpu.r[R_ESP], ret = rd32(esp), half = rd32(esp + 4), stream = rd32(esp + 8), sleeps = rd32(esp + 12);
     if (thr_current() == 0) {
         if (sleeps || (ret != 0x41ac7cu && ret != 0x41ac88u) || half != (ret == 0x41ac88u)) return 0;
@@ -682,12 +715,21 @@ static int music_refill(void)
         int me = thr_current();
         pend_first = 0;
         thr_hurry(me);
+        music_clear(stream);
         in_refill++;
         f_41ada0();
         in_refill--;
         thr_hurry(0);
         return 1;
     }
+    return 0;
+}
+
+static int music_refill(void)
+{
+    if (in_refill) return 0; /* the lifted routine, entered from music_put_off */
+    if (thr_slices_on() && music_put_off()) return 1;
+    music_clear(rd32(cpu.r[R_ESP] + 8));
     return 0;
 }
 
@@ -780,6 +822,7 @@ int hle_fast(uint32_t a)
 void hle_fast_report(FILE *f)
 {
     if (n_deferred) fprintf(f, "  buffer halves of new tracks left to the stream thread: %lu\n", n_deferred);
+    if (n_cleared) fprintf(f, "  music refills into a cleared buffer: %lu\n", n_cleared);
     if (memo_hits + memo_misses)
         fprintf(f, "  unpacked entries remembered: %lu of %lu calls (%.1f MB not unpacked again), %.1f MB kept\n", memo_hits,
                 memo_hits + memo_misses, (double)memo_hit_bytes / 1048576.0, (double)memo_bytes / 1048576.0);

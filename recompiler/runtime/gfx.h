@@ -56,7 +56,10 @@ int gfx_target_new_fmt(int w, int h, int fmt);
 void gfx_target_clear(int rt, int x0, int y0, int x1, int y1, uint32_t argb);
 void gfx_target_read(int rt, uint8_t *rgba);          /* w*h*4, top row first */
 void gfx_target_write(int rt, const uint8_t *rgba);
+/* A draw is collected and sent with the others at the next call here that is not a draw (gfx_gl.c);
+ * the vertices and the state are copied, so both may be reused at once. */
 void gfx_draw(int rt, const GfxState *s, int prim, const GfxVertex *v, int nv, const uint16_t *idx, int ni);
+unsigned long gfx_flush_count(void); /* times the collected draws were sent */
 /* Copy w x h texels of an RGBA8 texture (top row first) from (sx, sy) to (dx, dy) of a render
  * target, skipping texels whose alpha is 0; copied pixels get alpha 1 (a colour-keyed Blt). */
 void gfx_target_blit_keyed(int rt, int tex, int sx, int sy, int dx, int dy, int w, int h);

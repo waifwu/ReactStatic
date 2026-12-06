@@ -15,10 +15,10 @@
 
 const RATE_DEFAULT = 44100;
 
-export function createAudioOutput({ workletUrl, latency = 0.04, mute = false, volume = 1, onState = () => {} }) {
+export function createAudioOutput({ workletUrl, latency = 0.025, mute = false, volume = 1, onState = () => {} }) {
   const a = {
     rate: RATE_DEFAULT, latency, state: 'off', ctx: null, node: null, port: null,
-    pending: [], commit: -1, queued: false, backlog: [], stats: null, error: null,
+    pending: [], commit: -1, queued: false, backlog: [], stats: null, trace: [], error: null,
   };
 
   const flush = () => {
@@ -68,7 +68,21 @@ export function createAudioOutput({ workletUrl, latency = 0.04, mute = false, vo
       });
       const gain = mute ? 0 : volume; // volume: the settings page's master volume
       if (gain !== 1) { const g = ctx.createGain(); g.gain.value = gain; node.connect(g).connect(ctx.destination); } else node.connect(ctx.destination);
-      node.port.onmessage = (e) => { if (e.data.type === 'stats') a.stats = e.data; };
+      node.port.onmessage = (e) => {
+        const m = e.data;
+        if (m.type !== 'stats') return;
+        a.stats = m;
+        // for a run's report (summary): how far behind the mix the device played, half second by
+        // half second, in ms: [context time s, mean, min, max, ratio min, ratio max, skipped (late),
+        // waited (held), underruns, dropped (those four counted since the start), messages taken, the
+        // ms they took, the device's longest gap between two blocks in ms, the page's clock in ms,
+        // and of the dropped frames those that differed from what was played (changed, since the start)]
+        const r = m.recent;
+        if (r && r.quanta && a.trace.length < 4000) {
+          a.trace.push([+m.time.toFixed(2), +(r.lagSum / r.quanta * 1000).toFixed(1), +(r.lagMin * 1000).toFixed(1), +(r.lagMax * 1000).toFixed(1),
+            +r.ratioMin.toFixed(5), +r.ratioMax.toFixed(5), m.late, m.held, m.underruns, m.dropped, r.msgs, r.busy, r.gapMax, Math.round(performance.now()), m.changed]);
+        }
+      };
       a.node = node;
       a.port = node.port;
       for (const w of a.backlog) a.pending.push(w);
@@ -99,6 +113,7 @@ export function createAudioOutput({ workletUrl, latency = 0.04, mute = false, vo
     outputLatency: a.ctx && a.ctx.outputLatency !== undefined ? a.ctx.outputLatency : null,
     latencyTarget: a.latency,
     worklet: a.stats,
+    trace: a.trace,
   });
   return a;
 }

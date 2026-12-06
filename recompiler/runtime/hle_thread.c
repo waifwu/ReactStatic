@@ -78,6 +78,7 @@ typedef struct Thr {
     unsigned long switches_in;
     uint32_t gen;                   /* bumped when the slot is reused, so stale handles see a finished thread */
     int prio;                       /* SetThreadPriority */
+    double due;                     /* a raised thread's sleeps in real time: when the last one should have ended (0: none) */
     int wn, wall;                   /* T_WAITN: handles waited for, all or any */
     uint32_t wh[64];
     ThrWaitTest wtest;
@@ -173,6 +174,7 @@ static void clock_wait_until(double t)
     } else if (!snd_active()) {
         host_sleep(t - clock_peek());
     } else {
+        snd_pump(); /* the sound ahead of the mix, as it is now, before the first wait */
         for (;;) { /* keep the host audio FIFO fed while every fiber waits */
             double left = t - clock_peek();
             if (left <= 0) break;
@@ -643,17 +645,86 @@ void thr_pause(uint32_t ms)
     t->state = T_READY;
 }
 
+/* A background thread sleeps for less than its slice has left. The game's loaders do that all
+ * the time: the unpacker (0x42d5f0) sleeps 1 ms before an entry and after every 80th block,
+ * so the portrait loader of character select (0x4039e0) sleeps about five times per picture,
+ * 25 times per character. As a fiber each of those sleeps gave the rest of the frame back to
+ * a main thread that had nothing left to do in it, so a picture took 6 frames where Windows
+ * takes a few ms, and a character's portrait appeared 25 frames (0.4 s) late.
+ *
+ * So in real-time runs such a sleep is taken out of the slice instead of ending it: the
+ * thread goes on at once, and its slice ends that much earlier (a thread that sleeps in a
+ * loop still hands back after a slice's worth of sleeps). Only while the main thread is the
+ * one waiting for the slice to end; a sleep that does not fit, a raised thread's, and every
+ * sleep on the virtual clock wait as before.
+ *
+ * And only short sleeps (SLICE_SLEEP_MAX_MS): those are a loader being polite. A longer one
+ * is a thread keeping time, and going on at once would run it fast. The BGM fade-out thread
+ * (0x453e60) lowers the volume one step per Sleep(14); a slice at 60 fps is 14.67 ms in the
+ * browser and 15.17 ms natively, so its first sleep of a slice fitted, two steps ran back
+ * to back and a fade took half its time (a third at game speed 30). The other sleeps of
+ * background threads at normal priority are the portrait loader's own 5, 15 and 20 ms. */
+#define SLICE_SLEEP_MAX_MS 4u
+static unsigned long n_slice_sleeps, n_slice_long;
+
+static int sleep_in_slice(uint32_t ms)
+{
+    if (cur == 0 || slice_mode != 1 || thr[cur].prio > 0 || thr[0].state != T_READY) return 0;
+    const double d = ms / 1000.0;
+    if (host_now() + d >= slice_end) return 0;
+    if (ms > SLICE_SLEEP_MAX_MS) { n_slice_long++; return 0; }
+    slice_end -= d;
+    n_slice_sleeps++;
+    return 1;
+}
+
+/* A raised thread's sleeps keep to their own times. The music streamer (0x41b3c0, the only
+ * raised thread) refills half of its buffer, 1.67 s of music, when the cursor leaves it: 64 MP3
+ * frames with a Sleep(4) after each, a quarter of a second on Windows. As a fiber it wakes
+ * only where the main thread hands over, once a frame as a rule, so every one of those
+ * sleeps lasted a frame and a refill 64 frames: 1.07 s at 60 frames a second, with 0.59 s to
+ * spare, and never in time below 38 frames a second (measured at a forced 30: 2,183 stale
+ * blocks in 47 s of Story mode's music in Chrome). The cursor then came round to a half
+ * that still held the music of 3.3 s before, and played it again.
+ *
+ * So in real-time runs each of its sleeps ends when it would have had the one before ended
+ * on time (`due`), not `ms` after the thread happened to get its turn: a sleep whose time has
+ * already come does not wait, and the thread decodes the frames it is behind by in the turn
+ * it has. It is never more than RAISED_BACKLOG behind by this count (a frame's worth: four
+ * MP3 frames, at most a few ms of a turn), and a wait for anything else starts the count
+ * again, so the wait between two refills is never made up for. */
+#define RAISED_BACKLOG (1.0 / 60.0)
+static unsigned long n_due_sleeps;
+
+static int sleep_when_due(uint32_t ms)
+{
+    Thr *t = &thr[cur];
+    if (cur == 0 || slice_mode != 1 || t->prio <= 0) return 0;
+    const double now = clock_peek();
+    double due = (t->due > 0 ? t->due : now) + ms / 1000.0;
+    if (due < now - RAISED_BACKLOG) due = now - RAISED_BACKLOG;
+    t->due = due;
+    if (due <= now) { n_due_sleeps++; return 1; }
+    t->state = T_SLEEP;
+    t->wake = due;
+    schedule();
+    t->state = T_READY;
+    return 1;
+}
+
 void thr_sleep(uint32_t ms)
 {
     if (ms && cur != 0 && cur == hurried) {
         thr_slice_check();
         return;
     }
+    if (ms && sleep_in_slice(ms)) return;
     if (n_thr > 1 && ms && joined_by_main() && join_sleeps < JOIN_SLEEPS) {
         join_sleeps++;
         thr_yield(); /* any other thread that is ready */
         return;
     }
+    if (ms && sleep_when_due(ms)) return;
     thr_pause(ms);
 }
 
@@ -690,6 +761,7 @@ uint32_t thr_wait_objects(int n, const uint32_t *h, int all, uint32_t timeout_ms
     memcpy(t->wh, h, sizeof(uint32_t) * (size_t)n);
     t->wake = timeout_ms == 0xFFFFFFFFu ? -1 : clock_peek() + timeout_ms / 1000.0;
     t->state = T_WAITN;
+    t->due = 0; /* sleep_when_due: the sleeps after this wait count from their own start */
     snd_advance();
     if (!runnable(cur, clock_peek())) { /* not satisfied at once: let the others run */
         if (timeout_ms == 0) {
@@ -730,6 +802,7 @@ uint32_t thr_wait(int target, uint32_t timeout_ms)
         return 0;
     }
     t->state = T_WAIT;
+    t->due = 0;
     t->wait_thr = target;
     t->wake = timeout_ms == 0xFFFFFFFFu ? -1 : clock_peek() + timeout_ms / 1000.0;
     schedule();
@@ -775,6 +848,9 @@ void thr_report(FILE *f)
     fprintf(f, "  guest threads: %d created, %lu switches", n_thr - 1, n_switches);
     if (slice_mode > 0) fprintf(f, ", %lu at the end of a time slice (%s)", n_preempt, slice_mode == 1 ? "by time" : "by calls");
     if (n_abandoned) fprintf(f, ", %lu joined threads ended in their sleep", n_abandoned);
+    if (n_slice_sleeps) fprintf(f, ", %lu sleeps taken out of a slice", n_slice_sleeps);
+    if (n_slice_long) fprintf(f, " (%lu longer ones that fitted waited)", n_slice_long);
+    if (n_due_sleeps) fprintf(f, ", %lu sleeps of a raised thread already due", n_due_sleeps);
     fprintf(f, "\n");
     if (gaps_on) fprintf(f, "    longest stretch of a background thread between system calls: %.1f ms (in %08x)\n", gap_max * 1e3, gap_fn);
     static const char *st[] = { "free", "ready", "sleeping", "waiting", "finished", "waiting for objects" };

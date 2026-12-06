@@ -750,9 +750,11 @@ static void pace(int mode)
     const HostConfig *h = host_config();
     if (!h) return;
     if (!h->pace || mode == 0) {
+        if (h->pace) snd_pump();
         host_breathe();
         return;
     }
+    snd_pump(); /* the sound ahead of the mix as it is now: for this wait, and for a next frame that takes long */
     host_frame_wait(); /* paced to the launcher's game speed, 60 by default */
     frame_woke = host_now();
     if (thr_slicing()) thr_yield_until(0);
@@ -804,6 +806,9 @@ static void frame_limiter(void)
     uint32_t ret = rd32(esp);
     int mode = (int)rd32(esp + 4);
     uint32_t result = 0;
+#if defined(__EMSCRIPTEN__)
+    double shown = 0; /* host time at which the browser could first take this frame, when that is before its wait */
+#endif
     wr32(ADDR_FRAME_COUNTER, rd32(ADDR_FRAME_COUNTER) + 1);
     frame_no++;
     if (frame_no == 1) { t_start = host_now(); prof_start(); }
@@ -834,20 +839,51 @@ static void frame_limiter(void)
         if (!hle_user32_pump()) finish("WM_QUIT", 0);
         if (mode) hle_clock_frame();
         hle_views_frame();
+#if defined(__EMSCRIPTEN__)
+        /* A paced frame in the browser goes to the canvas now, before the wait, not after it
+         * as in the original. The wait ends inside a display refresh's own callback, the keys
+         * are read right after it (below), and the game then computes the next frame at once,
+         * still inside that callback as a rule. Presented after its wait, that frame lay
+         * finished for a whole refresh and went to the browser with the *next* one. Presented
+         * here, the browser has it for the refresh it was computed in: one refresh (16.7 ms at
+         * 60 Hz) less from a key to its picture, whenever the frame is done before the browser
+         * takes the page's picture, and never later than before.
+         * The game's own thread is inside this call from here to the old place, so it draws
+         * nothing in between. Unattended runs are not paced and keep the original order
+         * (their frame dumps and canvas captures are the same as before), as does a call that
+         * does not wait (mode 0). */
+        const HostConfig *hc = host_config();
+        const int early = hc && hc->pace && mode != 0;
+        if (early) {
+            hle_gfx_present_backbuffer();
+            for (int i = 0; i < canvas_at_n; i++)
+                if (canvas_at[i] == frame_no) host_canvas_capture(frame_no);
+        }
+        frame_yield(mode);
+        /* What the page's latency readout is told: not when the frame was drawn into the canvas
+         * but when the browser can first take it, which is when the wasm next lets go of the
+         * main thread. Between the two lies the other threads' slice (frame_yield: up to 12 ms
+         * of a loader's work during a battle load, nothing in a fight). */
+        if (early) shown = host_now();
+        pace(mode);
+        if (!early) {
+            hle_gfx_present_backbuffer();
+            for (int i = 0; i < canvas_at_n; i++)
+                if (canvas_at[i] == frame_no) host_canvas_capture(frame_no);
+        }
+        snd_frame(frame_no);
+#else
         frame_yield(mode);
         pace(mode);
         hle_gfx_present_backbuffer();
         snd_frame(frame_no);
-#if defined(__EMSCRIPTEN__)
-        for (int i = 0; i < canvas_at_n; i++)
-            if (canvas_at[i] == frame_no) host_canvas_capture(frame_no);
 #endif
         wr32(ADDR_LAST_HRESULT, 0);
         result = 1;
     }
     hle_input_frame(frame_no); /* controllers: latched here, where scripted keys change too */
 #if defined(__EMSCRIPTEN__)
-    host_frame_mark(frame_no, (int)result);
+    host_frame_mark(frame_no, (int)result, shown);
 #endif
     cpu.r[R_EAX] = result;
     cpu.ret_addr = ret;

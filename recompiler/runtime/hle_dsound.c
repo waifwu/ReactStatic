@@ -14,6 +14,7 @@
  * only, so an unpaced capture is identical between runs and between the native and the
  * browser build. */
 #include "hle.h"
+#include "layout.h"
 #include "hle_sound.h"
 #include "hle_thread.h"
 #include "hle_gfx.h"
@@ -71,6 +72,13 @@ static int64_t at_pos;          /* the output frame being mixed (exact sample of
 static int32_t gain_q16[10001]; /* gain_q16[-vol]: 10^(vol/2000) in Q16 */
 static int32_t acc[2 * CHUNK];
 static int16_t outb[2 * CHUNK];
+/* The buffers that are playing, by index, lowest first: what the mixer, the speculation and
+ * snd_next_wake go through, instead of every buffer ever created (263 in a match, of which a
+ * handful play; each pass over them all touched 60 KB of buffer records). Kept in index order
+ * because that is the order the mix has always visited them in, and with it the order of the
+ * events and of sound.log. A buffer that stops only raises act_stale; the list is tidied
+ * before its next use (never while the mixer is going through it). */
+static int act[MAX_BUF], nact, act_stale;
 
 /* counters */
 static unsigned long long n_clipped, n_out_frames;
@@ -120,6 +128,12 @@ static void gain_init(void)
     gain_q16[10000] = 0; /* DSBVOLUME_MIN is silence */
 }
 
+/* MBR_SOUND_SPEC_CHECK=1 (below, at the mix): what was speculated, kept to compare */
+#define CHK_RING (1 << 16)
+static int16_t *chk;
+static int64_t chk_from, chk_to;
+static unsigned long long chk_frames, chk_bad;
+
 static void open_outputs(void)
 {
     const char *v = getenv("MBR_SOUND_CAPTURE");
@@ -149,6 +163,8 @@ static void open_outputs(void)
         v = getenv("MBR_SOUND_AHEAD");
         spec_frames = (int64_t)((v && *v ? atof(v) : 300.0) / 1000.0 * SND_RATE);
         host_open = host_audio_open(SND_RATE, lat) == 0;
+        v = getenv("MBR_SOUND_SPEC_CHECK");
+        if (v && *v == '1' && host_open && spec_frames > 0 && spec_frames <= CHK_RING) chk = calloc(CHK_RING, 4);
         hle_log("  sound output: %s (device behind the mix: %s, speculation %.0f ms ahead)\n",
                 host_open ? "host audio device" : "none (device failed)", lat > 0 ? latv : "the host's default",
                 spec_frames * 1000.0 / SND_RATE);
@@ -210,7 +226,7 @@ static void snapshot_maybe(Buf *b, int k)
     fwrite("MBRSNAP1", 1, 8, f);
     snap_region(f, 0x00400000u, 0x00A63000u);
     snap_region(f, 0x01000000u, 0x01800000u);
-    snap_region(f, 0x28000000u, 0x28400000u);
+    snap_region(f, GUEST_ARENA_LO, GUEST_ARENA_LO + 0x00400000u);
     uint32_t t[4] = { 0, 8, (uint32_t)k, b->where };
     fwrite(t, 4, 4, f);
     fclose(f);
@@ -241,9 +257,36 @@ static void fire_stop(Buf *b)
         }
 }
 
-static void buf_destroy(Buf *b)
+static void act_sync(void)
+{
+    if (!act_stale) return;
+    int k = 0;
+    for (int j = 0; j < nact; j++)
+        if (bufs[act[j]].used && bufs[act[j]].playing) act[k++] = act[j];
+    nact = k;
+    act_stale = 0;
+}
+
+static void act_add(int i) /* buffer i, now playing */
+{
+    act_sync();
+    int k = nact;
+    while (k > 0 && act[k - 1] > i) k--;
+    if (k > 0 && act[k - 1] == i) return; /* it stopped and started again before the list was tidied */
+    memmove(&act[k + 1], &act[k], sizeof act[0] * (size_t)(nact - k));
+    act[k] = i;
+    nact++;
+}
+
+static void voice_off(Buf *b)
 {
     b->playing = 0;
+    act_stale = 1;
+}
+
+static void buf_destroy(Buf *b)
+{
+    voice_off(b);
     SPEC_DIRTY();
     if (b->mem) hle_arena_free(b->mem);
     arena_bytes -= b->size;
@@ -269,6 +312,82 @@ static inline void fetch(const Buf *b, const uint8_t *base, uint32_t idx, int32_
     }
 }
 
+/* ---- runs
+ * Nearly every output frame of a voice is a plain one: its source frame and the next both
+ * exist, no notification offset is crossed, a streaming buffer stays in the block it is in.
+ * mix_voice and mix_spec find how many such frames come next (run_len) and mix them here in a
+ * loop that only mixes, compiled once per sample format with the format's branches gone; the
+ * frames at a buffer's end, at a notification and at a block's edge go one at a time through
+ * the general code, which is the code every frame used to take. Sample for sample the result
+ * is the same arithmetic: a mono voice's right sample was always computed from the same
+ * numbers as its left, and an interpolation by a fraction of 0 adds 0.
+ *
+ * The formats of a match (PROGRESS-audio.md): 22,050 Hz mono 8-bit (232 of 263 buffers: every
+ * second output frame is halfway between two source frames) and 44,100 Hz stereo 16-bit (the
+ * music: no interpolation at all, `whole`). */
+static inline __attribute__((always_inline)) uint64_t run_fmt(int32_t *out, const uint8_t *base, uint64_t pos, uint64_t step,
+                                                             int32_t g, int k, const int bits, const int ch, const int whole)
+{
+    const size_t align = (size_t)(ch * bits / 8);
+    for (int i = 0; i < k; i++, pos += step) {
+        const uint8_t *p = base + (size_t)(pos >> 32) * align;
+        int32_t l, r = 0;
+        if (bits == 16) {
+            l = (int16_t)(p[0] | p[1] << 8);
+            if (ch == 2) r = (int16_t)(p[2] | p[3] << 8);
+        } else {
+            l = ((int32_t)p[0] - 128) * 256;
+            if (ch == 2) r = ((int32_t)p[1] - 128) * 256;
+        }
+        if (!whole) {
+            const uint32_t frac = (uint32_t)(pos >> 16) & 0xFFFFu;
+            const uint8_t *q = p + align;
+            int32_t l1, r1 = 0;
+            if (bits == 16) {
+                l1 = (int16_t)(q[0] | q[1] << 8);
+                if (ch == 2) r1 = (int16_t)(q[2] | q[3] << 8);
+            } else {
+                l1 = ((int32_t)q[0] - 128) * 256;
+                if (ch == 2) r1 = ((int32_t)q[1] - 128) * 256;
+            }
+            l += (int32_t)(((int64_t)(l1 - l) * frac) >> 16);
+            if (ch == 2) r += (int32_t)(((int64_t)(r1 - r) * frac) >> 16);
+        }
+        const int32_t gl = (int32_t)(((int64_t)l * g) >> 16);
+        out[2 * i] += gl;
+        out[2 * i + 1] += ch == 2 ? (int32_t)(((int64_t)r * g) >> 16) : gl;
+    }
+    return pos;
+}
+
+/* k plain frames of voice b from `pos` into out; returns the position after them */
+static uint64_t run(int32_t *out, const Buf *b, const uint8_t *base, uint64_t pos, int k)
+{
+    /* whole: the position is a whole source frame and stays one */
+    const int whole = (uint32_t)b->step == 0 && ((uint32_t)(pos >> 16) & 0xFFFFu) == 0;
+    const uint64_t st = b->step;
+    const int32_t g = b->gain;
+    switch ((b->bits == 16) << 2 | (b->channels == 2) << 1 | whole) {
+    case 0: return run_fmt(out, base, pos, st, g, k, 8, 1, 0);
+    case 1: return run_fmt(out, base, pos, st, g, k, 8, 1, 1);
+    case 2: return run_fmt(out, base, pos, st, g, k, 8, 2, 0);
+    case 3: return run_fmt(out, base, pos, st, g, k, 8, 2, 1);
+    case 4: return run_fmt(out, base, pos, st, g, k, 16, 1, 0);
+    case 5: return run_fmt(out, base, pos, st, g, k, 16, 1, 1);
+    case 6: return run_fmt(out, base, pos, st, g, k, 16, 2, 0);
+    default: return run_fmt(out, base, pos, st, g, k, 16, 2, 1);
+    }
+}
+
+/* How many output frames from `pos` on are plain, at most `max`: frames whose source frame
+ * stays at or below `lim`, as does the one the position has moved to after them. */
+static inline int run_len(uint64_t pos, uint64_t step, uint32_t lim, int max)
+{
+    if ((uint32_t)(pos >> 32) > lim) return 0;
+    const uint64_t k = ((((uint64_t)lim + 1) << 32) - 1 - pos) / step;
+    return k < (uint64_t)max ? (int)k : max;
+}
+
 /* the cursor enters block k of a streaming buffer: was it rewritten since it last played?
  * A block played twice without a refill in between is a repeat (a late refill). */
 static void stream_enter(Buf *b, uint32_t k)
@@ -286,7 +405,7 @@ static void stream_enter(Buf *b, uint32_t k)
 
 static void end_play(Buf *b)
 {
-    b->playing = 0;
+    voice_off(b);
     b->pos = 0;
     fire_stop(b);
     SLOG("%u %lld end %ld %08x\n", hle_frame_number(), (long long)at_pos, (long)(b - bufs), b->where);
@@ -298,8 +417,26 @@ static void mix_voice(Buf *b, int n)
     const uint8_t *base = (const uint8_t *)G2H(b->mem);
     int32_t g = b->gain;
     for (int i = 0; i < n; i++) {
-        at_pos = mix_pos + i + 1; /* events below happen once this frame has been mixed */
         uint32_t idx = (uint32_t)(b->pos >> 32);
+        if (b->nframes >= 2) { /* the plain frames from here (runs, above) */
+            uint32_t lim = b->nframes - 2; /* the source frame after it exists, and no end is reached */
+            int plain = 1;
+            for (int k = 0; k < b->nnotify; k++) /* no offset in [first frame, frame after the last) */
+                if (b->noff[k] != DSBPN_OFFSETSTOP && b->noff[k] >= idx * b->align && b->noff[k] / b->align < lim)
+                    lim = b->noff[k] / b->align;
+            if (b->fresh) { /* and no other block of a streaming buffer */
+                const uint32_t blk = idx * b->align / BLOCK, last = ((blk + 1) * BLOCK - 1) / b->align;
+                if (blk != b->cur_block) plain = 0; /* entering one: the general code notes it */
+                else if (last < lim) lim = last;
+            }
+            const int k = plain ? run_len(b->pos, b->step, lim, n - i) : 0;
+            if (k > 0) {
+                b->pos = run(acc + 2 * i, b, base, b->pos, k);
+                i += k - 1;
+                continue;
+            }
+        }
+        at_pos = mix_pos + i + 1; /* events below happen once this frame has been mixed */
         uint32_t frac = (uint32_t)(b->pos >> 16) & 0xFFFFu;
         int32_t l, r;
         fetch(b, base, idx, &l, &r);
@@ -330,14 +467,37 @@ static void mix_voice(Buf *b, int n)
     }
 }
 
+/* MBR_SOUND_SPEC_CHECK=1, a test of the speculation itself: every speculated frame is kept,
+ * and the committed mix is compared with it wherever nothing audible changed in between
+ * (the stop summary says how many frames were compared and how many differed: none should). */
+
+static void chk_committed(int n) /* outb holds output frames mix_pos .. mix_pos + n */
+{
+    if (spec_dirty) return;
+    for (int i = 0; i < n; i++) {
+        const int64_t p = mix_pos + i;
+        if (p < chk_from || p >= chk_to) continue;
+        const int16_t *c = &chk[2 * (p & (CHK_RING - 1))];
+        chk_frames++;
+        if (c[0] != outb[2 * i] || c[1] != outb[2 * i + 1]) chk_bad++;
+    }
+}
+
+static void chk_speculated(int64_t from, const int16_t *lr, int n)
+{
+    if (n > CHK_RING) return;
+    for (int i = 0; i < n; i++) memcpy(&chk[2 * ((from + i) & (CHK_RING - 1))], lr + 2 * i, 4);
+}
+
 static SndExtraSource extra_source; /* hle_sound.h: the movie's sound */
 void snd_set_extra_source(SndExtraSource fn) { extra_source = fn; spec_dirty = 1; }
 
 static void render(int n)
 {
     memset(acc, 0, sizeof(int32_t) * 2u * (size_t)n);
-    for (int i = 0; i < nbufs; i++) {
-        Buf *b = &bufs[i];
+    act_sync();
+    for (int j = 0; j < nact; j++) {
+        Buf *b = &bufs[act[j]];
         if (b->used && b->playing && !b->primary && b->nframes) mix_voice(b, n);
     }
     if (extra_source) extra_source(acc, t0 + (double)mix_pos / SND_RATE, n);
@@ -355,6 +515,7 @@ static void render(int n)
         cap_frames += (unsigned long long)n;
     }
     if (host_open) host_audio_write(mix_pos, outb, n);
+    if (chk) chk_committed(n);
 }
 
 /* ---- speculation (paced runs with a host device): the mix continued `spec_frames` beyond
@@ -362,17 +523,37 @@ static void render(int n)
  * state). While the game changes nothing audible it is exactly what the committed mix will
  * produce, so the device can play it through a main-thread stall. Any audible change
  * (Play, Stop, SetCurrentPosition, SetVolume, a buffer created or destroyed) starts it
- * again from the committed position. */
+ * again from the committed position.
+ *
+ * It is brought up to date where the main thread is about to wait (snd_pump: the end of a
+ * frame, a sleep, an awaited file read) and, in a long stretch with no wait in it, each time
+ * half of it has been used up (snd_advance). It used to be at every sound call: a sound
+ * effect is SetCurrentPosition, SetVolume and Play, each of which made the next call mix the
+ * whole stretch again, and the scheduler's passes did the same, so a paced match mixed 1,892
+ * such stretches in the browser (712 s of sound for 144 s played, at 300 ms ahead; a phone
+ * runs 700 ms ahead). What that bought is kept: the device always has at least half a stretch
+ * beyond the committed mix, whatever the main thread does next.
+ *
+ * A whole stretch goes to the host in one write (it was one of 1,024 frames at a time: 13 to
+ * 31 calls into the page for one stretch). */
 static struct { int i; uint64_t pos; } sv[MAX_BUF];
 static int nsv;
-static int16_t specb[2 * CHUNK];
+static int16_t *specb; /* spec_frames frames */
 
-static int mix_spec(const Buf *b, uint64_t *ppos, int n) /* 0 once a one-shot buffer has ended */
+static int mix_spec(int32_t *out, const Buf *b, uint64_t *ppos, int n) /* 0 once a one-shot buffer has ended */
 {
     const uint8_t *base = (const uint8_t *)G2H(b->mem);
     uint64_t pos = *ppos;
     for (int i = 0; i < n; i++) {
         uint32_t idx = (uint32_t)(pos >> 32);
+        if (b->nframes >= 2) { /* the plain frames from here (runs, above) */
+            const int k = run_len(pos, b->step, b->nframes - 2, n - i);
+            if (k > 0) {
+                pos = run(out + 2 * i, b, base, pos, k);
+                i += k - 1;
+                continue;
+            }
+        }
         uint32_t frac = (uint32_t)(pos >> 16) & 0xFFFFu;
         int32_t l, r;
         fetch(b, base, idx, &l, &r);
@@ -383,8 +564,8 @@ static int mix_spec(const Buf *b, uint64_t *ppos, int n) /* 0 once a one-shot bu
             l += (int32_t)(((int64_t)(l1 - l) * frac) >> 16);
             r += (int32_t)(((int64_t)(r1 - r) * frac) >> 16);
         }
-        acc[2 * i] += (int32_t)(((int64_t)l * b->gain) >> 16);
-        acc[2 * i + 1] += (int32_t)(((int64_t)r * b->gain) >> 16);
+        out[2 * i] += (int32_t)(((int64_t)l * b->gain) >> 16);
+        out[2 * i + 1] += (int32_t)(((int64_t)r * b->gain) >> 16);
         pos += b->step;
         if ((uint32_t)(pos >> 32) >= b->nframes) {
             if (!b->looping) { *ppos = pos; return 0; }
@@ -400,36 +581,51 @@ static void speculate(void)
     if (!host_open || spec_frames <= 0) return;
     if (spec_dirty || spec_end < mix_pos) {
         nsv = 0;
-        for (int i = 0; i < nbufs; i++)
+        act_sync();
+        for (int j = 0; j < nact; j++) {
+            const int i = act[j];
             if (bufs[i].used && bufs[i].playing && !bufs[i].primary && bufs[i].nframes) {
                 sv[nsv].i = i;
                 sv[nsv++].pos = bufs[i].pos;
             }
+        }
         spec_end = mix_pos;
         spec_dirty = 0;
         n_respec++;
+        chk_from = mix_pos;
     }
-    int64_t horizon = mix_pos + spec_frames;
+    const int64_t horizon = mix_pos + spec_frames, from = spec_end;
+    if (spec_end >= horizon) return;
+    if (!specb) specb = malloc(sizeof(int16_t) * 2u * (size_t)spec_frames);
+    int16_t *o = specb;
     while (spec_end < horizon) {
         int n = horizon - spec_end > CHUNK ? CHUNK : (int)(horizon - spec_end);
         memset(acc, 0, sizeof(int32_t) * 2u * (size_t)n);
         for (int k = 0; k < nsv; k++)
-            if (sv[k].i >= 0 && !mix_spec(&bufs[sv[k].i], &sv[k].pos, n)) sv[k].i = -1;
+            if (sv[k].i >= 0 && !mix_spec(acc, &bufs[sv[k].i], &sv[k].pos, n)) sv[k].i = -1;
         if (extra_source) extra_source(acc, t0 + (double)spec_end / SND_RATE, n);
         for (int i = 0; i < 2 * n; i++) {
             int32_t v = acc[i];
-            specb[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+            o[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
         }
-        host_audio_write(spec_end, specb, n);
+        o += 2 * n;
         spec_end += n;
         n_spec_frames += (unsigned long long)n;
     }
+    host_audio_write(from, specb, (int)(spec_end - from));
+    if (chk) {
+        chk_speculated(from, specb, (int)(spec_end - from));
+        chk_to = spec_end;
+    }
 }
 
+/* Mix up to the sound clock: what the game can observe (cursors, notifications, the end of a
+ * one-shot buffer), and what the device plays. */
 void snd_advance(void)
 {
     if (!live) return;
     int64_t target = frame_at(hle_sound_clock());
+    if (mix_pos >= target) return;
     while (mix_pos < target) {
         int n = target - mix_pos > CHUNK ? CHUNK : (int)(target - mix_pos);
         render(n);
@@ -437,11 +633,22 @@ void snd_advance(void)
     }
     if (host_open) {
         host_audio_commit(mix_pos);
-        speculate();
+        /* A long stretch with no wait in it (start-up, a load that is not sliced) still mixes
+         * here, at the game's sound calls and the scheduler's passes: once the committed mix
+         * has used up half of what was speculated the stretch is topped up, so the device is
+         * never left with less than that. At most one such mix per half stretch of time; a
+         * frame that ends within it (the usual case, by far) never comes here. */
+        if (spec_frames > 0 && spec_end - mix_pos < spec_frames / 2) speculate();
     }
 }
 
-void snd_pump(void) { snd_advance(); }
+/* The same, and the speculation beyond it: for where the main thread is about to wait. */
+void snd_pump(void)
+{
+    if (!live) return;
+    snd_advance();
+    speculate();
+}
 
 /* output frames to mix until buffer b's cursor covers byte offset `off` (b playing). Output
  * frame i mixes source frames [floor(p + i*step), floor(p + (i+1)*step)), so frame F = off /
@@ -461,8 +668,9 @@ double snd_next_wake(void)
 {
     if (!live) return -1;
     int64_t best = -1;
-    for (int i = 0; i < nbufs; i++) {
-        const Buf *b = &bufs[i];
+    act_sync();
+    for (int j = 0; j < nact; j++) {
+        const Buf *b = &bufs[act[j]];
         if (!b->used || !b->playing || !b->nnotify) continue;
         for (int k = 0; k < b->nnotify; k++) {
             if (b->noff[k] == DSBPN_OFFSETSTOP) {
@@ -594,6 +802,7 @@ static void buf_play(Buf *b, int loop)
     }
     b->playing = 1;
     b->looping = loop;
+    act_add((int)(b - bufs));
     SPEC_DIRTY();
     if (b->fresh) b->cur_block = 0xFFFFFFFFu;
 }
@@ -670,7 +879,7 @@ static uint32_t dsb_Stop(HleCtx *c)
         SLOG("%u %lld stop %ld %08x pos %u\n", hle_frame_number(), (long long)mix_pos, (long)(b - bufs), b->where,
              (uint32_t)(b->pos >> 32) * b->align);
     }
-    b->playing = 0;
+    voice_off(b);
     b->hold = b->held = 0;
     hle_fast_buffer_stopped(b->obj);
     SPEC_DIRTY();
@@ -863,6 +1072,7 @@ static uint32_t ds_Release(HleCtx *c)
         snd_advance();
         hle_log("  DirectSound released: the mixer stops\n");
         for (int i = 0; i < nbufs; i++) bufs[i].playing = 0;
+        nact = 0;
         SPEC_DIRTY();
         live = 0;
         ds_obj = 0;
@@ -951,6 +1161,9 @@ void snd_report(FILE *f)
                 s.callbacks, s.underruns, s.frames_silence, s.frames_late, s.frames_held, s.lag_min * 1000, s.lag_max * 1000,
                 s.callbacks ? s.lag_sum / (double)s.callbacks * 1000 : 0.0, s.latency * 1000, s.ahead_min * 1000,
                 s.device_buffer * 1000, s.ratio_min, s.ratio_max, n_respec, (double)n_spec_frames / SND_RATE);
+        if (chk)
+            fprintf(f, "    speculation check: %llu committed frames compared with what was speculated for them, %llu different\n",
+                    chk_frames, chk_bad);
         if (s.n_underrun_at) {
             fprintf(f, "    first underruns at (s after the device opened):");
             for (int i = 0; i < s.n_underrun_at; i++) fprintf(f, " %.2f", s.underrun_at[i]);

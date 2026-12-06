@@ -17,7 +17,7 @@ export const HOST_DEFAULTS = Object.freeze({
   scaling: 'sharp',  // SCALINGS: how the 640x480 picture is enlarged
   sound: true,       // MBR_SOUND
   volume: 1,         // master gain 0..1, on top of the game's own BGM / effects volumes
-  audioLatency: 40,  // ms the audio device plays behind the game's mix
+  audioLatency: 25,  // ms the audio device plays behind the game's mix (lib/audio-worklet.js holds it there)
   gameSpeed: 60,     // the launcher's "Game speed (1-1000)" (frames per second)
   screenMode: 'windowed', // the launcher's video mode as chosen here; a copy of app.cfg's value,
                           // from before the HLE had exclusive mode (pageSettings().fullscreen)

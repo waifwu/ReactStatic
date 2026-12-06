@@ -110,8 +110,13 @@ WASM_FILES  ?= vfs
 WASM_OPT    ?= -O2
 WASM_GENOPT ?= -O1
 WASM_HOST_MB ?= 64
-# GUEST_TOP of runtime/layout.h (0x30000000), in decimal: Emscripten 7 rejects hex sizes
-GUEST_TOP_DEC := 805306368
+# GUEST_TOP of runtime/layout.h (= GUEST_HEAP_HI), read from there so the two cannot drift
+# apart, in decimal: Emscripten 7 rejects hex sizes
+GUEST_TOP_DEC := $(shell printf '%d' $$(sed -n 's/^.define GUEST_HEAP_HI  *\(0x[0-9A-Fa-f]*\)u.*/\1/p' runtime/layout.h))
+# (printf '%d' of an empty match prints 0, so 0 is the "not found" value as well)
+ifeq ($(filter-out 0,$(GUEST_TOP_DEC)),)
+$(error GUEST_HEAP_HI not found in runtime/layout.h: expected "#define GUEST_HEAP_HI 0x...u")
+endif
 WASM_MEMORY := $(shell echo $$(( $(GUEST_TOP_DEC) + $(WASM_HOST_MB) * 1048576 )))
 WASM_OUT    := $(OUT)/web
 WASM_NAME   := mbr-$(WASM_MODE)$(if $(filter posix,$(WASM_FILES)),-node)$(WASM_SUFFIX)

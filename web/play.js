@@ -17,7 +17,7 @@
 //   sound=0|1            sound off or on (default: on when the game runs in real time, which is
 //                        always the case here except in unattended runs; MBR_SOUND)
 //   mute=1               sound runs, but through a gain of 0 (measurements without speakers)
-//   audioLatency=MS      how far the audio device plays behind the game's mix (default 40)
+//   audioLatency=MS      how far the audio device plays behind the game's mix (default 25)
 //   integer=1            scale by whole multiples only; fullscreen=off, escape=browser: see lib/fullscreen.js
 //
 // A run configuration is { env, files, seed, resetUser, report, collect }:
@@ -373,7 +373,13 @@ async function main() {
       Module = await createMbr(arg);
     }
   } catch (e) {
-    await fail(`The game build could not be started: ${esc(e && e.message || e)}`);
+    const text = String(e && e.message || e);
+    // the build's memory is one fixed block of 480 MiB (recompiler/runtime/layout.h); see web-bundle/play.js
+    if (/out of memory|allocat|enough memory|memory pages/i.test(text)) {
+      await fail(`The browser could not set aside the memory the game needs (480 MB in one block).<br><small>${esc(text)}</small>`, { outOfMemory: true });
+    } else {
+      await fail(`The game build could not be started: ${esc(text)}`);
+    }
     return;
   }
   timing.buildLoadMs = performance.now() - tb;
@@ -413,7 +419,7 @@ async function main() {
     crossOriginIsolated: self.crossOriginIsolated === true,
     devicePixelRatio: window.devicePixelRatio,
     visibility: document.visibilityState,
-    memory: cfg.collect && host.heap ? touchedPages(host.heap.buffer, 0x30000000) : null,
+    memory: cfg.collect && host.heap ? touchedPages(host.heap.buffer, 0x1a000000 /* GUEST_TOP, recompiler/runtime/layout.h */) : null,
     audio: audio.summary(),
     display: fullscreen.gameState, // the game's display mode as last reported by the runtime (lib/fullscreen.js)
   };

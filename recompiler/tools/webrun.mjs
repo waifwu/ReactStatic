@@ -39,6 +39,8 @@
 //                        browser must allow autoplay: chrome and firefox are told to), through a
 //                        gain of 0 unless --audible; the worklet's counters go into summary.json
 //   --audible            really play it (Chrome and Firefox are otherwise muted as well)
+//   --audio-latency MS   how far the device plays behind the mix (default: the page's own default);
+//                        summary.json's audio.trace is the lag half second by half second
 // Common options:
 //   --browser B          chrome (default), firefox, safari
 //   --headless           chrome/firefox without a window (software or no vsync: not for timing)
@@ -94,7 +96,7 @@ if (!existsSync(join(GAME, 'mbr.exe'))) { console.error(`no mbr.exe in ${GAME}: 
 
 // ------------------------------------------------------------ run configuration
 const cfg = { env: {}, files: {}, seed: [], resetUser: !opt['keep-user'], persist: !!opt['keep-user'], collect: true, report: `/__dev/result/${name}` };
-if (opt.audio) cfg.audio = { autostart: true, mute: !opt.audible };
+if (opt.audio) cfg.audio = { autostart: true, mute: !opt.audible, ...(opt['audio-latency'] ? { latency: Number(opt['audio-latency']) } : {}) };
 const served = new Map(); // /__dev/user/N -> host file
 function seedFile(guestRel, hostFile) {
   const id = `/__dev/user/${served.size}`;

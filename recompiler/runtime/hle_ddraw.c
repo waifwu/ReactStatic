@@ -1583,8 +1583,9 @@ void hle_gfx_stats(char *out, size_t n)
     gfx_stats(&d, &t, &u);
     int live = 0;
     for (int i = 1; i < MAX_SURF; i++) live += surfs[i].live;
-    snprintf(out, n, "surfaces created %lu, freed %lu, live %d; locks %lu; draws %lu (%lu triangles); texture uploads %lu; "
-             "keyed copies on the GPU %lu", n_surf_created, n_surf_freed, live, n_locks, d, t, u, n_gpu_blts);
+    snprintf(out, n, "surfaces created %lu, freed %lu, live %d; locks %lu; draws %lu (%lu triangles) sent in %lu lots; "
+             "texture uploads %lu; keyed copies on the GPU %lu", n_surf_created, n_surf_freed, live, n_locks, d, t,
+             gfx_flush_count(), u, n_gpu_blts);
 }
 
 /* ------------------------------------------------------------------ exports */

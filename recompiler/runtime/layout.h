@@ -12,8 +12,15 @@
 #define EXIT_RET_MAGIC     0x003FFFE0u  /* return address of the PE entry point */
 #define IMAGE_LO           0x00400000u
 #define IMAGE_HI           0x00A63000u
-#define GUEST_HEAP_LO      0x01000000u  /* HeapAlloc / GlobalAlloc / VirtualAlloc */
-#define GUEST_HEAP_HI      0x30000000u
+/* The heap, four parts (allocators in hle_kernel32.c). Sized from measured peaks, not from
+ * what Windows offers, because in the wasm build all of [0, GUEST_TOP) is one fixed block
+ * the browser must find room for (PROGRESS-wasm.md, "Memory"). */
+#define GUEST_HEAP_LO      0x01000000u  /* small blocks of HeapAlloc / GlobalAlloc, 32 MiB */
+#define GUEST_REGION_LO    0x03000000u  /* 64 KB-granular regions: large blocks, HLE-internal memory, 304 MiB */
+#define GUEST_REGION_HI    0x16000000u
+#define GUEST_VA_LO        GUEST_REGION_HI /* VirtualAlloc, 16 MiB */
+#define GUEST_ARENA_LO     0x17000000u  /* DirectSound buffers and file views, 48 MiB */
+#define GUEST_HEAP_HI      0x1A000000u
 #define GUEST_TOP          GUEST_HEAP_HI /* nothing guest-visible lies above this (wasm: the host's own data starts here) */
 /* Main-thread TEB and PEB. Windows puts them just below 2 GB (0x7FFDE000); they sit in the
  * gap above the stack instead, so that the whole guest space ends at GUEST_TOP and a wasm

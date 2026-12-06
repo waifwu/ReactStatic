@@ -193,7 +193,7 @@ int main(int argc, char **argv)
             if (a == 0x00400000u) { /* the image: skip the header page, which is this program's own */
                 memcpy((void *)0x00401000u, in + p + 0x1000, len - 0x1000);
             } else if ((a == 0x01000000u && (uintptr_t)game_heap == a && len <= sizeof game_heap) ||
-                       (a == 0x28000000u && (uintptr_t)game_arena == a && len <= sizeof game_arena)) {
+                       (a == 0x17000000u && (uintptr_t)game_arena == a && len <= sizeof game_arena)) {
                 memcpy((void *)(uintptr_t)a, in + p, len);
             } else {
                 fixed(a, len);

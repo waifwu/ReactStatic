@@ -23,6 +23,7 @@
 #include "hle.h"
 #include "hle_file.h"
 #include "hle_thread.h"
+#include "hle_sound.h"
 
 #include <emscripten.h>
 #include "host_async.h"
@@ -186,6 +187,7 @@ static double read_at(int fd, uint32_t buf, uint32_t n, int only)
             int id = js_fs_read_begin(fds[fd].vfd, buf, n, fds[fd].pos, only);
             while ((r = js_fs_read_poll(id)) == -3) thr_pause(1); /* the other threads run meanwhile */
         } else {
+            snd_pump(); /* the main thread waits for the network: the sound ahead of the mix covers it */
             r = js_fs_read_async(fds[fd].vfd, buf, n, fds[fd].pos, only);
         }
     }
@@ -362,5 +364,9 @@ int hf_fill_begin(int fd, uint32_t buf, uint32_t n)
 }
 
 uint32_t hf_fill_got(int ticket, int *done) { return (uint32_t)js_fs_fill_got(ticket, done); }
-void hf_fill_wait(int ticket, uint32_t bytes) { js_fs_fill_wait(ticket, bytes); }
+void hf_fill_wait(int ticket, uint32_t bytes)
+{
+    snd_pump(); /* as before any wait of the main thread (read_at) */
+    js_fs_fill_wait(ticket, bytes);
+}
 void hf_fill_end(int ticket) { js_fs_fill_end(ticket); }

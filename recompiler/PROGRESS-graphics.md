@@ -64,7 +64,7 @@ Measurements below are from the commits on this branch. They were run headless a
 | 2220–2820 | battle | 76–90 | 90–98 % | the stage is "Random", which the game draws from its date-seeded RNG: a different stage and a different fight |
 
 - **Streaks are seed-dependent (measured).** Two native runs with different `MBR_EPOCH` differ from each other at 1770/1860/2070 by 11.7/12.1/5.4 % of pixels, the same size as native vs reference (11.4/14.5/6.4 % in that pair of runs). With the same epoch, two runs are identical.
-- **Frame 1950 lag (measured).** Among native frames 1930–2010, reference frame 1950 best matches native frame 1974 (mean diff 1.03, next best 1975 and 1973). Why native character select runs 24 frames behind at this point is not established. The VS COM run's loading screen is 24 frames *shorter* natively (27 vs 51) **[A: probably the same loader timing]**.
+- **Frame 1950 lag (measured).** Among native frames 1930–2010, reference frame 1950 best matches native frame 1974 (mean diff 1.03, next best 1975 and 1973). Why native character select runs 24 frames behind at this point was not established then. Probably (not checked against the reference) the portrait loader's sleeps: thread 0x4039e0 reads five pictures per character and the unpacker sleeps 1 ms about five times in each, and on the virtual clock every one of those sleeps takes a whole frame, 30 frames where Windows takes about 6. Real-time runs now take such sleeps out of the loader's time slice (`hle_thread.c`, `sleep_in_slice`); the virtual clock is unchanged, so this comparison still shows the lag. Only sleeps of up to 4 ms are taken that way (since 2026-11-27): the first version took any sleep that fitted the slice, and the BGM fade-out thread's `Sleep(14)` fits a 14.67 ms slice, so two volume steps could run back to back (found in review; in one real-time native run from character select into a fight 2 such sleeps had fitted). With the limit a character's five pictures arrive at the same frames as before it (+12 to +20 after the key, 139 sleeps taken out of slices in both runs). The VS COM run's loading screen is 24 frames *shorter* natively (27 vs 51) **[A: probably the same loader timing]**.
 - **Not pixel-verified:** no frame containing A1R5G5B5 textures, fighter sprites or effects has been compared pixel for pixel with the reference, because no reference battle shot shares a seed with a native run. They are checked by eye only: fighters, shadows, hit sparks, combo counter, HUD.
 - **Scene sequence**: identical up to the battle. Title 962 frames, menus 718, character select 459, loading 27, then battle; the reference's recording of `vs_com_record5.txt` also shows title 962, menus 508, character select 459.
 
@@ -248,3 +248,30 @@ So the block comes from the script's inputs, not the port **[A: the residue in `
 - **Other replays:** only VS04 (#5) and #8 were played natively against the reference. #3–#13 are untested natively.
 - **24-bit replays:** #12 and #13 were recorded at 24-bit precision. The native build has no option to switch the FPU to 24-bit at `CreateDevice` (the probe's `MBPROBE_FPU_PC`), so they cannot be checked yet.
 - **v7 in the reference:** the reference's archived logs were not regenerated under v7.
+
+## 2026-12-03: what a draw costs in GL calls
+
+Asked for: no GL state set twice, no vertex buffer allocated per draw, consecutive draws merged, 32-bit textures uploaded without a CPU pass, and only the changed part of the keyed copy's source uploaded. Each was measured before it was built; two were built.
+
+**Built (`gfx_gl.c`).**
+- **State is set where it differs.** A draw set the framebuffer, viewport, program, vertex array, eight uniforms, two textures with their samplers, blending, the colour mask and the scissor every time, and put three of them back: 27 or 28 GL calls for an indexed draw. `gl` and `un` now hold what was last set. Everything that is not a draw (uploads, clears, readbacks, the keyed copy, present) begins with `gl_leave_draw()`, which restores what a draw used to restore itself (scissor test off, all four channels written, the driver's dither on) and forgets the bindings; so those functions run in the GL state they always had. Every entry starts as "not known", the blend factors too: they first started at 0, which is a real pair (`GL_ZERO`, `GL_ZERO`), so a first blended draw asking for exactly that would have been left with GL's own start (`GL_ONE`, `GL_ZERO`). Found in review, not in a picture: the runs below are the same with either start.
+- **Draws are collected and sent together.** `gfx_draw` copies the vertices, indices and state into arrays; the next call that is not a draw uploads the two arrays once and issues the draws in their order, each with its own state. GL gets the same commands in the same order, except that all vertex data is there before the first draw. Before, every draw replaced both buffers (`glBufferData` twice).
+
+| Unattended run | Draws | Buffer uploads before | Now |
+|---|---|---|---|
+| Recorded VS COM match (`vs_com_record5.txt`, 7,672 frames) | 192,839 | 385,678 | 15,368 (7,684 lots) |
+| Story (`trace_story.txt`, 11,250 frames) | 2,059,403 | 4,118,806 | 22,880 (11,440 lots) |
+
+Time for the whole run in headless Chrome 159 (JSPI, unpaced, no dumps, machine otherwise idle, Apple M2): Story **8.39 and 8.51 s before, 2.59 and 2.74 s now**; the match 6.40 s before, 5.91 s now (one run each; the match is mostly the game's own code and its loads).
+
+**Measured and not built.**
+- **Merging draws:** of those 192,839 and 2,059,403 draws not one had the same target, state and textures as the draw before it. Every sprite, tile and glyph is its own texture, so only an atlas could merge them. All draws are triangle lists (plus 520 line lists in the match): no strips or fans to convert.
+- **A ring of `glBufferSubData`:** not used for the collected upload. A write into a buffer that earlier draws still read from makes a tile-based GPU copy or wait, and WebGL2 has no unsynchronised mapping; one fresh allocation per lot has no such case, and there are one or two lots a frame.
+- **32-bit uploads without the CPU swizzle** (BGRA taken as RGBA and swapped in the shader): the swizzle of every A8R8G8B8 upload of a run took **6.4 ms in the match (72 uploads, 8.1 Mpx) and 8.1 ms in Story (164 uploads, 12.9 Mpx)** in Chrome, in total. The 16-bit formats, which that would not touch, took 13.4 and 60.8 ms. Against that: a format branch in the fragment shader for every pixel of every draw.
+- **Partial upload of the keyed copy's source** (`blt_on_gpu`): the source was rebuilt 26 times in the Story run (10,018 keyed copies) and once in the match: 7.0 ms of conversion and 1.7 ms of upload for the whole run. The game's `Lock` rectangles are not tracked today; doing so would buy at most that.
+
+**Checked.** Five unattended runs (title, the recorded match, the VS04 replay, the match with sound, Story), 537 frame dumps: every dump pixel-identical and every `frames.log` identical to the build before, natively and in headless Chrome with the JSPI and the Asyncify build; the two canvas captures of the title run identical as well. (Run again, with the same result, after the blend factors' start was corrected.)
+
+The game's 16-bit full-screen mode (`MBR_FULLSCREEN=1 MBR_COLOR_DEPTH=16`: an R5G6B5 target, the shader's dither, the driver's dither off for draws and on again for everything else, which is now part of the shadow) was run natively with the binary from before and the new one: the same match, 198 dumps, all pixel-identical.
+
+**Not checked.** Firefox, Safari, a phone; the 16-bit mode in a browser; the opening movie (it presents through `gfx_present`, which leaves draw state first).

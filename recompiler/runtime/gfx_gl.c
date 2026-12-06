@@ -122,6 +122,66 @@ static GLint u_rt, u_s0a, u_s0b, u_s1a, u_s1b, u_misc, u_tfactor, u_dither;
 static unsigned long n_draws, n_tris, n_uploads;
 static char renderer_name[256];
 
+/* ------------------------------------------------------------------ what GL has been told
+ * A draw used to set everything it depends on, every time: the framebuffer, the viewport, the
+ * program, the vertex array, eight uniforms, two textures and their samplers, blending, the
+ * colour mask and the scissor, about thirty calls, and then put three of them back. In the
+ * browser each of those is a call from wasm into JavaScript and a command for the GPU process
+ * whether or not it changes anything, and consecutive draws mostly differ in a texture or in
+ * nothing. `gl` is what was last set, and a draw sets only what differs.
+ *
+ * Only gfx_draw works this way. Everything else in this file (uploads, clears, readbacks, the
+ * keyed copy, present) begins with gl_leave_draw(), which puts back what a draw used to put
+ * back itself (scissor test off, all four colour channels written, the driver's dither on: GL
+ * is then in the state those functions have always run in) and forgets the bindings they are
+ * about to change. The uniforms are the draw program's own, which nothing else uses, so they
+ * stay known. */
+#define GL_UNKNOWN 0xFFFFFFFFu
+static struct {
+    GLuint fbo, prog, vao;
+    int vw, vh;                 /* viewport (always from 0, 0); -1 unknown */
+    int unit;                   /* active texture unit; -1 unknown */
+    GLuint tex[2], smp[2];
+    int blend;                  /* 0 off, 1 on, -1 unknown */
+    GLenum sf, df;              /* GL_UNKNOWN until a draw sets them (0 would be GL_ZERO, GL_ZERO: a pair a draw can ask for) */
+    int rgb_only;               /* colour mask: 1 alpha kept, 0 all four written */
+    int scissor;                /* scissor test on */
+    int sx, sy, sw, sh;         /* scissor box; sw -1 unknown */
+    int dither;                 /* GL_DITHER on */
+} gl = { GL_UNKNOWN, GL_UNKNOWN, GL_UNKNOWN, -1, -1, -1, { GL_UNKNOWN, GL_UNKNOWN }, { GL_UNKNOWN, GL_UNKNOWN }, -1, GL_UNKNOWN, GL_UNKNOWN, 0, 0, 0, 0, -1, 0, 1 };
+static struct {
+    int known;
+    float rt[2];
+    int s[2][8], misc[4], dither;
+    uint32_t tfactor;
+} un;
+
+static void batch_flush(void);
+
+static void gl_leave_draw(void)
+{
+    batch_flush();
+    if (gl.scissor) { glDisable(GL_SCISSOR_TEST); gl.scissor = 0; }
+    if (gl.rgb_only) { glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); gl.rgb_only = 0; }
+    if (!gl.dither) { glEnable(GL_DITHER); gl.dither = 1; }
+    gl.fbo = gl.prog = gl.vao = GL_UNKNOWN;
+    gl.vw = gl.vh = -1;
+    gl.unit = -1;
+    gl.tex[0] = gl.tex[1] = gl.smp[0] = gl.smp[1] = GL_UNKNOWN;
+    gl.blend = -1;
+    gl.sw = -1;
+}
+
+static void gl_texture(int unit, GLuint tex, GLuint smp)
+{
+    if (gl.tex[unit] != tex) {
+        if (gl.unit != unit) { glActiveTexture(GL_TEXTURE0 + (GLenum)unit); gl.unit = unit; }
+        glBindTexture(GL_TEXTURE_2D, tex);
+        gl.tex[unit] = tex;
+    }
+    if (gl.smp[unit] != smp) { glBindSampler((GLuint)unit, smp); gl.smp[unit] = smp; }
+}
+
 static GLuint compile(GLenum type, const char *body)
 {
     const char *src[2] = { GLSL_VERSION, body };
@@ -238,6 +298,7 @@ int gfx_texture_new(void)
 
 void gfx_texture_upload(int t, int w, int h, const uint8_t *rgba)
 {
+    gl_leave_draw();
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, textures[t]);
     if (tex_w[t] == w && tex_h[t] == h) {
@@ -255,6 +316,7 @@ void gfx_texture_upload(int t, int w, int h, const uint8_t *rgba)
 void gfx_texture_free(int t)
 {
     if (t <= 0 || t >= MAX_TEX || !tex_used[t]) return;
+    gl_leave_draw();
     glDeleteTextures(1, &textures[t]);
     tex_used[t] = 0;
 }
@@ -264,6 +326,7 @@ int gfx_target_new(int w, int h) { return gfx_target_new_fmt(w, h, GFX_FMT_RGBA8
 int gfx_target_new_fmt(int w, int h, int fmt)
 {
     if (n_rt >= MAX_RT) { fprintf(stderr, "gfx: out of render targets\n"); exit(1); }
+    gl_leave_draw();
     Target *t = &rts[n_rt];
     t->w = w;
     t->h = h;
@@ -296,6 +359,7 @@ int gfx_target_new_fmt(int w, int h, int fmt)
 void gfx_target_clear(int rt, int x0, int y0, int x1, int y1, uint32_t argb)
 {
     Target *t = &rts[rt];
+    gl_leave_draw();
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     glViewport(0, 0, t->w, t->h);
     if (x0 < 0) x0 = 0;
@@ -316,6 +380,7 @@ void gfx_target_clear(int rt, int x0, int y0, int x1, int y1, uint32_t argb)
 void gfx_target_read(int rt, uint8_t *rgba)
 {
     Target *t = &rts[rt];
+    gl_leave_draw();
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     glReadPixels(0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 }
@@ -323,6 +388,7 @@ void gfx_target_read(int rt, uint8_t *rgba)
 void gfx_target_write(int rt, const uint8_t *rgba)
 {
     Target *t = &rts[rt];
+    gl_leave_draw();
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, t->color);
     if (t->fmt == GFX_FMT_RGB565) {
@@ -378,63 +444,166 @@ static GLuint sampler_for(const GfxStage *s)
     return p->s;
 }
 
-void gfx_draw(int rt, const GfxState *s, int prim, const GfxVertex *v, int nv, const uint16_t *idx, int ni)
+/* Everything a draw depends on except its vertices, set where it differs from what GL has. */
+static void draw_state(int rt, const GfxState *s)
 {
     Target *t = &rts[rt];
-    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
-    glViewport(0, 0, t->w, t->h);
-    glUseProgram(prog);
-    glBindVertexArray(vao);
-    glUniform2f(u_rt, (float)t->w, (float)t->h);
+    if (gl.fbo != t->fbo) { glBindFramebuffer(GL_FRAMEBUFFER, t->fbo); gl.fbo = t->fbo; }
+    if (gl.vw != t->w || gl.vh != t->h) { glViewport(0, 0, t->w, t->h); gl.vw = t->w; gl.vh = t->h; }
+    if (gl.prog != prog) { glUseProgram(prog); gl.prog = prog; }
+    if (gl.vao != vao) { glBindVertexArray(vao); gl.vao = vao; }
+    const int fresh = !un.known;
+    un.known = 1;
+    if (fresh || un.rt[0] != (float)t->w || un.rt[1] != (float)t->h) {
+        un.rt[0] = (float)t->w;
+        un.rt[1] = (float)t->h;
+        glUniform2f(u_rt, un.rt[0], un.rt[1]);
+    }
     int stage_on[2] = { s->st[0].colorop > 1, s->st[0].colorop > 1 && s->st[1].colorop > 1 };
     for (int i = 0; i < 2; i++) {
         const GfxStage *g = &s->st[i];
         int has = stage_on[i] && g->tex > 0 && tex_used[g->tex];
-        glUniform4i(i ? u_s1a : u_s0a, stage_on[i] ? g->colorop : 1, g->carg1, g->carg2, g->alphaop);
-        glUniform4i(i ? u_s1b : u_s0b, g->aarg1, g->aarg2, has, g->texcoord);
-        glActiveTexture(GL_TEXTURE0 + (GLenum)i);
-        glBindTexture(GL_TEXTURE_2D, has ? textures[g->tex] : white_tex);
-        glBindSampler((GLuint)i, has ? sampler_for(g) : 0);
+        const int v[8] = { stage_on[i] ? g->colorop : 1, g->carg1, g->carg2, g->alphaop, g->aarg1, g->aarg2, has, g->texcoord };
+        if (fresh || memcmp(un.s[i], v, 4 * sizeof(int))) glUniform4i(i ? u_s1a : u_s0a, v[0], v[1], v[2], v[3]);
+        if (fresh || memcmp(un.s[i] + 4, v + 4, 4 * sizeof(int))) glUniform4i(i ? u_s1b : u_s0b, v[4], v[5], v[6], v[7]);
+        memcpy(un.s[i], v, sizeof v);
+        gl_texture(i, has ? textures[g->tex] : white_tex, has ? sampler_for(g) : 0);
     }
-    glUniform4i(u_misc, s->specular_enable, s->alphatest_enable, s->alphafunc, s->alpharef);
+    const int misc[4] = { s->specular_enable, s->alphatest_enable, s->alphafunc, s->alpharef };
+    if (fresh || memcmp(un.misc, misc, sizeof misc)) {
+        memcpy(un.misc, misc, sizeof misc);
+        glUniform4i(u_misc, misc[0], misc[1], misc[2], misc[3]);
+    }
     int dither = t->fmt != GFX_FMT_RGBA8 && s->dither_enable ? (t->fmt == GFX_FMT_RGB565 ? 1 : 2) : 0;
-    glUniform1i(u_dither, dither);
-    if (t->fmt != GFX_FMT_RGBA8) glDisable(GL_DITHER); /* only the shader's dither, not the driver's */
-    glUniform4f(u_tfactor, (float)((s->tfactor >> 16) & 255) / 255.f, (float)((s->tfactor >> 8) & 255) / 255.f,
-                (float)(s->tfactor & 255) / 255.f, (float)(s->tfactor >> 24) / 255.f);
+    if (fresh || un.dither != dither) { un.dither = dither; glUniform1i(u_dither, dither); }
+    const int drv_dither = t->fmt == GFX_FMT_RGBA8; /* a 16-bit target: only the shader's dither, not the driver's */
+    if (gl.dither != drv_dither) {
+        if (drv_dither) glEnable(GL_DITHER);
+        else glDisable(GL_DITHER);
+        gl.dither = drv_dither;
+    }
+    if (fresh || un.tfactor != s->tfactor) {
+        un.tfactor = s->tfactor;
+        glUniform4f(u_tfactor, (float)((s->tfactor >> 16) & 255) / 255.f, (float)((s->tfactor >> 8) & 255) / 255.f,
+                    (float)(s->tfactor & 255) / 255.f, (float)(s->tfactor >> 24) / 255.f);
+    }
     if (s->blend_enable) {
         GLenum sf, df;
         if (s->srcblend == 12) { sf = GL_SRC_ALPHA; df = GL_ONE_MINUS_SRC_ALPHA; }      /* BOTHSRCALPHA */
         else if (s->srcblend == 13) { sf = GL_ONE_MINUS_SRC_ALPHA; df = GL_SRC_ALPHA; } /* BOTHINVSRCALPHA */
         else { sf = blend_factor(s->srcblend, 1); df = blend_factor(s->destblend, 0); }
-        glEnable(GL_BLEND);
-        glBlendFunc(sf, df);
-    } else {
+        if (gl.blend != 1) { glEnable(GL_BLEND); gl.blend = 1; }
+        if (gl.sf != sf || gl.df != df) { glBlendFunc(sf, df); gl.sf = sf; gl.df = df; }
+    } else if (gl.blend != 0) {
         glDisable(GL_BLEND);
+        gl.blend = 0;
     }
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE); /* X8R8G8B8 target: alpha stays 1 */
+    if (!gl.rgb_only) { glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE); gl.rgb_only = 1; } /* X8R8G8B8 target: alpha stays 1 */
     int x0 = s->vp_x, y0 = s->vp_y, x1 = s->vp_x + s->vp_w, y1 = s->vp_y + s->vp_h;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > t->w) x1 = t->w;
     if (y1 > t->h) y1 = t->h;
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(GfxVertex) * (size_t)nv), v, GL_STREAM_DRAW);
-    GLenum mode = prim == GFX_LINES ? GL_LINES : prim == GFX_POINTS ? GL_POINTS : prim == GFX_LINESTRIP ? GL_LINE_STRIP
-                : prim == GFX_TRIANGLESTRIP ? GL_TRIANGLE_STRIP : prim == GFX_TRIANGLEFAN ? GL_TRIANGLE_FAN : GL_TRIANGLES;
-    if (idx) {
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(2 * (size_t)ni), idx, GL_STREAM_DRAW);
-        glDrawElements(mode, ni, GL_UNSIGNED_SHORT, 0);
-    } else {
-        glDrawArrays(mode, 0, nv);
+    const int sw = x1 > x0 ? x1 - x0 : 0, sh = y1 > y0 ? y1 - y0 : 0;
+    if (!gl.scissor) { glEnable(GL_SCISSOR_TEST); gl.scissor = 1; }
+    if (gl.sx != x0 || gl.sy != y0 || gl.sw != sw || gl.sh != sh) {
+        glScissor(x0, y0, sw, sh);
+        gl.sx = x0; gl.sy = y0; gl.sw = sw; gl.sh = sh;
     }
-    glDisable(GL_SCISSOR_TEST);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    if (t->fmt != GFX_FMT_RGBA8) glEnable(GL_DITHER);
+}
+
+/* ------------------------------------------------------------------ draws, collected
+ * A draw is not sent at once. Its vertices and indices are added to one array each and the
+ * draw is noted (target, state, range); the next thing that is not a draw (an upload, a clear,
+ * a readback, the keyed copy, present: gl_leave_draw) sends what has collected: the two arrays
+ * go to the buffers in one upload each, then the draws go out in their order, each with its own
+ * state. What GL is asked to do, and in which order, is what it was before, except that the
+ * vertex data of every draw is already there when the first one runs.
+ *
+ * Before, each draw replaced both buffers with its own few vertices (glBufferData twice, which
+ * allocates the storage anew each time): 50 allocations a frame in a fight and 370 in Story
+ * Mode, each a round trip to the GPU process in the browser. Now it is two per flush, and a
+ * frame has one to three flushes.
+ *
+ * The draws themselves are not merged. That was measured before anything was built for it: of
+ * 192,839 draws in a recorded match and 2,059,403 in a Story run, not one had the same
+ * textures and state as the draw before it (every sprite, tile and glyph is its own texture),
+ * and all of them are triangle lists already, so there is nothing to join and no strip or fan
+ * to convert.
+ *
+ * Not a ring of glBufferSubData either: a write into a buffer that draws still in flight read
+ * from makes a tile-based phone GPU copy the buffer or wait (WebGL2 has no unsynchronised
+ * mapping to say the ranges do not overlap), and one fresh allocation per flush has no such
+ * case.
+ *
+ * Indices are 16-bit as the game's are, counted from the start of the upload, so a flush is
+ * forced before the vertices of one upload pass 65,536 (never seen: a frame has a few thousand). */
+typedef struct { int rt, prim, first, count, indexed; GfxState s; } Cmd;
+static Cmd *cmds;
+static GfxVertex *bv;
+static uint16_t *bi;
+static int n_cmds, cap_cmds, n_bv, cap_bv, n_bi, cap_bi;
+static unsigned long n_flushes;
+
+static void batch_flush(void)
+{
+    if (!n_cmds) return;
+    if (gl.vao != vao) { glBindVertexArray(vao); gl.vao = vao; } /* the index buffer binding is the vertex array's */
+    /* GL_ARRAY_BUFFER is not: `vbo` is simply still bound from gfx_init, the only place this file
+     * binds one (the other two vertex arrays have no arrays). A second vertex buffer anywhere
+     * would have to bind `vbo` back here. */
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(GfxVertex) * (size_t)n_bv), bv, GL_STREAM_DRAW);
+    if (n_bi) glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(2 * (size_t)n_bi), bi, GL_STREAM_DRAW);
+    for (int i = 0; i < n_cmds; i++) {
+        const Cmd *c = &cmds[i];
+        draw_state(c->rt, &c->s);
+        GLenum mode = c->prim == GFX_LINES ? GL_LINES : c->prim == GFX_POINTS ? GL_POINTS : c->prim == GFX_LINESTRIP ? GL_LINE_STRIP
+                    : c->prim == GFX_TRIANGLESTRIP ? GL_TRIANGLE_STRIP : c->prim == GFX_TRIANGLEFAN ? GL_TRIANGLE_FAN : GL_TRIANGLES;
+        if (c->indexed) glDrawElements(mode, c->count, GL_UNSIGNED_SHORT, (void *)(2 * (size_t)c->first));
+        else glDrawArrays(mode, c->first, c->count);
+    }
+    n_cmds = n_bv = n_bi = 0;
+    n_flushes++;
+}
+
+void gfx_draw(int rt, const GfxState *s, int prim, const GfxVertex *v, int nv, const uint16_t *idx, int ni)
+{
+    if (nv <= 0 || (idx && ni <= 0)) return;
+    if (idx && n_bv + nv > 65536) batch_flush();
+    if (n_cmds == cap_cmds) {
+        cap_cmds = cap_cmds ? 2 * cap_cmds : 256;
+        cmds = realloc(cmds, sizeof *cmds * (size_t)cap_cmds);
+    }
+    if (n_bv + nv > cap_bv) {
+        cap_bv = 2 * (n_bv + nv) + 1024;
+        bv = realloc(bv, sizeof *bv * (size_t)cap_bv);
+    }
+    if (idx && n_bi + ni > cap_bi) {
+        cap_bi = 2 * (n_bi + ni) + 4096;
+        bi = realloc(bi, sizeof *bi * (size_t)cap_bi);
+    }
+    if (!cmds || !bv || (idx && !bi)) { fprintf(stderr, "gfx: out of memory\n"); exit(1); }
+    Cmd *c = &cmds[n_cmds++];
+    c->rt = rt;
+    c->prim = prim;
+    c->indexed = idx != NULL;
+    c->s = *s;
+    memcpy(bv + n_bv, v, sizeof *v * (size_t)nv);
+    if (idx) {
+        c->first = n_bi;
+        c->count = ni;
+        for (int i = 0; i < ni; i++) bi[n_bi + i] = (uint16_t)(idx[i] + n_bv);
+        n_bi += ni;
+    } else {
+        c->first = n_bv;
+        c->count = nv;
+    }
+    n_bv += nv;
     n_draws++;
     if (prim == GFX_TRIANGLES) n_tris += (unsigned long)(idx ? ni : nv) / 3;
 }
+
+unsigned long gfx_flush_count(void) { return n_flushes; }
 
 /* Sharp bilinear (host_present_rect mode 2). The frame is first enlarged k times with nearest
  * into an RGBA8 renderbuffer, k = the scale rounded up, then shrunk to its final size with
@@ -511,15 +680,18 @@ static const char *UP_FS =
     "    for (int i = 0; i < 4; i++) row += wx[i] * c[j * 4 + i];\n"
     "    v += wy[j] * row;\n"
     "  }\n"
-    "  vec3 mn[4], mx[4];\n" /* 3 x 3 minimum and maximum around the four nearest pixels */
-    "  for (int m = 0; m < 4; m++) {\n"
-    "    int cx = 1 + (m & 1), cy = 1 + (m >> 1);\n"
-    "    vec3 a = c[cy * 4 + cx], z = a;\n"
-    "    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec3 e = c[(cy + j) * 4 + cx + i]; a = min(a, e); z = max(z, e); }\n"
-    "    mn[m] = a; mx[m] = z;\n"
-    "  }\n"
-    "  vec3 lo = mix(mix(mn[0], mn[1], t.x), mix(mn[2], mn[3], t.x), t.y);\n"
-    "  vec3 hi = mix(mix(mx[0], mx[1], t.x), mix(mx[2], mx[3], t.x), t.y), r = hi - lo;\n"
+    "  vec3 cn = min(min(c[5], c[6]), min(c[9], c[10])), cx = max(max(c[5], c[6]), max(c[9], c[10]));\n"
+    "  vec3 tn = min(c[1], c[2]), tx = max(c[1], c[2]);\n"
+    "  vec3 bn = min(c[13], c[14]), bx = max(c[13], c[14]);\n"
+    "  vec3 ln = min(c[4], c[8]), lx = max(c[4], c[8]);\n"
+    "  vec3 rn = min(c[7], c[11]), rx = max(c[7], c[11]);\n"
+    "  vec3 ctn = min(cn, tn), ctx = max(cx, tx), cbn = min(cn, bn), cbx = max(cx, bx);\n"
+    "  vec3 mn0 = min(ctn, min(ln, c[0])),  mx0 = max(ctx, max(lx, c[0]));\n"
+    "  vec3 mn1 = min(ctn, min(rn, c[3])),  mx1 = max(ctx, max(rx, c[3]));\n"
+    "  vec3 mn2 = min(cbn, min(ln, c[12])), mx2 = max(cbx, max(lx, c[12]));\n"
+    "  vec3 mn3 = min(cbn, min(rn, c[15])), mx3 = max(cbx, max(rx, c[15]));\n"
+    "  vec3 lo = mix(mix(mn0, mn1, t.x), mix(mn2, mn3, t.x), t.y);\n"
+    "  vec3 hi = mix(mix(mx0, mx1, t.x), mix(mx2, mx3, t.x), t.y), r = hi - lo;\n"
     "  float s = 0.5 * (u_scale.x + u_scale.y);\n"
     "  vec3 g = mix(vec3(1.0), vec3(1.0 + u_gain * (s - 1.0)), smoothstep(0.08, 0.35, r));\n"
     "  vec3 x = clamp((v - lo) / max(r, vec3(1e-5)), 0.0, 1.0);\n"
@@ -577,6 +749,7 @@ void gfx_present(int rt)
 {
     Target *t = &rts[rt];
     int dw, dh;
+    gl_leave_draw();
     host_drawable_size(&dw, &dh);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
@@ -680,6 +853,7 @@ void gfx_target_blit_keyed(int rt, int tex, int sx, int sy, int dx, int dy, int 
 {
     Target *t = &rts[rt];
     if (!blt_prog) blt_init();
+    gl_leave_draw();
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     glViewport(0, 0, t->w, t->h);
     glUseProgram(blt_prog);

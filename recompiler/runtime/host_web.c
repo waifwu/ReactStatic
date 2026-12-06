@@ -76,6 +76,27 @@ EM_JS(void, js_host_keyboard, (uint8_t *keys, uint8_t *quit), {
  * which views this Emscripten version exports on Module */
 EM_JS(void, js_host_ready, (void), { Module.mbr.heap = HEAPU8; });
 
+/* MBR_LOW_LATENCY=1 (the page's "low latency" option): ask for a canvas that is shown without
+ * waiting for the page's own compositing (`desynchronized`, a hint: where the browser has no
+ * such path it is ignored, and where it has one the picture may tear). Emscripten's context
+ * attributes have no field for it, so the canvas's getContext adds it to whatever is asked.
+ * What the browser granted is logged and left for the page in Module.mbr.lowLatency. */
+EM_JS(void, js_canvas_low_latency, (void), {
+    const c = Module.canvas || document.querySelector('#canvas');
+    if (!c) return;
+    const get = c.getContext;
+    c.getContext = function (type, attrs) {
+        return get.call(this, type, Object.assign({}, attrs, { desynchronized: true }));
+    };
+});
+EM_JS(int, js_canvas_low_latency_granted, (void), {
+    const gl = GL.currentContext && GL.currentContext.GLctx;
+    const a = gl && gl.getContextAttributes && gl.getContextAttributes();
+    const granted = !!(a && a.desynchronized);
+    if (Module.mbr) Module.mbr.lowLatency = { asked: true, granted };
+    return granted ? 1 : 0;
+});
+
 int host_init(int w, int h)
 {
     hc.headless = env_int("MBR_HEADLESS", 0);
@@ -99,12 +120,17 @@ int host_init(int w, int h)
     /* With sharp scaling or upscale (MBR_SMOOTH=2 or 3) the page sizes the drawing buffer to
      * the canvas's device pixels (web/lib/fullscreen.js) and gfx_present scales the frame into it. */
     if (env_int("MBR_SMOOTH", 0) < 2) emscripten_set_canvas_element_size("#canvas", canvas_w, canvas_h);
+    const int low_latency = env_int("MBR_LOW_LATENCY", 0);
+    if (low_latency) js_canvas_low_latency();
     ctx = emscripten_webgl_create_context("#canvas", &a);
     if (ctx <= 0) {
         fprintf(stderr, "cannot create a WebGL2 context on #canvas (error %d)\n", (int)ctx);
         return -1;
     }
     emscripten_webgl_make_context_current(ctx);
+    if (low_latency)
+        fprintf(stderr, "low-latency canvas (MBR_LOW_LATENCY): %s\n",
+                js_canvas_low_latency_granted() ? "granted by this browser" : "asked for, not granted by this browser");
     js_host_ready();
     js_host_keyboard(hc.headless ? NULL : keys, &quit_req);
     return 0;
@@ -158,14 +184,24 @@ void host_sleep(double s)
  * refresh is within 1 ms of the deadline the deadline snaps to it, which locks the game
  * to a 60 Hz display (or every second refresh at 120 Hz) with no beat; otherwise the
  * deadline keeps its own cadence (a 144 Hz display then shows frames after 3, 2, 3, ...
- * refreshes). A stall of more than 250 ms restarts the cadence instead of catching up.
+ * refreshes; a 90 Hz one after 2, 1, 2, ...).
+ *
+ * A frame that comes a whole period late (a hitch: a long frame, a collection, a busy tab)
+ * restarts the cadence from that refresh instead of keeping its deadline. Keeping it left a
+ * debt that a display faster than the game then paid off: at 120 Hz every refresh was at or
+ * past the next deadline until the debt was gone, so after a 100 ms hitch the game ran a
+ * dozen frames at twice its speed (a 60 Hz display cannot pay, and only carried the debt).
+ * Within one period the deadline is kept: that is the cadence above, where a refresh is up to
+ * one refresh interval past the deadline as a matter of course. The test is a period less the
+ * same 1 ms as above, since a refresh that is one period late is so give or take its jitter.
  * rAF does not fire in a hidden tab, so the game pauses there. */
 MBR_ASYNC_JS(void, js_host_frame_wait, (double period), {
-    const P = Module.mbrPace || (Module.mbrPace = { last: 0 });
+    const P = Module.mbrPace || (Module.mbrPace = { last: 0, restarts: 0 });
     // A game speed above 60 (launcher, "Detailed configuration") can ask for more frames than
     // the display refreshes: while behind its own cadence, a frame then only yields a turn of
     // the event loop and does not wait for a refresh. At 60 this path is never taken.
-    if (period < 1000 / 60 - 0.5 && P.last !== 0) {
+    const fast = period < 1000 / 60 - 0.5; // being behind is how this mode runs: no restart within 250 ms
+    if (fast && P.last !== 0) {
         const now = performance.now();
         if (now >= P.last + period && now - (P.last + period) <= 250) {
             P.last += period;
@@ -179,10 +215,15 @@ MBR_ASYNC_JS(void, js_host_frame_wait, (double period), {
     }
     await new Promise((resolve) => {
         const tick = (ts) => {
-            const target = P.last + period;
-            if (P.last === 0 || ts - target > 250) { P.last = ts; resolve(); return; }
-            if (ts < target - 1) { requestAnimationFrame(tick); return; }
-            P.last = ts - target < 1 ? ts : target;
+            const target = P.last + period, late = ts - target;
+            if (P.last === 0 || late > 250 || (!fast && late >= period - 1)) {
+                if (P.last !== 0) P.restarts++;
+                P.last = ts;
+                resolve();
+                return;
+            }
+            if (late < -1) { requestAnimationFrame(tick); return; }
+            P.last = late < 1 ? ts : target;
             resolve();
         };
         requestAnimationFrame(tick);
@@ -211,11 +252,15 @@ void host_breathe(void)
     last = emscripten_get_now();
 }
 
-EM_JS(void, js_host_frame_mark, (unsigned frame, int presented), {
-    Module.mbr.onFrame(frame, presented, performance.now());
+/* shown: when the browser could first take the frame, host_now() seconds; 0 = now (it is
+ * presented where it is reported). A paced frame is presented and handed to the browser before
+ * its wait and reported after it (hle_frame.c); the page's latency readout wants the first. */
+EM_JS(void, js_host_frame_mark, (unsigned frame, int presented, double shown), {
+    const t = performance.now();
+    Module.mbr.onFrame(frame, presented, t, shown > 0 ? shown * 1000 : t);
 });
 
-void host_frame_mark(unsigned frame, int presented) { js_host_frame_mark(frame, presented); }
+void host_frame_mark(unsigned frame, int presented, double shown) { js_host_frame_mark(frame, presented, shown); }
 
 EM_JS(void, js_host_canvas_capture, (unsigned frame), {
     Module.mbr.onCanvas(frame, Module.canvas || document.querySelector('#canvas'));

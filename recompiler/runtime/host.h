@@ -62,6 +62,6 @@ void *host_sdl_window(void);
 /* Browser only. All three suspend the calling wasm stack and return later. */
 void host_frame_wait(void);         /* until the next 60 Hz frame boundary, on a display refresh */
 void host_breathe(void);            /* unpaced runs: give the event loop a turn every ~100 ms */
-void host_frame_mark(unsigned frame, int presented); /* frame-time log and progress for the page */
+void host_frame_mark(unsigned frame, int presented, double shown); /* frame-time log and progress for the page; shown: host_now() when the browser could first take it, 0 = now */
 void host_canvas_capture(unsigned frame);            /* test aid: PNG of the canvas itself, after a present */
 #endif

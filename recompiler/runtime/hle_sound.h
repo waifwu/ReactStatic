@@ -18,7 +18,8 @@ int snd_enabled(void);         /* MBR_SOUND, resolved: DirectSound is emulated *
 int snd_active(void);          /* a DirectSound object exists and the mixer runs */
 void snd_advance(void);        /* mix up to the sound clock; fires notifications */
 double snd_next_wake(void);    /* sound-clock time of the next notification crossing, or -1 */
-void snd_pump(void);           /* advance (and so feed the host FIFO); cheap when idle */
+void snd_pump(void);           /* advance, and bring the speculative mix beyond it up to date: called
+                                * where the main thread is about to wait (hle_dsound.c "speculation") */
 void snd_frame(unsigned frame);/* once per presented frame */
 void snd_report(FILE *f);      /* end-of-run counters */
 void snd_shutdown(void);       /* finish the capture file */

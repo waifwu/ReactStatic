@@ -60,7 +60,7 @@ Everything below was measured on 2026-11-23 on one machine: Apple M2 (8 cores), 
 **Chosen: guest address = offset in the wasm memory**, with Emscripten's own data moved above the guest space.
 
 - `rd32(a)` is `*(uint32_t *)a`: no base register, no add, nothing to reload after a store.
-- Link: `-sGLOBAL_BASE=0x30000000` (= `GUEST_TOP`). Measured layout: host static data `0x30000000–0x30145fac` (1.3 MiB), C stack `0x30145fb0–0x30345fb0` (2 MiB), malloc heap from there, memory size 832 MiB fixed (`GUEST_TOP` + 64 MiB). Linear memory starts zeroed and Emscripten touches nothing below the global base (checked with a toy program first), so the guest space needs no set-up. `mem_init` asserts all of this at start-up.
+- Link: `-sGLOBAL_BASE=0x30000000` (= `GUEST_TOP`; `0x1A000000` and 480 MiB since 2026-11-27, see "Compacted guest layout" below, which replaces the 832 MiB figures of this section). Measured layout: host static data `0x30000000–0x30145fac` (1.3 MiB), C stack `0x30145fb0–0x30345fb0` (2 MiB), malloc heap from there, memory size 832 MiB fixed (`GUEST_TOP` + 64 MiB). Linear memory starts zeroed and Emscripten touches nothing below the global base (checked with a toy program first), so the guest space needs no set-up. `mem_init` asserts all of this at start-up.
 - **Layout change needed:** the main thread's TEB and PEB sat at `0x7FFDE000`, which alone would have forced a 2 GiB memory. They moved into the unused 64 KiB between the stack top and the HLE data (`0x13E000`), in both builds. The game only reaches them through `fs:`; native `frames.log` hashes and title frames are unchanged by the move. The rest of the guest layout is the native one, address for address, which is what makes the browser's memory comparable with native byte for byte.
 - **Cost of the alternative (a base pointer):** not measured.
 - **Memory budget for a full match:**
@@ -240,7 +240,108 @@ Not measured as a table. In three consecutive unpaced headless Chrome runs on an
 1. **Run `tools/web_check.sh` after every runtime change**, in at least one browser: it takes about a minute and catches any divergence from native frame for frame.
 2. **Sound** (Phase 4): DirectSound on an AudioWorklet; the two BGM streamer fibers; `MapViewOfFile` as an awaited read (`vfs.prefetch`).
 3. **A person plays it:** a match by hand in each browser, then the settings page and gamepads (Phase 7).
-4. **Compact the guest layout** for small devices: regions from `0x02000000` and `VirtualAlloc` behind them would put `GUEST_TOP` near 400 MiB. It changes guest addresses, so it needs the native regression checks again.
+4. ~~Compact the guest layout~~ Done 2026-11-27: "Compacted guest layout" below.
 5. **Long paced runs** (10 minutes of battle) and a 120 Hz display, for the Phase 5 acceptance numbers.
 6. **A checked-memory debug build**, and a **precise `WaitForVerticalBlank` in the browser**. A wait that exists is done (finding 3), but there it ends on a late timer, so the game prints 46–78 Hz. Two candidates: wait for a `requestAnimationFrame` (a new host function; the display's real rate, which pauses in a hidden tab as the frame wait already does), or sleep to a few ms before the 1/60 s boundary and spin the rest, waiting for the next boundary when a timer overshoots.
 7. The remaining replays in the browser (Phase 6 runs them natively first).
+
+## Compacted guest layout (2026-11-27): 832 MiB to 480 MiB
+
+**Why.** A visitor of the public page reported that the game would not start: `WebAssembly.instantiate(): Out of memory: Cannot allocate Wasm memory for new instance` (Chrome's wording). The build's memory is one fixed block that the browser must set aside when the build starts, and it was 832 MiB for a game that touches 140 to 260 MiB. Their device and browser are not known, and the failure was not reproduced here; a smaller block is the part of it this project controls.
+
+**The layout** (`runtime/layout.h`, both builds; the Makefile now reads `GUEST_TOP` from it):
+
+| Area | Before | Now | Largest use measured |
+|---|---|---|---|
+| Small heap blocks | `0x01000000`, 112 MiB | `0x01000000`, 32 MiB | 6.9 MiB after 24 fights |
+| Regions (large blocks, surfaces, fiber stacks) | `0x08000000`, 384 MiB | `0x03000000`, 304 MiB | 192.8 MiB after 24 fights |
+| `VirtualAlloc` | `0x20000000`, 128 MiB | `0x16000000`, 16 MiB | never called |
+| Sound arena, file views | `0x28000000`, 128 MiB | `0x17000000`, 48 MiB | 26.2 MiB |
+| `GUEST_TOP` | `0x30000000` | `0x1A000000` | |
+| Host side (`WASM_HOST_MB`) | 64 MiB | 64 MiB | 10.9 MiB (Asyncify, in a fight) |
+| wasm memory | 832 MiB | 480 MiB | |
+
+The small heap still starts at `0x01000000`, so its blocks keep their addresses; regions are 64 KiB-granular from a 64 KiB-aligned base as before, so the low 16 bits the heap comment in `hle_kernel32.c` speaks of are unchanged.
+
+**How the sizes were measured** (native, unattended, sound on; the allocators are the same code in both builds):
+- All 18 characters as player 1 in VS COM against the default opponent: region peaks 116 to 156 MiB. The largest is Hisui & Kohaku (two characters' data).
+- Hisui & Kohaku against each of the 18: up to 183 MiB (the mirror match), arena top 26.2 MiB.
+- Sessions of 1, 3, 6, 12 and 24 consecutive VS COM fights with varying pairs, the first being that mirror match: 183.1, 185.1, 185.1, 187.9, 192.8 MiB. It creeps by about 0.4 MiB a fight and the number of live regions does not grow (437 to 524), so this is fragmentation, not a leak; the 304 MiB limit is 1.58 times the highest value seen.
+- The host side by its highest non-zero byte in Chrome: 6.9 MiB (JSPI) and 10.9 MiB (Asyncify) into a fight, 6.3 MiB in Story and in the idle intro. **Not measured during the MPEG opening movie** (pl_mpeg allocates there), which is why it was left at 64 MiB.
+
+**A full area now stops the run with a message** (`out of guest memory: ...`) instead of returning a null pointer to a game that does not check for one: in the wasm build a write through it would land in mapped memory unnoticed.
+
+**Checked.**
+- Native, old build against new, five unattended runs with sound (a recorded VS COM match, the VS04 replay playback, Story to frame 9,000, Arcade to frame 9,000, three consecutive fights to frame 21,839): the same end frame, the same file trace, `frames.log` identical in every column but wall-clock time, all 278 screenshots (every 250 frames) pixel-identical, and in all 281 memory dumps (the game's whole data section `0x476000`–`0xA63000` at frames 2,000 to 8,000, the actor block `0x7bfeec` at the scripts' own points) every differing word differs by exactly `-0x05000000` (31,374 pointers into regions) or `-0x11000000` (71, the 4 pointers into the sound arena in each dump); no other difference, none at an unaligned offset. As a first step only the arena and `VirtualAlloc` were moved: then only those 4 words differed.
+- Both rebuilt `.wasm` files declare 7,680 pages (480 MiB), initial = maximum.
+- Chrome (headless, JSPI and Asyncify, the local bundle): the Hisui & Kohaku mirror match loads and plays; JSPI also Story's text and the idle intro. 263 MiB of guest pages touched in that fight.
+- `tools/web_check.sh chrome jspi --headless` and `... asyncify --headless` (native baselines redone, the old ones kept in `out/check/native-before-layout-480`): title frames pixel-identical, `frames.log` and state hashes identical for the scripted match, the VS04 replay and the match with sound (capture and `sound.log` byte-identical); the replay still matches the reference playback 4,634 of 4,634 frames.
+- `tests/audio/check_mp3.sh` with the arena at its new address: 10,616,832 bytes compared, identical.
+- The page says what happened when the allocation fails (tested by making `WebAssembly.instantiate` throw Chrome's error) and no longer downloads the `.wasm` a second time for it.
+
+**Not checked.** The device that failed; a 32-bit browser; Firefox and Safari with the new builds; the opening movie. Characters that are not on a fresh save's select screen (unlockable ones, Arcade and Story bosses) were not in the sweep: one would have to need 111 MiB more than the largest pair measured to fill the regions. A session longer than 24 fights: the creep had not levelled off, and if it stays at 0.4 MiB a fight, some 250 to 300 fights without reloading the page would fill the regions and stop the game with the message above (about 450 with the old limit).
+
+## 2026-12-03: a paced frame is presented before its wait; a hitch restarts the cadence
+
+**Present before the wait (`hle_frame.c`).** The limiter override did what the original does: yield, wait for the frame's time, then present. In the browser the wait ends inside a display refresh's own callback, the keys are read right after it, and the game computes the next frame at once. That frame then lay finished through the whole next wait and went to the canvas a refresh later than it could have. Now a paced frame (`MBR_PACE`, a call that waits) is presented as soon as the game has drawn it, before the yield and the wait: the browser has it for the refresh it was computed in. That is one display refresh (16.7 ms at 60 Hz) less from a key to its picture whenever the frame is finished before the browser takes the page's picture, and never later than before.
+- Unpaced runs, the native build and limiter calls that do not wait keep the original order, so unattended frame dumps, state hashes and canvas captures are what they were (checked: below).
+- `MBR_CANVAS_AT` captures the canvas right after the present in both orders: after the wait the browser may already have taken and cleared it (`preserveDrawingBuffer` is off).
+- The frame report carries when the browser could first take the frame (`host_frame_mark(frame, presented, shown)`, `onFrame`'s fourth argument), since the report itself still comes after the wait. That is after the present and the frame's yield, not at the present: the browser takes nothing while the game still runs, and during a battle load the yield is where the loader works (up to 12 ms a frame). The bundle's input-latency readout uses it; the tracked test page ignores it.
+- **Not measured:** the gain on a display. A page cannot see when a picture is shown; the 16.7 ms is the reasoning above, not a photodiode.
+
+**Hitches (`host_web.c`, `js_host_frame_wait`).** A refresh that comes a whole frame period late (less the 1 ms the wait already allows) now restarts the cadence from that refresh. Before, the deadline was kept unless it was more than 250 ms behind, and a display faster than the game paid the debt off: every refresh was at or past the next deadline, so the game ran at the display's rate until it had caught up. Within one period the deadline is kept as before: that is how 90 and 144 Hz displays get their 2, 1, 2 and 3, 2, 3 cadence. A game speed above 60 (the launcher's setting) runs by being behind and keeps the old rule.
+
+The wait's logic run against simulated displays (`tools/pace_sim.mjs`: refresh timestamps with ±0.15 ms jitter, 3 ms of work a frame, one long frame). Frames that came less than a period after the one before, beyond the share the display's own cadence has of those, old rule / new rule:
+
+| Display | a 40 ms frame | a 100 ms frame | a 200 ms frame | steady rate (both rules) |
+|---|---|---|---|---|
+| 60 Hz | 0 / 0 | 0 / 0 | 0 / 0 | 60.00 |
+| 90 Hz | 2 / 0 | 8 / 0 | 17 / 0 | 60.00 |
+| 120 Hz | 3 / 0 | 11 / 0 | 23 / 0 | 60.00 |
+| 144 Hz | 2 / 0 | 4 / 0 | 8 / 0 | 60.00 |
+| 240 Hz | 2 / 0 | 7 / 0 | 15 / 0 | 60.00 |
+
+A frame that is late by less than a period (a 20 ms frame) is still followed by one early frame at 120 Hz and above, with either rule. Telling that case from the ordinary cadence of a 90 or 144 Hz display needs the display's refresh interval, which the wait would have to estimate from jittery timestamps; not done.
+
+**`desynchronized` (`MBR_LOW_LATENCY=1`, the bundle's `?lowlatency=1`).** Off by default. The context attributes Emscripten passes have no field for it, so the canvas's `getContext` adds it; the runtime logs what `getContextAttributes()` then reports. Headless Chrome 159 on macOS: "asked for, not granted by this browser". Not tried where Chrome grants it (Windows, ChromeOS, Android).
+
+**Checked.**
+- Unattended, old build against new, JSPI and Asyncify in headless Chrome: five runs, 537 dumps, every `frames.log`; identical (with the sound and graphics changes of the same day, `PROGRESS-audio.md`, `PROGRESS-graphics.md`).
+- Paced (`--paced`, the title to frame 700, JSPI): the canvas captured right after the early present at frames 300 and 600 is pixel-identical to the same frames' target dumps, and frame 300 to the old build's.
+- Paced, the recorded match with sound: 59.4 fps overall (JSPI) and 59.5 (Asyncify); it was 59.3.
+
+**Not checked.** A real 90, 120 or 144 Hz display (the table is a model of the wait, not a recording); Firefox and Safari; a phone.
+
+## 2026-12-03: the bundle's game page: what a key press and a touch cost, and a check for it
+
+The page is `web-bundle/` (not in the repository). What changed there, and what `web-bundle/tools/page-check.mjs` measured: headless Chrome 159 driven over the DevTools protocol (real key and touch events, no window, sound muted), the edited page against the copy from before the edits (`web-bundle-site`, made before this work, with the build from before it), each check in a browser of its own.
+
+| | Before | Now |
+|---|---|---|
+| The page's Input readout: a key to its frame being the browser's to take | 25 to 27 ms | 8 to 9 ms |
+| `localStorage` reads of the controls in 30 key presses | 30 | 1 (the first; then none) |
+| ... in 1,088 touch events | 387 | 0 |
+| `getBoundingClientRect` calls in those touch events | 3,522 | 560 to 568 |
+| `.tc-diag` queries in those touch events | 331 | 0 |
+| Sound arrays allocated in 15 s of play (and cut-to-size copies) | 1,800 (1,800) | 0 (0) |
+| Underruns in those 15 s | 0 | 0 |
+| Gesture listeners on the window, desktop, sound running: `pointerdown` / `touchend` / `keydown` | 4 / 2 / 7 | 1 / 0 / 6 |
+| ... of those, the sound's own, after one key press and no other gesture | 1 / 1 / 1 | 0 / 0 / 0 |
+| Sound messages posted in 2 s after a start that failed | 242 | 0 |
+
+- **The Input readout** is the page's own meter (the key event's time to the time the first frame drawn with it is the browser's to take: presented, and the game's turn on the main thread over; the last eight presses): the present before the wait (above) seen from the page. The time is taken after the frame's yield (8 and 9 ms, one run): later than the present itself by whatever a loader did in the yield, which is nothing where these presses were made, so that part is by reading. Taken at the present, as it first was, several runs read 9 to 13 ms; the two figures differ by less than the runs do. With `?lowlatency=1` the page starts and runs the same (9 to 11 ms; "asked for, not granted by this browser").
+- **Controls (`lib/controls-model.js` `current()`).** The stored configuration is parsed once and kept; the `storage` event, the Controls page's `config` message and `save()` drop it. Checked: a Pause key chosen from another tab pauses the game at its next press, and the default is back after the setting is removed.
+- **Touch controls (`lib/touch-controls.js`).** The pad's ring and the seven buttons are measured once and kept, not at every move (the calls left are the measure a touch gets when it begins with nothing held and the last one is half a second old: at most two a second, none while a thumb moves). What drops the measure: resize, orientation, full screen, visibility, a `ResizeObserver` on the zones and a `MutationObserver` on the layout's classes and variables, and the Menu's own settings.
+  - **Tap for tap the same.** 390 taps on a grid over both zones, the pad turned twice round under a held thumb and across its middle (119 moves), slides across the buttons (105 moves) and all 21 two-finger chords: 635 steps, each compared with what the old page answered. 631 are identical. The other four are two events that come one 5 px step later: slides off a pressed button, which the old page let go sooner because it measured the button while it was drawn pressed (smaller). Its size at rest counts now: a change in what the buttons do, small, and not one that was asked for. A second run differed in the same four steps; the edited page against itself, in none.
+  - **A changed layout under a held thumb** (so only being told of the change can mend the kept measure): a wider phone, the Menu's largest and smallest size, its macro buttons reduced to the dash, to none and back, portrait and back, all of it twice over; each button and each side of the pad pressed at where the page then draws it, and a touch where a hidden macro was. 198 presses, none wrong (the old page: the same; the Asyncify build: the same).
+- **One-shot listeners (`play.js`).** The three sound-unlock listeners are on the page unless the output is on and its context runs, a rule applied at every change of either (the output's state, the context's `statechange`, the page coming back into view). Checked with one key press and no gesture after it: off once the sound has started (a copy of the page without the hook on the output's state keeps all three); on again with the context stopped from outside and with the tab hidden (as the page is told of it), off again each time the context runs. The page's own pause stops the context too and they follow it there as well, though that takes two key presses of its own. After a start that fails they are off, since no gesture mends it (without the hook: on until the next key). The first version took them off only at the next gesture after the start, which a player with a controller never makes: found in review. Further: the wake-lock listener is off while a lock is held; the two landscape full-screen listeners are on only in the phone layout in landscape while full screen is there to enter (checked: on in landscape, off in portrait, off once full screen is entered, never on the desktop layout).
+- **Sound arrays (`lib/audio.js`, `lib/audio-worklet.js`).** `PROGRESS-audio.md`, same day. In the 15 s: 1,802 messages, every array transferred, 1,808 returned by the worklet.
+- **The game itself** ran at 60 fps through every check, with no console error.
+
+**The builds in the bundle** are the ones the unattended comparisons passed; rebuilt from the final sources they come out byte for byte the same (both `.wasm` and both `.mjs`).
+
+**The Asyncify build** went through the same checks (`--query mode=asyncify`): Input readout 9 ms (6 to 9 ms with the time taken at the present), no sound array allocated, no underrun, 60 fps, every press right, the sound's listeners as above.
+
+**The pad's first touch (`lib/touch-controls.js`).** The ring is lit (a class) after the touch's measure, not before it, where it made the measure work the page's styles out on the spot. The class also stops the nub's glide, so ten first touches were looked at 30 ms in: the nub was at the thumb every time and nothing was animating, on the edited page and on the old one. That the measure no longer forces a style pass is by reading: the browser counted 122 style passes for the ten against the old page's 130, but the old page differs in more than this order.
+
+**Not checked.** A real phone (the touch checks are Chrome's phone emulation: sizes, touch events and coarse pointer, not a thumb), iOS Safari's own `interrupted` state (a context suspended from outside stands in for it), a hidden tab as the browser does it (the page was told it was hidden; its timers ran on), Firefox.

@@ -32,7 +32,7 @@ echo "lifted: $N refills"
 
 i686-w64-mingw32-gcc -O2 -std=gnu11 -Wall -o out/mp3_oracle.exe tests/audio/mp3_oracle.c -static -Wl,--image-base=0x400000 \
     -Wl,--section-start=.gm=0x401000 -Wl,--section-start=.text=0xA70000 -Wl,--section-start=.gh=0x01000000 \
-    -Wl,--section-start=.ga=0x28000000 -Wl,--disable-dynamicbase -Wl,--disable-reloc-section -s
+    -Wl,--section-start=.ga=0x17000000 -Wl,--disable-dynamicbase -Wl,--disable-reloc-section -s
 z() { echo "Z:$1" | tr '/' '\\'; }
 W=${MBR_TEST_WINEPREFIX:-$(python3 -c "import tempfile,os;print(os.path.join(tempfile.gettempdir(),'mbr-lifter-tests-wineprefix'))")}
 WINEPREFIX="$W" WINEDEBUG=-all ${WINE:-wine64} out/mp3_oracle.exe stream "$(z "$G/mbr.exe")" "$(z "$G/10.p")" $ENTRY_OFF $ENTRY_SIZE $N \

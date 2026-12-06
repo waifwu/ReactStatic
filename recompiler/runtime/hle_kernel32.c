@@ -547,7 +547,7 @@ static uint32_t k_UnmapViewOfFile(HleCtx *c)
 /* ------------------------------------------------------------------ heap */
 /* One allocator for every heap handle: 8-byte header [size][capacity] before each
  * block, 8-byte aligned blocks, segregated free lists. */
-#define VA_LO 0x20000000u
+#define VA_LO GUEST_VA_LO
 /* Large blocks. Windows' heap (and Wine's, which copies it) does not carve large blocks
  * out of the heap: each becomes its own 64 KB-aligned virtual allocation, fresh (zeroed)
  * pages, and HeapAlloc returns base + 0x20 (the 32-bit HEAP_VIRTUAL_ALLOC_ENTRY header).
@@ -561,8 +561,8 @@ static uint32_t k_UnmapViewOfFile(HleCtx *c)
  * same region allocator, so it never shifts the game's own heap blocks. */
 #define LARGE_BLOCK_MIN 0x7F000u
 #define LARGE_HDR 0x20u
-#define REGION_LO 0x08000000u
-#define REGION_HI 0x20000000u
+#define REGION_LO GUEST_REGION_LO
+#define REGION_HI GUEST_REGION_HI
 #define HEAP_HI REGION_LO
 static uint32_t heap_brk = GUEST_HEAP_LO;
 static uint32_t va_brk = VA_LO;
@@ -596,6 +596,9 @@ static uint32_t region_alloc(uint32_t bytes)
         memset(G2H(base), 0, need); /* fresh pages are zero on Windows */
         return base;
     }
+    /* Windows would not fail here. The game does not check, and in the wasm build a write
+     * through the null pointer it would get lands in mapped memory unnoticed. */
+    hle_stop("out of guest memory: the heap regions are full");
     return 0;
 }
 
@@ -660,7 +663,7 @@ static uint32_t heap_alloc(uint32_t size, int zero)
             }
     }
     if (!p) {
-        if (heap_brk + 8 + cap > HEAP_HI) return 0;
+        if (heap_brk + 8 + cap > HEAP_HI) hle_stop("out of guest memory: the small-block heap is full");
         p = heap_brk + 8;
         heap_brk += 8 + cap;
         wr32(p - 4, cap);
@@ -687,7 +690,7 @@ static void heap_free(uint32_t p)
 /* ---- the arena: DirectSound buffers and file views (MapViewOfFile), in [ARENA_LO, ARENA_HI),
  * apart from both the game's heap and the regions, so turning sound on moves none of the
  * game's own allocations. 64-byte granular, first fit. ---- */
-#define ARENA_LO 0x28000000u
+#define ARENA_LO GUEST_ARENA_LO
 #define ARENA_HI GUEST_HEAP_HI
 static Region afree[MAX_REGIONS], aused[MAX_REGIONS];
 static int afree_n = -1, aused_n;
@@ -712,7 +715,7 @@ uint32_t hle_arena_alloc(uint32_t bytes)
         memset(G2H(base), 0, need);
         return base;
     }
-    hle_stop("sound arena exhausted (128 MiB)");
+    hle_stop("out of guest memory: the sound arena is full");
 }
 
 void hle_arena_free(uint32_t p)
